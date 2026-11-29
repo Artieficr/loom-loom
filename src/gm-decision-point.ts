@@ -5,9 +5,7 @@ import { EntityRecord, FM } from './types';
 
 /**
  * GM projects: a Decision Point's own session (`FM.decisionPointSession`) and
- * how it reconciles with its member events' own sessions — see ROADMAP.md's
- * "Game Master" entry ("Decision Point owns its own Session field") for the
- * design. Two directions, deliberately asymmetric:
+ * how it reconciles with its member events' own sessions. Two directions, deliberately asymmetric:
  *
  * - Setting a Decision Point's session cascades it onto every member event's
  *   own session unconditionally (`cascadeDecisionPointSession`) — a direct,

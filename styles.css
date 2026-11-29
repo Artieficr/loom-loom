@@ -7522,8 +7522,8 @@ div.loom-scene-script {
    selector (not just the class) is ALSO load-bearing — Obsidian's own base
    button rule is scoped under a class too (`.theme-light button` /
    `.theme-dark button`), which otherwise out-specifies a single-class
-   selector regardless of source order, the same fight CLAUDE.md already
-   documents for `.loom-script-nav-act` elsewhere in this codebase. */
+   selector regardless of source order (`.loom-script-nav-act`
+   hits the same specificity issue). */
 button.loom-comment-popover-icon-btn {
 	display: inline-flex;
 	align-items: center;

@@ -6340,7 +6340,7 @@ function EntityPage({ view }: { view: EntityView }) {
 			    on the right, since a GM page has the width to spare here and
 			    conditions can otherwise run long. Sits above Session notes (the
 			    isBeat branch right below) since a GM reads planning state before
-			    anything narrative. See ROADMAP.md's "Game Master" entry. */}
+			    anything narrative. */}
 			{isEvent && kindFeatures.eventPlanning ? (
 				<div className="loom-field loom-field-sep">
 					<div className="loom-event-planning-row">

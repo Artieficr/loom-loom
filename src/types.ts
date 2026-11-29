@@ -80,8 +80,7 @@ export const ENTITY_META: Record<EntityType, EntityTypeMeta> = {
 	act: { label: 'Act', folder: 'Entities/Acts', icon: 'book-open' },
 	chapter: { label: 'Chapter', folder: 'Entities/Chapters', icon: 'book-text' },
 	/** GM projects only: a grouping layer above Events, mirroring Region-over-
-	 *  Location — see project-kind.ts's GM type list and ROADMAP.md's "Game
-	 *  Master" entry. */
+	 *  Location (see project-kind.ts's GM type list). */
 	decisionPoint: { label: 'Decision Point', folder: 'Entities/Decision Points', icon: 'split' },
 };
 
@@ -249,7 +248,7 @@ export const FM = {
 	 *  reason codes (`'cascade'`, or `condition:<groupIndex>:<conditionIndex>`
 	 *  for each currently-failing special condition). `eventKind === 'locked'`
 	 *  iff this is non-empty. Recomputed and rewritten at specific edit-time
-	 *  triggers (see ROADMAP.md's "Game Master" entry) — never derived live
+	 *  triggers (`recomputeEventLocks` in gm-lock.ts) — never derived live
 	 *  by the graph or timeline, which just read it. */
 	eventLockReasons: 'loomEventLockReasons',
 	/** GM projects, characters: preplanned lines / speech-style examples for an

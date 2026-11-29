@@ -6,8 +6,7 @@ import { CachedLicenseState, emptyLicenseState } from './types';
  * (real `localStorage`) — deliberately NOT `Plugin.saveData()`. `saveData`
  * writes into `<vault>/.obsidian/plugins/loom-loom/data.json`, a file INSIDE
  * the vault folder, and this codebase already treats vault-folder files as
- * synced across the user's own machines (Dropbox, Obsidian Sync — see
- * `docs/ARCHITECTURE.md`'s "Playing nicely with file sync"). A device id or an
+ * synced across the user's own machines (Dropbox, Obsidian Sync). A device id or an
  * activation record written there would sync between two machines sharing one
  * vault and corrupt the "3 distinct devices" model instead of representing it.
  * `localStorage` lives in the Electron installation's own local profile, never

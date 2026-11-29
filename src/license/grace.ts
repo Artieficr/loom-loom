@@ -3,9 +3,8 @@ import { CachedLicenseState, LicenseTier } from './types';
 /**
  * How long a device keeps unlocking unlimited projects after its last
  * successful activate/validate, with no internet required in between. Must
- * not break offline use — see CLAUDE.md's Licensing section for the product
- * reasoning (a month tolerates travel/offline stretches without punishing a
- * paying user, while still re-checking well inside any billing cycle).
+ * not break offline use: a month tolerates travel/offline stretches without punishing a
+ * paying user, while still re-checking well inside any billing cycle.
  */
 export const GRACE_PERIOD_MS = 30 * 24 * 60 * 60 * 1000;
 

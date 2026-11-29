@@ -48,8 +48,7 @@ export async function resolveFresh(
 
 /**
  * GM projects: the Event lock evaluator (`FM.eventKind`'s `locked` value +
- * `FM.eventLockReasons`) — see ROADMAP.md's "Game Master" entry for the full
- * design. Pure evaluation, no vault access; `recomputeEventLocks` below is
+ * `FM.eventLockReasons`). Pure evaluation, no vault access; `recomputeEventLocks` below is
  * the only function that writes.
  *
  * Only `planned`/`locked`/`''` events are ever evaluated — a `happened` or

@@ -43,7 +43,7 @@ export interface RoutedEdge {
 	 *  planning state — `undefined` (the default solid line) for Happened/
 	 *  Lore, `'dashed'` for Planned, `'locked'` for Locked. Never set on an
 	 *  edge that doesn't touch an Event (e.g. the Session↔Decision-Point
-	 *  edge stays plain solid). See ROADMAP.md's "Game Master" entry. */
+	 *  edge stays plain solid). */
 	lineStyle?: 'dashed' | 'locked';
 }
 

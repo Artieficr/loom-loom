@@ -92,8 +92,7 @@ export function projectKindDescription(kind: ProjectKind): string {
  * both, so there's no ambiguity within one project — with `chapter`
  * substituting for `scene` as the beat. Both Writer sub-modes are the
  * two-tier Act(anchor)/beat shape every other kind already has; neither
- * needs a third structural tier for "Book" (see `docs/ARCHITECTURE.md`/
- * `ROADMAP.md` for why Book itself isn't a chronology-layer entity).
+ * needs a third structural tier for "Book".
  */
 export type TypeRole = 'anchor' | 'beat';
 
@@ -179,7 +178,7 @@ export interface KindFeatures {
 	characterLifecycleScope: 'pc' | 'all';
 	/** GM: an event's planning status pill (Planned/Happened/Lore, plus the
 	 *  system-only Locked state), the Improvised tick, Decision Points, and
-	 *  Special Conditions — see ROADMAP.md's "Game Master" entry. */
+	 *  Special Conditions. */
 	eventPlanning: boolean;
 	/** GM: preplanned NPC lines / speech-style examples on character pages.
 	 *  Placeholder; the field is read, the UI isn't built. */

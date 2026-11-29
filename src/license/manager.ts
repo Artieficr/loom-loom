@@ -12,8 +12,8 @@ const MIN_RECHECK_GAP_MS = 12 * 60 * 60 * 1000;
 /**
  * Ties cache-store + a LicenseProvider + grace.ts together behind the one
  * surface the rest of the plugin talks to. Never touches `settings.ts`'s
- * `licenseKey` field itself — the raw key is vault-synced settings data (see
- * CLAUDE.md's Licensing section for why), the manager only ever receives it
+ * `licenseKey` field itself — the raw key is vault-synced settings data (one key for every machine that
+ * opens the vault; activation state stays per device in cache-store.ts), the manager only ever receives it
  * as a parameter from whoever calls activate/revalidateNow.
  */
 export class LicenseManager {

@@ -225,8 +225,8 @@ export interface NewEntityFields {
 	/** Event only (GM projects): decision point name — the new event is part
 	 *  of this decision point. */
 	decisionPoint?: string;
-	/** Event only (GM projects): planning status, defaults to `planned` — see
-	 *  ROADMAP.md's "Game Master" entry. Absent on every other kind/type. */
+	/** Event only (GM projects): planning status, defaults to `planned`.
+	 *  Absent on every other kind/type. */
 	eventKind?: EventKind;
 	/** Event only: entity names involved — written into the starting session
 	 *  note's `involved` list (session-less for lore events). */
@@ -2422,8 +2422,8 @@ export class CreateEntityModal extends Modal {
 		}
 
 		if (this.type === 'event' && featuresOf(this.project.config.kind, this.project.config.writerMode).eventPlanning) {
-			// New events default to Planned (see ROADMAP.md's "Game Master"
-			// entry) — never surfaced as a field here, just written on submit.
+			// New events default to Planned — never surfaced as a field here,
+			// just written on submit.
 			this.fields.eventKind = 'planned';
 			const decisionPoints = this.plugin.indexer
 				.getAll('decisionPoint', this.project.root)

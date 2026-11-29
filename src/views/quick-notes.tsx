@@ -105,8 +105,7 @@ export function useQuickNotesToggle(view: LoomNavigator): [boolean, Dispatch<Set
  * `pointer-events: none` dim over the content behind the panel, fading with
  * the same open state; it never blocks clicks, since this panel is
  * deliberately not close-on-outside-click (the workflow is jot something
- * down, then browse the vault to find what to link back in — see this
- * file's top-level entry in src/views/CLAUDE.md) and the rest of the view
+ * down, then browse the vault to find what to link back in) and the rest of the view
  * has to stay usable while the panel is open. On open, focus lands at the
  * end of the document (`MarkdownField`'s own `focusEnd` imperative handle)
  * so typing can start immediately with no click into the field first. On

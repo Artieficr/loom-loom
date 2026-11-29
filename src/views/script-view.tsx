@@ -380,8 +380,8 @@ export async function syncScenes(
 		if (record) {
 			// `processFrontMatter` always rewrites the file, so a pass that
 			// touched every scene note on every edit would re-upload them
-			// through the user's sync client and invite conflict copies (see
-			// ARCHITECTURE, "Playing nicely with file sync"). Only write when
+			// through the user's sync client and invite conflict copies.
+			// Only write when
 			// something actually differs.
 			const sameLinks = (existingLinks: string[], records: EntityRecord[]) =>
 				existingLinks.length === records.length && records.every((r, i) => existingLinks[i] === linkTargetOf(r));

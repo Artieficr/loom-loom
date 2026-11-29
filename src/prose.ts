@@ -14,9 +14,8 @@
  * they're already format-agnostic string/id utilities).
  * Everything between headings is opaque prose body text: bold/italic/
  * underline/strikethrough/wikilink markup stays literal here and is only
- * decorated (never tokenized) by `markdown-field.tsx` — no dedicated CM6
- * field was ever built for Prose (see `src/views/CLAUDE.md`'s `book-view.tsx`
- * entry). **Page breaks** (`ParsedPageBreak`/`ParsedBook.pageBreaks`) are the
+ * decorated (never tokenized) by `markdown-field.tsx` — Prose has no
+ * dedicated CM6 field. **Page breaks** (`ParsedPageBreak`/`ParsedBook.pageBreaks`) are the
  * one exception recognized structurally, mirroring `fountain.ts`'s own
  * act-boundary-only rule exactly: a `===` line only becomes a page break when
  * the next non-blank line is an Act heading or EOF — anywhere else (mid-
