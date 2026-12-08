@@ -12,12 +12,13 @@ import { ActivateResult, DeactivateResult, LicenseProvider, ValidateResult } fro
  * Uses Obsidian's `requestUrl`, never `fetch` — required on mobile (no CORS
  * layer) and checked by Obsidian's plugin review.
  *
- * **API versioning**: every request pins `Polar-Version: 2026-04`. Polar keeps
+ * **API versioning**: every request pins `Polar-Version: 2026-10`. Polar keeps
  * three versions live (Current, Deprecated, Next) and rotates quarterly
  * (Jan/Apr/Jul/Oct); without the header a request gets whatever is Current
- * at that moment. 2026-04 stays on a stable contract until it's removed at
- * the 2027-01 release — `POLAR_API_VERSION` must move to a newer, tested
- * version before then.
+ * at that moment. A retired version answers every request with 404, which
+ * `validate` reads as a definite rejection and revokes the license, so
+ * `POLAR_API_VERSION` must move to a newer, tested version before the pinned
+ * one retires. 2026-10 stays supported through the 2027-01 release.
  *
  * **Wire format**: the REST body is snake_case (`organization_id`,
  * `activation_id`); the JS SDK's camelCase is its own translation. `POST
@@ -32,7 +33,7 @@ const BASE_URL = 'https://api.polar.sh/v1/customer-portal/license-keys';
 
 /** Pinned API version (see the file-level doc comment above for the rotation
  *  schedule) — bump only after testing against the newer version's contract. */
-const POLAR_API_VERSION = '2026-04';
+const POLAR_API_VERSION = '2026-10';
 
 /** Loom Loom's Polar.sh organization — every License Keys API call needs it. */
 export const POLAR_ORGANIZATION_ID = 'd732a90d-0029-4e4b-910f-56fbf6b1a469';
