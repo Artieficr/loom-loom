@@ -225,7 +225,8 @@ async function snapshotTick(plugin: LoomLoomPlugin): Promise<void> {
 	ticking = true;
 	try {
 		for (const project of plugin.indexer.getProjects()) {
-			if (project.root === '') continue;
+			// Tutorial projects are throwaway: no automatic snapshots.
+			if (project.root === '' || project.config.tutorialProject) continue;
 			let snaps = await listSnapshots(plugin.app, project);
 			const lastAuto = snaps.find((x) => x.kind === 'auto')?.time ?? 0;
 			const since = Math.max(lastAuto, lastChecked.get(project.root) ?? 0);

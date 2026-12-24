@@ -33,9 +33,9 @@ import {
 	formatTimestamp,
 	parseTimestamp,
 } from './types';
-import { ProjectConfig, calendarFor, parseLoomDate, parseProjectConfig } from './calendar';
+import { ProjectConfig, parseLoomDate, parseProjectConfig } from './calendar';
 import { managedEntityFileName } from './naming';
-import { fmValue, stripFrontmatter } from './fm';
+import { betweenLinkUpdates, fmValue, stripFrontmatter } from './fm';
 import { t } from './i18n';
 import type LoomLoomPlugin from './main';
 
@@ -128,7 +128,7 @@ const HIDDEN_LINK_KEYS = [
 ];
 
 /** The managed file path for `file` if renamed to `base` in its own folder. */
-function managedNotePath(file: TFile, base: string): string {
+export function managedNotePath(file: TFile, base: string): string {
 	const parent = file.parent?.path ?? '';
 	return normalizePath(parent === '' ? `${base}.md` : `${parent}/${base}.md`);
 }
@@ -221,6 +221,11 @@ export class LoomIndexer extends Component {
 	 *  offer removing a Scene/Act/Chapter's text when its note was deleted
 	 *  outside Loom. */
 	onRecordDeleted: ((record: EntityRecord) => void) | null = null;
+	/** Moves what's named after a project once its .loom file is renamed
+	 *  (main.ts). A rebuild waits for it, so no view looks for a file under the
+	 *  project's new name before it's there. */
+	onProjectRenamed: ((file: TFile, oldPath: string) => Promise<void>) | null = null;
+	private moving: Promise<void> | undefined;
 
 	constructor(private app: App, private plugin: LoomLoomPlugin) {
 		super();
@@ -237,6 +242,9 @@ export class LoomIndexer extends Component {
 				this.indexFile(file);
 				this.bump();
 				void this.stampModified(file, prevStamp);
+				// Obsidian updates a copy's links once its original or owner has been
+				// renamed, and maybe asked first: only now can its own name follow.
+				if (this.records.get(file.path)?.itemOrigin) void this.reconcileItemCopies();
 			})
 		);
 		this.registerEvent(
@@ -263,6 +271,9 @@ export class LoomIndexer extends Component {
 		);
 		this.registerEvent(
 			this.app.vault.on('rename', (file, oldPath) => {
+				if (file instanceof TFile && file.extension === LOOM_EXTENSION) {
+					this.moving = this.onProjectRenamed?.(file, oldPath);
+				}
 				// Renames can retarget link resolution or move project roots,
 				// so rebuild rather than patch. Renames are rare enough.
 				if (
@@ -309,6 +320,8 @@ export class LoomIndexer extends Component {
 	}
 
 	private async doRebuild(): Promise<void> {
+		// Never for good: without its index the whole plugin stands still.
+		if (this.moving) await Promise.race([this.moving, sleep(10_000)]);
 		const loomFiles = this.app.vault.getFiles().filter((f) => f.extension === LOOM_EXTENSION);
 		const projects = new Map<string, ProjectDef>();
 		for (const file of loomFiles) {
@@ -561,10 +574,12 @@ export class LoomIndexer extends Component {
 				if (record.name !== label || !aliasesOk) {
 					this.lastStamp.set(file.path, Date.now());
 					try {
-						await this.app.fileManager.processFrontMatter(file, (fm: Record<string, unknown>) => {
-							fm[FM.name] = label;
-							fm.aliases = expectedAliases;
-						});
+						await betweenLinkUpdates(this.app, () =>
+							this.app.fileManager.processFrontMatter(file, (fm: Record<string, unknown>) => {
+								fm[FM.name] = label;
+								fm.aliases = expectedAliases;
+							})
+						);
 					} catch (e) {
 						console.error('Loom Loom: item-copy frontmatter reconcile failed for', record.path, e);
 					}
@@ -754,23 +769,22 @@ export class LoomIndexer extends Component {
 			}
 		}
 
-		// Sessions always track real-world dates; everything else follows the
-		// project's calendar (a custom calendar when enabled).
-		const calendar = calendarFor(type, project.config);
 		const nameValue = fmValue(fm, FM.name);
 		const aliveValue = fmValue(fm, FM.alive);
 		const outcomeValue = fmValue(fm, FM.questOutcome);
 		const rewardValue = fmValue(fm, FM.reward);
+		// Display name = `loomName` (the user-entered name; the managed file
+		// name is derived from it). Sessions display their date instead and
+		// never carry a loomName; a missing loomName falls back to the file
+		// basename so foreign/unmigrated notes still work.
+		const name =
+			type !== 'session' && typeof nameValue === 'string' && nameValue.trim() !== ''
+				? nameValue.trim()
+				: file.basename;
 		return {
 			path: file.path,
-			// Display name = `loomName` (the user-entered name; the managed file
-			// name is derived from it). Sessions display their date instead and
-			// never carry a loomName; a missing loomName falls back to the file
-			// basename so foreign/unmigrated notes still work.
-			name:
-				type !== 'session' && typeof nameValue === 'string' && nameValue.trim() !== ''
-					? nameValue.trim()
-					: file.basename,
+			name,
+			aliases: parseTagList(fm.aliases).filter((a) => a.trim() !== '' && a !== name),
 			type,
 			project: project.root,
 			loomTags: parseTagList(fmValue(fm, FM.tags)),
@@ -779,7 +793,12 @@ export class LoomIndexer extends Component {
 			notes: this.records.get(file.path)?.notes ?? '',
 			relationships,
 			sessionNotes,
-			date: parseLoomDate(fmValue(fm, FM.date), calendar, project.config),
+			date: type === 'session' ? parseLoomDate(fmValue(fm, FM.date)) : null,
+			// A bare year typed by hand in the note reads as a number.
+			storyDate: ((v) => (typeof v === 'number' ? String(v) : typeof v === 'string' ? v.trim() : ''))(
+				fmValue(fm, FM.storyDate)
+			),
+			storyPos: ((v) => (typeof v === 'number' ? v : null))(fmValue(fm, FM.storyPos)),
 			attendance: parseLinkList(fmValue(fm, FM.attendance)),
 			parentLocation: fmLinkpath(fm, FM.parentLocation),
 			sublocationOrder: parseLinkList(fmValue(fm, FM.sublocationOrder)),
@@ -816,7 +835,6 @@ export class LoomIndexer extends Component {
 			improvised: fmValue(fm, FM.improvised) === true,
 			specialConditions,
 			eventLockReasons: parseTagList(fmValue(fm, FM.eventLockReasons)),
-			npcLines: parseTagList(fmValue(fm, FM.npcLines)),
 			displayTitle: fmString(fm, FM.displayTitle),
 			sceneId: fmString(fm, FM.sceneId),
 			sceneIntExt: fmString(fm, FM.sceneIntExt),
@@ -898,9 +916,11 @@ export class LoomIndexer extends Component {
 		if (now - (this.lastStamp.get(file.path) ?? 0) < 2000) return;
 		this.lastStamp.set(file.path, now);
 		try {
-			await this.app.fileManager.processFrontMatter(file, (fm: Record<string, unknown>) => {
-				fm[FM.modified] = formatTimestamp(now);
-			});
+			await betweenLinkUpdates(this.app, () =>
+				this.app.fileManager.processFrontMatter(file, (fm: Record<string, unknown>) => {
+					fm[FM.modified] = formatTimestamp(now);
+				})
+			);
 		} catch (e) {
 			console.error('Loom Loom: modified-stamp failed for', file.path, e);
 		}
@@ -934,6 +954,23 @@ export class LoomIndexer extends Component {
 		return all.filter(
 			(r) => (type === undefined || r.type === type) && (projectRoot === undefined || r.project === projectRoot)
 		);
+	}
+
+	/** A project's entities of one type by lower-cased name, then by alias — an
+	 *  alias that is another entity's name, or shared by two, names nobody. */
+	byName(type: EntityType, projectRoot: string): Map<string, EntityRecord> {
+		const records = this.getAll(type, projectRoot);
+		const names = new Map(records.map((r) => [r.name.trim().toLowerCase(), r]));
+		const aliases = new Map<string, EntityRecord | null>();
+		for (const r of records) {
+			for (const alias of r.aliases) {
+				const key = alias.trim().toLowerCase();
+				const seen = aliases.get(key);
+				aliases.set(key, seen === undefined || seen === r ? r : null);
+			}
+		}
+		for (const [key, r] of aliases) if (r && !names.has(key)) names.set(key, r);
+		return names;
 	}
 
 	/** The scenes (or chapters) whose own act link resolves to `act`. */

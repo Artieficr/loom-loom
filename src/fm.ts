@@ -7,6 +7,22 @@ import { FM } from './types';
  * casing); writes emit the exact key and delete other casings of it.
  */
 
+/**
+ * Runs `work` while Obsidian isn't updating links, and holds its next update
+ * back until it's done. That update writes at text positions it noted before
+ * the rename, so a note changed in between comes out garbled. Every note write
+ * that answers a vault or cache event goes through this.
+ *
+ * The queue isn't in the public typings. Without it nothing is written: a
+ * link left on its old name can be fixed, garbled text can't.
+ */
+export async function betweenLinkUpdates(app: App, work: () => Promise<void>): Promise<void> {
+	const { updateQueue } = app.fileManager as unknown as {
+		updateQueue?: { queue(work: () => Promise<void>): Promise<void> };
+	};
+	await updateQueue?.queue(work);
+}
+
 /** Case-insensitive frontmatter read. */
 export function fmValue(fm: Record<string, unknown>, key: string): unknown {
 	if (fm[key] !== undefined) return fm[key];
@@ -24,6 +40,14 @@ export function setLoomKey(fm: Record<string, unknown>, key: string, value: unkn
 		if (k !== key && k.toLowerCase() === lower) delete fm[k];
 	}
 	fm[key] = value;
+}
+
+/** Renames an entity in its frontmatter: `loomName`, and the alias that matches
+ *  it. Any other alias is the user's own and stays. */
+export function setEntityName(fm: Record<string, unknown>, oldName: string, newName: string): void {
+	setLoomKey(fm, FM.name, newName);
+	const aliases = Array.isArray(fm.aliases) ? (fm.aliases as unknown[]) : [];
+	fm.aliases = [newName, ...aliases.filter((a) => a !== oldName && a !== newName)];
 }
 
 /** Deletes a frontmatter key, case-insensitively — several fields clear a relationship by

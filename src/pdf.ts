@@ -3,6 +3,7 @@ import {
 	ParsedScript,
 	TitlePage,
 	elementText,
+	escapeHtml,
 	hasTitlePage,
 	stripAnnotationMarkers,
 	stripEntityLinksForDisplay,
@@ -20,6 +21,10 @@ import {
  * text at computed coordinates", which is a few hundred lines instead of a
  * megabyte of dependency.
  *
+ * That Courier only has Western European letters. A script with any other goes
+ * through Obsidian's own browser engine instead (`printPages`): the same laid-out
+ * lines, printed with whatever fonts the computer has for each language.
+ *
  * Everything here works from the PARSE, so no `[[loom:…]]` marker can reach the
  * output — scene-heading elements already carry id-stripped display text.
  */
@@ -31,6 +36,8 @@ const FONT_SIZE = 12;
 /** Courier advance width: 0.6 em, so 12pt Courier is exactly 7.2pt per glyph. */
 const CHAR_W = FONT_SIZE * 0.6;
 const LINE_H = 12;
+/** From a line's baseline up to the top of its 12pt line box. */
+const ASCENT = 9.2;
 
 const MARGIN_LEFT = 1.5 * 72;
 const MARGIN_RIGHT = 1 * 72;
@@ -123,6 +130,9 @@ const WIN_ANSI: Record<string, number> = {
 	'œ': 0x9c, 'ž': 0x9e, 'Ÿ': 0x9f,
 };
 
+/** Any character the standard Courier has no glyph for. */
+const NOT_COURIER = new RegExp(`[^\\x00-\\x7f\\xa0-\\xff${Object.keys(WIN_ANSI).join('')}]`);
+
 /** Escapes a string for a PDF literal in WinAnsiEncoding; a character the
  *  standard Courier has no glyph for prints as `?`. */
 function pdfString(text: string): string {
@@ -138,7 +148,34 @@ function pdfString(text: string): string {
 	return out;
 }
 
-/** Wraps to a character count, breaking on words and never mid-word unless the
+const MARK = /\p{M}/u;
+const WIDE = /[\p{Script=Han}\p{Script=Hangul}\p{Script=Hiragana}\p{Script=Katakana}\u3000-\u303f\uff01-\uff60]/u;
+
+/** How many Courier columns text takes up: a combining mark adds none, and an
+ *  East Asian character is a full em wide.
+ *  ponytail: letters from other proportional fonts (Arabic, Hindi, Thai) count
+ *  as one column each; measure them if their lines come out ragged. */
+function columns(text: string): number {
+	if (!MARK.test(text) && !WIDE.test(text)) return text.length;
+	let n = 0;
+	for (const ch of text) n += MARK.test(ch) ? 0 : WIDE.test(ch) ? FONT_SIZE / CHAR_W : 1;
+	return n;
+}
+
+/** How much of a word fits in `cols` columns, in code units (at least one
+ *  whole character). */
+function fitting(word: string, cols: number): number {
+	let end = 0;
+	let used = 0;
+	for (const ch of word) {
+		used += columns(ch);
+		if (end > 0 && used > cols) break;
+		end += ch.length;
+	}
+	return end;
+}
+
+/** Wraps to a column count, breaking on words and never mid-word unless the
  *  word alone is longer than the line. A joining space takes the style of the
  *  whitespace it replaces, so an underline runs across it. */
 function wrap(s: Styled, widthPt: number): Styled[] {
@@ -155,14 +192,15 @@ function wrap(s: Styled, widthPt: number): Styled[] {
 			any = true;
 			const at = base + m.index;
 			let word: Styled = { text: m[0], style: s.style.slice(at, at + m[0].length) };
-			if (line.text !== '' && line.text.length + 1 + word.text.length <= cols) {
+			if (line.text !== '' && columns(line.text) + 1 + columns(word.text) <= cols) {
 				line = { text: `${line.text} ${word.text}`, style: [...line.style, gap, ...word.style] };
 			} else {
 				if (line.text !== '') out.push(line);
 				// A single word longer than the column: hard-split it.
-				while (word.text.length > cols) {
-					out.push({ text: word.text.slice(0, cols), style: word.style.slice(0, cols) });
-					word = { text: word.text.slice(cols), style: word.style.slice(cols) };
+				while (columns(word.text) > cols) {
+					const cut = fitting(word.text, cols);
+					out.push({ text: word.text.slice(0, cut), style: word.style.slice(0, cut) });
+					word = { text: word.text.slice(cut), style: word.style.slice(cut) };
 				}
 				line = word;
 			}
@@ -195,8 +233,8 @@ function layoutElement(element: FountainElement, top: number): { lines: PdfLine[
 	const lines: PdfLine[] = [];
 	wrapped.forEach((line, i) => {
 		let x = MARGIN_LEFT + spec.indent;
-		if (spec.align === 'right') x = MARGIN_LEFT + TEXT_W - line.text.length * CHAR_W;
-		else if (spec.align === 'center') x = MARGIN_LEFT + (TEXT_W - line.text.length * CHAR_W) / 2;
+		if (spec.align === 'right') x = MARGIN_LEFT + TEXT_W - columns(line.text) * CHAR_W;
+		else if (spec.align === 'center') x = MARGIN_LEFT + (TEXT_W - columns(line.text) * CHAR_W) / 2;
 		lines.push({ x, y: top - i * LINE_H, ...line });
 	});
 	// Production scene number: right margin, same row as the heading — never
@@ -270,7 +308,7 @@ function layoutPages(parsed: ParsedScript): PdfPage[] {
 function titlePageLines(title: TitlePage): PdfLine[] {
 	const lines: PdfLine[] = [];
 	const centre = (s: Styled, y: number) => {
-		lines.push({ x: (PAGE_W - s.text.length * CHAR_W) / 2, y, ...s });
+		lines.push({ x: (PAGE_W - columns(s.text) * CHAR_W) / 2, y, ...s });
 	};
 	let y = PAGE_H - 3.5 * 72;
 	for (const line of title.title.split('\n')) {
@@ -299,14 +337,20 @@ function titlePageLines(title: TitlePage): PdfLine[] {
 	return lines;
 }
 
+/** Everything the file prints, page by page: the title page, then the body with
+ *  its page numbers — the first body page goes unnumbered, as screenplays do. */
+function printedPages(parsed: ParsedScript): PdfLine[][] {
+	const pages = layoutPages(parsed).map(({ lines }, i) => {
+		if (i === 0) return lines;
+		const text = `${i + 1}.`;
+		return [{ x: PAGE_W - MARGIN_RIGHT - text.length * CHAR_W, y: PAGE_H - MARGIN_TOP + 24, text }, ...lines];
+	});
+	return hasTitlePage(parsed.titlePage) ? [titlePageLines(parsed.titlePage), ...pages] : pages;
+}
+
 /** Serializes positioned lines into a page content stream. */
-function contentStream(lines: PdfLine[], pageNumber: number | null): string {
+function contentStream(lines: PdfLine[]): string {
 	const parts = ['BT', `/F1 ${FONT_SIZE} Tf`];
-	if (pageNumber !== null) {
-		const label = `${pageNumber}.`;
-		const x = PAGE_W - MARGIN_RIGHT - label.length * CHAR_W;
-		parts.push(`1 0 0 1 ${x.toFixed(2)} ${(PAGE_H - MARGIN_TOP + 24).toFixed(2)} Tm`, `(${label}) Tj`);
-	}
 	let font = 0;
 	const underlines: string[] = [];
 	for (const line of lines) {
@@ -333,21 +377,83 @@ function contentStream(lines: PdfLine[], pageNumber: number | null): string {
 }
 
 /**
- * Renders the script as a PDF file.
+ * Renders the script as a PDF file. `complete` is false when it has letters the
+ * standard Courier lacks and there's no browser engine to print them (mobile):
+ * those come out as `?`.
+ */
+export async function renderScreenplayPdf(parsed: ParsedScript): Promise<{ bytes: Uint8Array; complete: boolean }> {
+	const pages = printedPages(parsed);
+	if (!pages.some((lines) => lines.some((l) => NOT_COURIER.test(l.text)))) {
+		return { bytes: courierPdf(pages), complete: true };
+	}
+	try {
+		return { bytes: await printPages(pages), complete: true };
+	} catch (err) {
+		console.error('Loom Loom: printing the script failed, writing it in plain Courier', err);
+		return { bytes: courierPdf(pages), complete: false };
+	}
+}
+
+/** The parts of Electron's `<webview>` element used here. */
+interface PrintFrame extends HTMLElement {
+	executeJavaScript: (code: string) => Promise<unknown>;
+	printToPDF?: (options: { preferCSSPageSize: boolean }) => Promise<Uint8Array>;
+}
+
+/** Prints laid-out pages through the desktop app's browser engine. */
+async function printPages(pages: PdfLine[][]): Promise<Uint8Array> {
+	const frame = activeDocument.body.createEl('webview' as 'div', {
+		cls: 'loom-print-frame',
+		attr: { src: 'about:blank' },
+	}) as unknown as PrintFrame;
+	try {
+		if (!frame.printToPDF) throw new Error('No browser engine to print with');
+		await new Promise((resolve, reject) => {
+			frame.addEventListener('dom-ready', resolve, { once: true });
+			window.setTimeout(() => reject(new Error('The print frame did not load')), 10_000);
+		});
+		await frame.executeJavaScript(`document.documentElement.innerHTML = ${JSON.stringify(pagesHtml(pages))}; 0`);
+		return await frame.printToPDF({ preferCSSPageSize: true });
+	} finally {
+		frame.remove();
+	}
+}
+
+/** The laid-out pages as HTML: every line at the spot the Courier file has it.
+ *  Nimbus Mono is the Courier most Linux systems have; Windows and macOS have
+ *  Courier New. A letter neither holds takes whichever installed font does. */
+function pagesHtml(pages: PdfLine[][]): string {
+	const lineHtml = (line: PdfLine) => {
+		let html = '';
+		for (let i = 0, j = 0; i < line.text.length; i = j) {
+			const style = line.style?.[i] ?? 0;
+			for (j = i + 1; j < line.text.length && (line.style?.[j] ?? 0) === style; j++);
+			let run = escapeHtml(line.text.slice(i, j));
+			if (style & BOLD) run = `<b>${run}</b>`;
+			if (style & ITALIC) run = `<i>${run}</i>`;
+			if (style & UNDERLINE) run = `<u>${run}</u>`;
+			html += run;
+		}
+		return `<p dir="auto" style="left:${line.x}pt;top:${PAGE_H - line.y - ASCENT}pt">${html}</p>`;
+	};
+	return `<head><style>
+@page { size: ${PAGE_W}pt ${PAGE_H}pt; margin: 0 }
+body { margin: 0; font: ${FONT_SIZE}pt/${LINE_H}pt "Nimbus Mono PS", "Courier New", Courier, monospace }
+section { position: relative; height: ${PAGE_H}pt; overflow: hidden }
+section + section { break-before: page }
+p { position: absolute; margin: 0; white-space: pre }
+</style></head><body>${pages.map((lines) => `<section>${lines.map(lineHtml).join('')}</section>`).join('')}</body>`;
+}
+
+/**
+ * Writes laid-out pages as a PDF set in the standard Courier.
  *
  * Returns raw bytes: the xref table records byte offsets, so the document is
  * assembled as Latin-1 text and converted once at the end — building it as a
  * JS string and then UTF-8 encoding would shift every offset and produce a file
  * viewers reject.
  */
-export function renderScreenplayPdf(parsed: ParsedScript): Uint8Array {
-	const bodyPages = layoutPages(parsed);
-	const hasTitle = hasTitlePage(parsed.titlePage);
-	const pages: { lines: PdfLine[]; number: number | null }[] = [];
-	if (hasTitle) pages.push({ lines: titlePageLines(parsed.titlePage), number: null });
-	// Screenplays leave page 1 unnumbered; numbering starts at 2.
-	bodyPages.forEach((page, i) => pages.push({ lines: page.lines, number: i === 0 ? null : i + 1 }));
-
+function courierPdf(pages: PdfLine[][]): Uint8Array {
 	// Object 1 = catalog, 2 = pages tree, 3–6 = fonts, then page/content pairs.
 	const objects: string[] = [];
 	const pageObjIds: number[] = [];
@@ -362,13 +468,13 @@ export function renderScreenplayPdf(parsed: ParsedScript): Uint8Array {
 		objects.push(`<< /Type /Font /Subtype /Type1 /BaseFont /${name} /Encoding /WinAnsiEncoding >>`);
 	}
 
-	pages.forEach((page, i) => {
+	pages.forEach((lines, i) => {
 		const contentId = pageObjIds[i] + 1;
 		objects.push(
 			`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${PAGE_W} ${PAGE_H}] ` +
 				`/Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R /F4 6 0 R >> >> /Contents ${contentId} 0 R >>`
 		);
-		const stream = contentStream(page.lines, page.number);
+		const stream = contentStream(lines);
 		objects.push(`<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`);
 	});
 

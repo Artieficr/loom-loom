@@ -65,11 +65,11 @@ function buildSpotlight(root: HTMLElement): () => void {
 			...root.querySelectorAll<HTMLElement>('[data-tutorial-target]'),
 			...root.querySelectorAll<HTMLElement>('[data-tutorial-target] .loom-combo-menu'),
 		];
-		// A step's first target may be scrolled out of sight (a section far down
-		// a page): bring it into view once, as the step starts.
+		// A step's first target or its cue may be scrolled out of sight (a
+		// section far down a page): bring them into view once, as it starts.
 		if (!revealed && targets.length > 0) {
 			revealed = true;
-			reveal(targets[0]);
+			reveal(targets[0], root.querySelectorAll<HTMLElement>('[data-tutorial-target], .loom-start-cue'));
 		}
 		// Each hole takes its element's own shape: a target's is padded, a
 		// cue's cut exactly to it.
@@ -217,18 +217,22 @@ function contentRect(el: HTMLElement): DOMRect | null {
 }
 
 /** Scrolls `el`'s nearest scrolling ancestor — that one only, never the
- *  ancestors beyond it — so `el` sits a quarter of the way down it, unless
- *  it's already fully in view. */
-function reveal(el: HTMLElement): void {
+ *  ancestors beyond it — so `el` and whichever of `all` share that ancestor
+ *  sit up to a quarter of the way down it, unless they're already fully in
+ *  view. Too tall to fit, their top shows. */
+function reveal(el: HTMLElement, all: Iterable<HTMLElement>): void {
 	let box = el.parentElement;
 	while (box && !(box.scrollHeight > box.clientHeight && /auto|scroll/.test(getComputedStyle(box).overflowY))) {
 		box = box.parentElement;
 	}
 	if (!box) return;
-	const r = el.getBoundingClientRect();
+	const within = [...all].filter((x) => box.contains(x)).map((x) => x.getBoundingClientRect());
+	const top = Math.min(...within.map((r) => r.top));
+	const bottom = Math.max(...within.map((r) => r.bottom));
 	const b = box.getBoundingClientRect();
-	if (r.top >= b.top && r.bottom <= b.bottom) return;
-	box.scrollBy({ top: r.top - b.top - b.height / 4, behavior: 'smooth' });
+	if (top >= b.top && bottom <= b.bottom) return;
+	const above = Math.max(0, Math.min(b.height / 4, b.height - (bottom - top) - 12));
+	box.scrollBy({ top: top - b.top - above, behavior: 'smooth' });
 }
 
 /** The cue arrows' paths: under a button turning up to it (`up`), sideways

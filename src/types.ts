@@ -172,7 +172,13 @@ export const FM = {
 	tags: 'loomTags',
 	relationships: 'loomRelationships',
 	sessionNotes: 'loomSessionNotes',
+	/** Session only: the real-world day it was played; its file is named after it. */
 	date: 'loomDate',
+	/** Any chronology type: when it happened in the story's own world, as typed
+	 *  (story-date.ts). Absent = now: it happens where it's told. */
+	storyDate: 'loomStoryDate',
+	/** Its place on the World timeline when picked by hand (`storeSpot`). */
+	storyPos: 'loomStoryPos',
 	attendance: 'loomAttendance',
 	parentLocation: 'loomParentLocation',
 	sublocationOrder: 'loomSublocationOrder',
@@ -251,9 +257,6 @@ export const FM = {
 	 *  triggers (`recomputeEventLocks` in gm-lock.ts) — never derived live
 	 *  by the graph or timeline, which just read it. */
 	eventLockReasons: 'loomEventLockReasons',
-	/** GM projects, characters: preplanned lines / speech-style examples for an
-	 *  NPC, one entry per line. Free-form text, no links resolved. */
-	npcLines: 'loomNpcLines',
 	/** Writer projects, acts: the title as it should appear in the exported
 	 *  script. Fountain sections (`# Act`) are navigation-only and never
 	 *  export, so an exported act/act title has to be emitted separately as
@@ -373,13 +376,10 @@ export function formatTimestamp(ms: number): string {
 	)}:${p(d.getSeconds())}`;
 }
 
-export type CalendarId = 'gregorian' | 'custom';
-
 /**
- * A parsed date. `sortKey` is calendar-agnostic (year/month/day packed into a
- * monotonically sortable number), so timeline/graph ordering never depends on
- * JS `Date`. Display formatting happens separately via the owning project's
- * config (see calendar.ts).
+ * A session's real-world day. `sortKey` packs year/month/day into one sortable
+ * number, so ordering never depends on JS `Date`. Display formatting happens
+ * separately via the owning project's config (see calendar.ts).
  */
 export interface LoomDate {
 	raw: string;
@@ -387,7 +387,6 @@ export interface LoomDate {
 	year: number;
 	month: number;
 	day: number;
-	calendar: CalendarId;
 }
 
 /** A session-scoped note as declared in one note's frontmatter: freeform text
@@ -494,6 +493,8 @@ export interface EntityRecord {
 	path: string;
 	/** Display name = file basename (renames propagate). Sessions display their date instead. */
 	name: string;
+	/** The note's native `aliases` other than its own name. */
+	aliases: string[];
 	type: EntityType;
 	/** Root folder path of the owning project. */
 	project: string;
@@ -504,7 +505,12 @@ export interface EntityRecord {
 	relationships: RelationshipDecl[];
 	/** Session-scoped notes; each picked session becomes a connection. */
 	sessionNotes: SessionNoteDecl[];
+	/** Session only: the real-world day it was played. */
 	date: LoomDate | null;
+	/** When it happened in the story's world, as typed; '' = now. */
+	storyDate: string;
+	/** Its hand-picked place on the World timeline, or null. */
+	storyPos: number | null;
 	/** Session only: linkpaths of attending PC characters. These are hidden
 	 *  connections — deliberately no graph edges or side-panel entries. */
 	attendance: string[];
@@ -586,8 +592,6 @@ export interface EntityRecord {
 	/** Events in a GM project: why `eventKind` is `locked`, or [] when it
 	 *  isn't. See `FM.eventLockReasons`. */
 	eventLockReasons: string[];
-	/** Characters in a GM project: preplanned lines / speech-style examples. */
-	npcLines: string[];
 	/** Acts: title as it should appear in the exported script; '' falls back
 	 *  to the act's own name. */
 	displayTitle: string;
@@ -650,6 +654,7 @@ export function pcGroupStub(projectRoot: string, name = PC_GROUP_NAME): EntityRe
 	return {
 		path: PC_GROUP_VALUE,
 		name,
+		aliases: [],
 		type: 'faction',
 		project: projectRoot,
 		loomTags: [],
@@ -657,6 +662,8 @@ export function pcGroupStub(projectRoot: string, name = PC_GROUP_NAME): EntityRe
 		relationships: [],
 		sessionNotes: [],
 		date: null,
+		storyDate: '',
+		storyPos: null,
 		attendance: [],
 		parentLocation: null,
 		sublocationOrder: [],
@@ -683,7 +690,6 @@ export function pcGroupStub(projectRoot: string, name = PC_GROUP_NAME): EntityRe
 		improvised: false,
 		specialConditions: [],
 		eventLockReasons: [],
-		npcLines: [],
 		displayTitle: '',
 		sceneId: '',
 		sceneIntExt: '',
@@ -726,6 +732,12 @@ export const QUEST_OUTCOMES = ['completed', 'abandoned', 'failed'] as const;
  *  (still active) first, so it only sees `QUEST_OUTCOMES` values. */
 export function questOutcomeLabel(outcome: string): string {
 	return t(`entityType.quest.outcomes.${outcome}` as LocaleKey);
+}
+
+/** A GM event's status, translated ('' reads as Planned). */
+export function eventStatusLabel(kind: EventKind | ''): string {
+	const k = kind || 'planned';
+	return t(`view.entity.event.status${k.charAt(0).toUpperCase()}${k.slice(1)}` as LocaleKey);
 }
 
 /**

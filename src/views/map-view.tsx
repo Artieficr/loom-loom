@@ -40,26 +40,29 @@ import {
 	mapsLabel,
 } from '../types';
 import { linkTargetOf, ProjectDef } from '../indexer';
-import { ConfirmModal, TextInputModal, ensureFolder } from '../project';
+import { ConfirmModal, TextInputModal, createAction, ensureFolder } from '../project';
 import { IconPickerModal } from './icon-picker';
 import type LoomLoomPlugin from '../main';
 import { LoomReactView } from './react-view';
-import { EntityChip, Icon, SearchableSelect, ViewShell, noProjectMessage } from './common';
+import { EntityChip, Icon, SearchableSelect, StartCue, ViewShell, noProjectMessage } from './common';
+import { TutorialStep, advanceTutorial, currentTutorialStep } from '../tutorial';
 import { recordLabel } from '../display';
 import { resolveProject, useIndexVersion } from './hooks';
 import {
 	Displacement,
 	HOLD_MS,
+	hasRoom,
 	PanState,
 	focusCamera,
 	focusNeighborhood,
 	panMove,
 	runSpring,
 	useCameraAnimation,
+	useCanvasZoom,
 	zoomAt,
 } from './mini-graph';
 import { EdgeRoute, LANE_EPSILON, edgePoints, packLanes, roundedPath } from '../graph/routing';
-import { t } from '../i18n';
+import { LocaleKey, t } from '../i18n';
 import { projectPath } from '../naming';
 
 /** One drawn zone: a polygon associated (optionally) with a location, which
@@ -197,9 +200,11 @@ const CLOSE_SNAP = 12; // screen px to the first vertex that closes a draft
 const VERTEX_R = 5; // handle radius (screen px)
 const CLICK_SLOP = 4; // px of movement below which a node press counts as a click
 const NODE_DBL_MS = 220; // short double-click window on a node (open its page)
+const FINGER_HOLD_MS = 500; // a finger held this long asks for the context menu
 const DELETE_SCRUB_MS = 3000; // grace period before a deleted note's map pins are cleared
 const DEFAULT_ROAD_WIDTH = 280; // world units — only for a stored road with no valid width
 const MIN_VERTEX_DIST = 12; // screen px — clicks nearer than this to the last vertex don't add one
+const FINGER_REACH = 2; // both of those for a finger, which aims less precisely
 const SUB_NODE_SCALE = 0.72; // an item pin or sublocation node is this fraction of its zone's node size
 const MIN_SUB_NODE_SIZE = 6; // px floor — a pin never shrinks past this
 
@@ -337,6 +342,16 @@ function IconPaths({ id, ...attrs }: { id: string } & SVGProps<SVGGElement>) {
 	}, [id]);
 	return <g ref={ref} {...attrs} />;
 }
+
+/** The Maps tutorial steps' cues (tutorial.ts); `next` adds a Next button. */
+const MAP_CUES: Partial<Record<TutorialStep, { key: LocaleKey; next?: true }>> = {
+	mapsZoom: { key: 'tutorial.mapsZoom', next: true },
+	mapsFocus: { key: 'tutorial.mapsFocus' },
+	mapsDraw: { key: 'tutorial.mapsDraw' },
+	mapsLink: { key: 'tutorial.mapsLink', next: true },
+	mapsSnap: { key: 'tutorial.mapsSnap', next: true },
+	mapsElements: { key: 'tutorial.mapsElements', next: true },
+};
 
 /** A node-size preset, or undefined when the value isn't one. */
 function parsePreset(v: unknown): NodeSizePreset | undefined {
@@ -1665,8 +1680,9 @@ function MapCanvas({ view, projectRoot }: { view: MapView; projectRoot: string |
 		[plugin]
 	);
 	useEffect(() => {
-		if (project && activeIdRef.current) saveCamera(cameraKey(activeIdRef.current), camera);
-	}, [camera, project, saveCamera, cameraKey]);
+		// What was framed without room for it isn't worth keeping.
+		if (activeIdRef.current && hasRoom(wrapRef.current)) saveCamera(cameraKey(activeIdRef.current), camera);
+	}, [camera, saveCamera, cameraKey]);
 	/** Restores a map page's remembered camera; a page without one opens framing
 	 *  everything on it (an empty page: centered at DEFAULT_K). */
 	const restoreCamera = useCallback(
@@ -1677,8 +1693,7 @@ function MapCanvas({ view, projectRoot }: { view: MapView; projectRoot: string |
 				return;
 			}
 			const el = wrapRef.current;
-			const w = el?.clientWidth ?? 900;
-			const h = el?.clientHeight ?? 600;
+			const [w, h] = hasRoom(el) ? [el.clientWidth, el.clientHeight] : [900, 600];
 			setCamera(
 				(page && fitCamera(page.zones, page.images, w, h)) ?? { k: DEFAULT_K, tx: w / 2, ty: h / 2 }
 			);
@@ -1699,7 +1714,7 @@ function MapCanvas({ view, projectRoot }: { view: MapView; projectRoot: string |
 	const [zones, setZones] = useState<MapZone[]>([]);
 	const zonesRef = useRef(zones);
 	zonesRef.current = zones;
-	const [tool, setTool] = useState<'select' | 'draw' | 'road' | 'rect'>('select');
+	const [tool, setTool] = useState<'select' | 'draw' | 'road' | 'rect' | 'corners'>('select');
 	/** Live preview rectangle while dragging with the rectangle tool (world). */
 	const [rectPreview, setRectPreview] = useState<{ x0: number; y0: number; x1: number; y1: number } | null>(null);
 	/** Marquee selection box (Ctrl+drag on empty space), in world coords. */
@@ -1928,6 +1943,42 @@ function MapCanvas({ view, projectRoot }: { view: MapView; projectRoot: string |
 		setSubGraph(null);
 	}, [camera.k]);
 	const [menu, setMenu] = useState<Menu>(null);
+
+	// --- Tutorial ---------------------------------------------------------------
+	// The Maps steps (tutorial.ts): completions here, cues and lit targets in the JSX.
+	const tutorialStep = currentTutorialStep(project?.config);
+	const tutorialDone = (step: TutorialStep) => {
+		if (project && tutorialStep === step) advanceTutorial(plugin, project, step);
+	};
+	useEffect(() => {
+		if (project && tutorialStep === 'openMaps') advanceTutorial(plugin, project, 'openMaps');
+		else if (project && tutorialStep === 'mapsElements' && drawerOpen.elements) advanceTutorial(plugin, project, 'mapsElements');
+	}, [tutorialStep, subGraph, drawerOpen.elements, project, plugin]);
+	// Drawing a zone, then linking one to a location: seen as the page gaining a
+	// zone, then a linked one.
+	const zoneCounts = useRef<{ page: string; zones: number; linked: number } | null>(null);
+	useEffect(() => {
+		const now = { page: activeId, zones: zones.length, linked: zones.filter((z) => z.location !== null).length };
+		const before = zoneCounts.current;
+		zoneCounts.current = now;
+		if (!before || before.page !== now.page) return;
+		if (now.zones > before.zones) tutorialDone('mapsDraw');
+		if (now.linked > before.linked) tutorialDone('mapsLink');
+	}, [zones, activeId]);
+	// The focus graph's step takes opening it and closing it again: it covers
+	// the map the next steps need.
+	const focusSeen = useRef(false);
+	useEffect(() => {
+		if (tutorialStep !== 'mapsFocus') return;
+		if (subGraph) focusSeen.current = true;
+		else if (focusSeen.current) tutorialDone('mapsFocus');
+	}, [subGraph, tutorialStep]);
+	/** The cue over the canvas for the current step, with a Next button where
+	 *  the step is something to read or try rather than one action that ends it. */
+	const cue = tutorialStep ? MAP_CUES[tutorialStep] : undefined;
+	const mapCue = cue
+		? { text: t(tutorialStep === 'mapsFocus' && subGraph ? 'tutorial.mapsFocusClose' : cue.key), next: cue.next && tutorialStep ? () => tutorialDone(tutorialStep) : undefined }
+		: null;
 	/** Where the last menu was opened in world space (a new node lands here). */
 	const menuWorld = useRef<{ x: number; y: number } | null>(null);
 	/** Hidden file picker for a background-image import, and the world point the
@@ -1937,6 +1988,7 @@ function MapCanvas({ view, projectRoot }: { view: MapView; projectRoot: string |
 
 	// --- Persistence (multi-map) ---------------------------------------------
 	const mapsPath = useMemo(() => (project ? mapsFilePath(project) : null), [project]);
+	const root = project?.root;
 	/** The Maps file's text as this view last read or wrote it — a modify event
 	 *  carrying anything else came from outside. */
 	const lastText = useRef<string | null>(null);
@@ -1945,7 +1997,11 @@ function MapCanvas({ view, projectRoot }: { view: MapView; projectRoot: string |
 	 *  by `activeZones` (the live working copy). */
 	const writeMaps = useCallback(
 		async (activeZones: MapZone[]) => {
-			if (!mapsPath) return;
+			// Looked up at each save: one can still be waiting when the project
+			// gets a new name, and the file with it, or is deleted.
+			const now = root === undefined ? undefined : plugin.indexer.getProjectByRoot(root);
+			if (!now) return;
+			const path = mapsFilePath(now);
 			const data: MapsFile = {
 				version: 2,
 				activeId: activeIdRef.current || null,
@@ -1956,15 +2012,15 @@ function MapCanvas({ view, projectRoot }: { view: MapView; projectRoot: string |
 			};
 			const text = JSON.stringify(data, null, '\t');
 			lastText.current = text;
-			const existing = plugin.app.vault.getFileByPath(mapsPath);
+			const existing = plugin.app.vault.getFileByPath(path);
 			if (existing) {
 				await plugin.app.vault.modify(existing, text);
 				return;
 			}
-			await ensureFolder(plugin.app, mapsPath.slice(0, mapsPath.lastIndexOf('/')));
-			await plugin.app.vault.create(mapsPath, text);
+			await ensureFolder(plugin.app, path.slice(0, path.lastIndexOf('/')));
+			await plugin.app.vault.create(path, text);
 		},
-		[mapsPath, plugin]
+		[root, plugin]
 	);
 	const saveLater = useMemo(() => debounce((next: MapZone[]) => void writeMaps(next), 500, true), [writeMaps]);
 	/** Shows a read Maps file: stays on page `keep` when it still exists (and on
@@ -2003,7 +2059,7 @@ function MapCanvas({ view, projectRoot }: { view: MapView; projectRoot: string |
 					file = null;
 				}
 			}
-			if (!cancelled) showMaps(file ?? { version: 2, activeId: null, maps: defaultPages() }, '');
+			if (!cancelled) showMaps(file ?? { version: 2, activeId: null, maps: defaultPages() }, activeIdRef.current);
 		})();
 		return () => {
 			cancelled = true;
@@ -2233,15 +2289,6 @@ function MapCanvas({ view, projectRoot }: { view: MapView; projectRoot: string |
 	const beginPending = useCallback(() => {
 		if (!pendingSnap.current) pendingSnap.current = cloneState();
 	}, [cloneState]);
-	const commitPending = useCallback(() => {
-		const prev = pendingSnap.current;
-		pendingSnap.current = null;
-		if (!prev) return;
-		if (JSON.stringify(prev) === JSON.stringify(cloneState())) return;
-		history.current.undo.push(prev);
-		if (history.current.undo.length > HISTORY_CAP) history.current.undo.shift();
-		history.current.redo = [];
-	}, [cloneState]);
 	const restoreState = useCallback(
 		(s: MapState) => {
 			setMenu(null);
@@ -2250,6 +2297,23 @@ function MapCanvas({ view, projectRoot }: { view: MapView; projectRoot: string |
 			saveLater(s.zones);
 		},
 		[putActive, saveLater]
+	);
+	/** Ends a coalesced gesture: what it changed becomes one undo step, or, when
+	 *  its press was cancelled, is put back. */
+	const endPending = useCallback(
+		(keep: boolean) => {
+			const prev = pendingSnap.current;
+			pendingSnap.current = null;
+			if (!prev || JSON.stringify(prev) === JSON.stringify(cloneState())) return;
+			if (!keep) {
+				restoreState(prev);
+				return;
+			}
+			history.current.undo.push(prev);
+			if (history.current.undo.length > HISTORY_CAP) history.current.undo.shift();
+			history.current.redo = [];
+		},
+		[cloneState, restoreState]
 	);
 	const undo = useCallback(() => {
 		const h = history.current;
@@ -2265,11 +2329,11 @@ function MapCanvas({ view, projectRoot }: { view: MapView; projectRoot: string |
 	}, [cloneState, restoreState]);
 	// End any coalesced gesture (drag / panel slider) on pointerup.
 	useEffect(() => {
-		const onUp = () => commitPending();
+		const onUp = () => endPending(true);
 		const ownerWin = wrapRef.current?.win ?? activeWindow;
 		ownerWin.addEventListener('pointerup', onUp);
 		return () => ownerWin.removeEventListener('pointerup', onUp);
-	}, [commitPending]);
+	}, [endPending]);
 
 	// --- Map pages (create / switch / rename / delete / nest) ----------------
 	/** Writes a new pages list (metadata change) keeping the live active zones. */
@@ -2376,39 +2440,26 @@ function MapCanvas({ view, projectRoot }: { view: MapView; projectRoot: string |
 	/** Scales the element being left-dragged by `f`; false when nothing is held.
 	 *  Set each render beside the drag machinery. */
 	const scaleHeld = useRef<(f: number) => boolean>(() => false);
-	// Wheel zoom around the cursor — or, while an element is held, its scale.
-	useEffect(() => {
-		const el = wrapRef.current;
-		if (!el) return;
-		const onWheel = (e: WheelEvent) => {
-			// Over a menu/dropdown/panel, let the wheel scroll that instead of zooming.
-			if ((e.target as HTMLElement).closest('.loom-map-menu, .loom-combo-menu, .loom-map-panel, .loom-map-elements')) return;
-			e.preventDefault();
-			if (scaleHeld.current(Math.exp(-e.deltaY * 0.0015))) return;
-			const rect = el.getBoundingClientRect();
-			const px = e.clientX - rect.left;
-			const py = e.clientY - rect.top;
+	// The wheel and two fingers zoom the map — or, while an element is held, the
+	// wheel scales that.
+	useCanvasZoom(
+		wrapRef,
+		(by, from, to) => {
+			const el = wrapRef.current;
+			if (!el || scaleHeld.current(by)) return;
+			window.cancelAnimationFrame(camRaf.current);
+			const box = el.getBoundingClientRect();
 			const [minK, maxK] = zoomLimits(
 				zonesRef.current,
 				pagesRef.current.find((p) => p.id === activeIdRef.current)?.images ?? [],
-				rect.width,
-				rect.height
+				box.width,
+				box.height
 			);
-			setCamera((c) => {
-				// Never snaps: a camera already outside the range (the content changed
-				// since) just can't go further out of it.
-				const k = Math.max(
-					Math.min(minK, c.k),
-					Math.min(Math.max(maxK, c.k), c.k * Math.exp(-e.deltaY * 0.0015))
-				);
-				const wx = (px - c.tx) / c.k;
-				const wy = (py - c.ty) / c.k;
-				return { k, tx: px - wx * k, ty: py - wy * k };
-			});
-		};
-		el.addEventListener('wheel', onWheel, { passive: false });
-		return () => el.removeEventListener('wheel', onWheel);
-	}, []);
+			setCamera((c) => zoomAt(c, by, from, to, minK, maxK));
+		},
+		// Menus and panels scroll; the focus graph has a zoom of its own.
+		'.loom-map-menu, .loom-combo-menu, .loom-map-panel, .loom-map-elements, .loom-map-focusgraph-layer'
+	);
 
 	const toWorld = useCallback((sx: number, sy: number) => {
 		const c = cameraRef.current;
@@ -2481,6 +2532,11 @@ function MapCanvas({ view, projectRoot }: { view: MapView; projectRoot: string |
 	/** The right button went down during a drag (to turn the element): its
 	 *  context menu is swallowed. Cleared by the next press. */
 	const chorded = useRef(false);
+	/** When the press began, to tell a finger's hold from a tap. */
+	const pressedAt = useRef(0);
+	/** Snapping turned off with its button, for want of an Alt key to hold. */
+	const [snapOff, setSnapOff] = useState(false);
+	const isFree = (e: { altKey: boolean }) => e.altKey || snapOff;
 
 	scaleHeld.current = (f) => {
 		const d = drag.current;
@@ -2534,7 +2590,7 @@ function MapCanvas({ view, projectRoot }: { view: MapView; projectRoot: string |
 			const { sx, sy } = localXY(e.clientX, e.clientY);
 			const w = toWorld(sx, sy);
 			if (d.kind === 'rect' || d.kind === 'marquee') {
-				d.end = d.kind === 'rect' ? clampSub(e.altKey ? w : snapPoint(w, new Set()) ?? w) : { x: w.x, y: w.y };
+				d.end = d.kind === 'rect' ? clampSub(isFree(e) ? w : snapPoint(w, new Set()) ?? w) : { x: w.x, y: w.y };
 				const box = { x0: d.start.x, y0: d.start.y, x1: w.x, y1: w.y };
 				if (d.kind === 'rect') setRectPreview(box);
 				else setMarquee(box);
@@ -2577,7 +2633,7 @@ function MapCanvas({ view, projectRoot }: { view: MapView; projectRoot: string |
 						const end = d.index === 0 ? 'startLoc' : d.index === zz.points.length - 1 ? 'endLoc' : null;
 						const link: Partial<Pick<MapZone, 'startLoc' | 'endLoc'>> = {};
 						if (end) {
-							const az = e.altKey ? null : attachZoneAt(at);
+							const az = isFree(e) ? null : attachZoneAt(at);
 							if (az) at = nearestOnPath(at, az.points, true).q;
 							link[end] = az?.location ?? null;
 						}
@@ -2585,7 +2641,7 @@ function MapCanvas({ view, projectRoot }: { view: MapView; projectRoot: string |
 						setZones(zonesRef.current.map((z) => (z.id === d.id ? { ...reshapeRoad(z, pts), ...link } : z)));
 					} else {
 						const parent = zz?.parentZone ? zonesRef.current.find((p) => p.id === zz.parentZone) : null;
-						if (zz && !e.altKey && !(e.ctrlKey || e.metaKey)) {
+						if (zz && !isFree(e) && !(e.ctrlKey || e.metaKey)) {
 							// Snap onto another zone's corner or outline — not onto zones
 							// sharing this very corner, which move along with it, and not
 							// onto its own sub-zones: they fit the zone, never the reverse.
@@ -2611,7 +2667,7 @@ function MapCanvas({ view, projectRoot }: { view: MapView; projectRoot: string |
 									zonesRef.current,
 									d.id,
 									zz.points.map((p, i) => (i === d.index ? at : p)),
-									e.altKey ? false : d.shared
+									isFree(e) ? false : d.shared
 								)
 							);
 					}
@@ -2745,7 +2801,7 @@ function MapCanvas({ view, projectRoot }: { view: MapView; projectRoot: string |
 				);
 			}
 		};
-		const onUp = () => {
+		const onUp = (e: PointerEvent) => {
 			const d = drag.current;
 			drag.current = null;
 			setDragActive(false);
@@ -2757,6 +2813,7 @@ function MapCanvas({ view, projectRoot }: { view: MapView; projectRoot: string |
 			}
 			if (d.kind === 'marquee') {
 				setMarquee(null);
+				setTool('select');
 				selectVertsInBox(d.start, d.end);
 				return;
 			}
@@ -2766,6 +2823,8 @@ function MapCanvas({ view, projectRoot }: { view: MapView; projectRoot: string |
 			// A folded zone has no focus graph (it's already just a node), so a click
 			// there only selects.
 			if (d.kind === 'node' && !d.moved) {
+				// A finger's hold: its menu comes after the release on some systems.
+				if (e.pointerType === 'touch' && e.timeStamp - pressedAt.current >= FINGER_HOLD_MS) return;
 				const z = zonesRef.current.find((zz) => zz.id === d.id);
 				const now = performance.now();
 				const isDbl = lastNodeClick.current.id === d.id && now - lastNodeClick.current.t < NODE_DBL_MS;
@@ -2807,21 +2866,96 @@ function MapCanvas({ view, projectRoot }: { view: MapView; projectRoot: string |
 		const ownerWin = wrapRef.current?.win ?? activeWindow;
 		ownerWin.addEventListener('pointermove', onMove);
 		ownerWin.addEventListener('pointerup', onUp);
-		ownerWin.addEventListener('pointercancel', onUp);
 		return () => {
 			ownerWin.removeEventListener('pointermove', onMove);
 			ownerWin.removeEventListener('pointerup', onUp);
-			ownerWin.removeEventListener('pointercancel', onUp);
 		};
-	}, [dragActive, localXY, toWorld, saveLater, activeImages, putImages, activeLabels, putLabels]);
+	}, [dragActive, snapOff, localXY, toWorld, saveLater, activeImages, putImages, activeLabels, putLabels]);
 
+	/** Ends a press on the map that comes to nothing, putting back what it did:
+	 *  a second finger zooms instead, or a held one opens a menu. */
+	const cancelPress = () => {
+		if (!drag.current) return;
+		drag.current = null;
+		setDragActive(false);
+		setRectPreview(null);
+		setMarquee(null);
+		endPending(false);
+	};
 	// The context menu of a right button pressed mid-drag (to turn) never opens,
 	// wherever it lands — on Linux it fires on the press, elsewhere on release.
-	const swallowChordMenu = (e: ReactMouseEvent) => {
-		if (!drag.current && !chorded.current) return;
+	// A held finger's does, except while drawing: it's resting to aim.
+	const swallowMenu = (e: ReactMouseEvent) => {
+		if ((e.nativeEvent as PointerEvent).pointerType === 'touch') {
+			if (tool === 'select') {
+				cancelPress();
+				return;
+			}
+		} else if (!drag.current && !chorded.current) return;
 		chorded.current = false;
 		e.preventDefault();
 		e.stopPropagation();
+	};
+
+	/** Starts the box that selects every corner inside it. */
+	const startMarquee = (w: Pt) => {
+		drag.current = { kind: 'marquee', start: w, end: w };
+		setMarquee({ x0: w.x, y0: w.y, x1: w.x, y1: w.y });
+		setDragActive(true);
+	};
+
+	/** Adds a corner to the polygon or path being drawn, or finishes it there. */
+	const placeCorner = (e: ReactPointerEvent<SVGSVGElement>) => {
+		const { sx, sy } = localXY(e.clientX, e.clientY);
+		const w = toWorld(sx, sy);
+		const reach = e.pointerType === 'touch' ? FINGER_REACH : 1;
+		if (tool === 'draw') {
+			// A zone closes when the click lands back on its first vertex.
+			if (draft.length >= 3) {
+				const first = screenOf(draft[0].x, draft[0].y);
+				if (Math.hypot(first.x - sx, first.y - sy) <= CLOSE_SNAP * reach) {
+					finishDraft();
+					return;
+				}
+			}
+			// Don't stack a near-duplicate vertex right on top of the last one.
+			if (draft.length > 0) {
+				const lastV = screenOf(draft[draft.length - 1].x, draft[draft.length - 1].y);
+				if (Math.hypot(lastV.x - sx, lastV.y - sy) < MIN_VERTEX_DIST * reach) return;
+			}
+			setDraft((d) => [...d, clampSub(isFree(e) ? w : snapPoint(w, new Set()) ?? w)]);
+			return;
+		}
+
+		// A path (road, river, wall…): each end either SNAPS to a location — a click
+		// inside a location zone attaches it there — or is a free point (anywhere
+		// else, or anywhere with Alt held). The clicks between are waypoints; a
+		// snapped end finishes it, and so does clicking the last point again (or
+		// Enter) for a free end.
+		if (tool === 'road') {
+			// A snapped end goes on the outline point nearest the click, and stays there.
+			const sz = isFree(e) ? null : snapZone(sx, sy);
+			const snap = sz?.location ?? null;
+			const at = sz ? nearestOnPath(w, sz.points, true).q : { x: w.x, y: w.y };
+			if (!roadDraft) {
+				setRoadDraft({ startLoc: snap });
+				setDraft([at]);
+				return;
+			}
+			if (snap && snap !== roadDraft.startLoc) {
+				finishRoad(roadDraft.startLoc, snap, [...draft, at]);
+				return;
+			}
+			if (draft.length > 0) {
+				const lastV = screenOf(draft[draft.length - 1].x, draft[draft.length - 1].y);
+				if (Math.hypot(lastV.x - sx, lastV.y - sy) < MIN_VERTEX_DIST * reach) {
+					if (draft.length >= 2) finishRoad(roadDraft.startLoc, null, draft);
+					return;
+				}
+			}
+			setDraft((d) => [...d, { x: w.x, y: w.y }]);
+			return;
+		}
 	};
 
 	// --- Canvas pointer (draw / select / pan) --------------------------------
@@ -2841,60 +2975,23 @@ function MapCanvas({ view, projectRoot }: { view: MapView; projectRoot: string |
 		// Rectangle tool: press-drag defines the rect.
 		if (tool === 'rect') {
 			if (e.button !== 0) return;
-			const at = clampSub(e.altKey ? w : snapPoint(w, new Set()) ?? w);
+			const at = clampSub(isFree(e) ? w : snapPoint(w, new Set()) ?? w);
 			drag.current = { kind: 'rect', start: at, end: at };
 			setRectPreview({ x0: at.x, y0: at.y, x1: at.x, y1: at.y });
 			setDragActive(true);
 			return;
 		}
 
-		if (tool === 'draw') {
+		if (tool === 'draw' || tool === 'road') {
 			if (e.button !== 0) return;
-			// A zone closes when the click lands back on its first vertex.
-			if (draft.length >= 3) {
-				const first = screenOf(draft[0].x, draft[0].y);
-				if (Math.hypot(first.x - sx, first.y - sy) <= CLOSE_SNAP) {
-					finishDraft();
-					return;
-				}
-			}
-			// Don't stack a near-duplicate vertex right on top of the last one.
-			if (draft.length > 0) {
-				const lastV = screenOf(draft[draft.length - 1].x, draft[draft.length - 1].y);
-				if (Math.hypot(lastV.x - sx, lastV.y - sy) < MIN_VERTEX_DIST) return;
-			}
-			setDraft((d) => [...d, clampSub(e.altKey ? w : snapPoint(w, new Set()) ?? w)]);
+			// A finger first shows where the corner would land.
+			if (e.pointerType === 'touch') onCanvasPointerMove(e);
+			else placeCorner(e);
 			return;
 		}
 
-		// A path (road, river, wall…): each end either SNAPS to a location — a click
-		// inside a location zone attaches it there — or is a free point (anywhere
-		// else, or anywhere with Alt held). The clicks between are waypoints; a
-		// snapped end finishes it, and so does clicking the last point again (or
-		// Enter) for a free end.
-		if (tool === 'road') {
-			if (e.button !== 0) return;
-			// A snapped end goes on the outline point nearest the click, and stays there.
-			const sz = e.altKey ? null : snapZone(sx, sy);
-			const snap = sz?.location ?? null;
-			const at = sz ? nearestOnPath(w, sz.points, true).q : { x: w.x, y: w.y };
-			if (!roadDraft) {
-				setRoadDraft({ startLoc: snap });
-				setDraft([at]);
-				return;
-			}
-			if (snap && snap !== roadDraft.startLoc) {
-				finishRoad(roadDraft.startLoc, snap, [...draft, at]);
-				return;
-			}
-			if (draft.length > 0) {
-				const lastV = screenOf(draft[draft.length - 1].x, draft[draft.length - 1].y);
-				if (Math.hypot(lastV.x - sx, lastV.y - sy) < MIN_VERTEX_DIST) {
-					if (draft.length >= 2) finishRoad(roadDraft.startLoc, null, draft);
-					return;
-				}
-			}
-			setDraft((d) => [...d, { x: w.x, y: w.y }]);
+		if (tool === 'corners') {
+			if (e.button === 0) startMarquee(w);
 			return;
 		}
 
@@ -2953,9 +3050,7 @@ function MapCanvas({ view, projectRoot }: { view: MapView; projectRoot: string |
 		// Ctrl+drag on empty space draws a marquee to multi-select vertices;
 		// otherwise a plain drag pans. A plain empty click clears any selection.
 		if (e.button === 0 && (e.ctrlKey || e.metaKey)) {
-			drag.current = { kind: 'marquee', start: w, end: w };
-			setMarquee({ x0: w.x, y0: w.y, x1: w.x, y1: w.y });
-			setDragActive(true);
+			startMarquee(w);
 			return;
 		}
 		if (selectedVerts.size > 0) setSelectedVerts(new Set());
@@ -2971,10 +3066,10 @@ function MapCanvas({ view, projectRoot }: { view: MapView; projectRoot: string |
 		if (tool === 'draw' || tool === 'road') {
 			el?.classList.remove('loom-map-edge-hover');
 			// A path's preview line snaps to the location it would attach to.
-			const sz = tool === 'road' && !e.altKey ? snapZone(sx, sy) : null;
+			const sz = tool === 'road' && !isFree(e) ? snapZone(sx, sy) : null;
 			const w = toWorld(sx, sy);
 			// A polygon corner snaps onto other zones' corners and outlines.
-			const snapped = tool === 'draw' && !e.altKey ? snapPoint(w, new Set()) : null;
+			const snapped = tool === 'draw' && !isFree(e) ? snapPoint(w, new Set()) : null;
 			cursorSnap.current = !!sz || !!snapped;
 			setCursor(sz ? nearestOnPath(w, sz.points, true).q : clampSub(snapped ?? w));
 			return;
@@ -3293,7 +3388,9 @@ function MapCanvas({ view, projectRoot }: { view: MapView; projectRoot: string |
 		const ctr = centroid(zone.points);
 		menuWorld.current = ctr;
 		setSelectedZone(zone.id);
-		setMenu({ kind: 'zone', id: zone.id, wx: ctr.x, wy: ctr.y });
+		// Above the shape: over its centre the bar would cover a small one's
+		// corner handles.
+		setMenu({ kind: 'zone', id: zone.id, wx: ctr.x, wy: Math.min(...zone.points.map((p) => p.y)) });
 	};
 	const finishDraft = () => {
 		if (draft.length < 3) return;
@@ -3529,7 +3626,7 @@ function MapCanvas({ view, projectRoot }: { view: MapView; projectRoot: string |
 				.filter((r) => r.parentLocation === null)
 				.map((r) => ({ value: linkTargetOf(r), label: recordLabel(r, project) }))
 				.sort((a, b) => a.label.localeCompare(b.label)),
-		[plugin, project]
+		[plugin, project, indexVersion]
 	);
 	// Locations already placed on this map — the location picker won't re-offer
 	// them (a location gets one zone per map).
@@ -4530,10 +4627,22 @@ function MapCanvas({ view, projectRoot }: { view: MapView; projectRoot: string |
 								e.stopPropagation();
 								const min = z.kind === 'road' ? 2 : 3;
 								if (z.points.length <= min) return;
-								snapshot();
-								const pts = z.points.filter((_, idx) => idx !== i);
-								if (z.kind === 'road') updateZone(z.id, { points: pts });
-								else commit(withOutline(zonesRef.current, z.id, pts));
+								const remove = () => {
+									snapshot();
+									const pts = z.points.filter((_, idx) => idx !== i);
+									if (z.kind === 'road') updateZone(z.id, { points: pts });
+									else commit(withOutline(zonesRef.current, z.id, pts));
+								};
+								if ((e.nativeEvent as PointerEvent).pointerType !== 'touch') {
+									remove();
+									return;
+								}
+								// A finger may just be resting on it before a drag.
+								const m = new ObsidianMenu();
+								m.addItem((item) =>
+									item.setTitle(t('view.map.deleteCorner')).setIcon('trash-2').setWarning(true).onClick(remove)
+								);
+								m.showAtPosition({ x: e.clientX, y: e.clientY });
 							}}
 						/>
 					);
@@ -4543,7 +4652,7 @@ function MapCanvas({ view, projectRoot }: { view: MapView; projectRoot: string |
 	};
 
 	return (
-		<ViewShell view={view} project={project} title={mapsLabel()} railActive="map">
+		<ViewShell view={view} project={project} title={mapsLabel()} railActive="map" tutorialPage="map">
 			<div className={`loom-map-frame${dragActive ? ' loom-map-frame-dragging' : ''}`}>
 			{/* The padding between the nav rail and the canvas: hovering it opens the
 			    Maps drawer too, so overshooting the edge tab still works. */}
@@ -4565,9 +4674,19 @@ function MapCanvas({ view, projectRoot }: { view: MapView; projectRoot: string |
 				className={tool !== 'select' ? 'loom-map-wrap loom-map-drawing' : 'loom-map-wrap'}
 				ref={wrapRef}
 				style={pageBg ? ({ '--loom-map-bg': pageBg } as CSSProperties) : undefined}
-				onPointerDownCapture={() => (chorded.current = false)}
-				onContextMenuCapture={swallowChordMenu}
+				onPointerDownCapture={(e) => {
+					chorded.current = false;
+					pressedAt.current = e.timeStamp;
+				}}
+				onPointerCancel={cancelPress}
+				onContextMenuCapture={swallowMenu}
+				data-tutorial-target={mapCue && tutorialStep !== 'mapsElements' ? '' : undefined}
 			>
+				{mapCue ? (
+					<div className="loom-graph-cue">
+						<StartCue key={tutorialStep} inline text={mapCue.text} onNext={mapCue.next} />
+					</div>
+				) : null}
 				<MapsPanel
 					plugin={plugin}
 					pages={pages}
@@ -4591,6 +4710,9 @@ function MapCanvas({ view, projectRoot }: { view: MapView; projectRoot: string |
 					className="loom-map-svg"
 					onPointerDown={onCanvasPointerDown}
 					onPointerMove={onCanvasPointerMove}
+					onPointerUp={(e) => {
+						if (e.pointerType === 'touch') placeCorner(e);
+					}}
 					onContextMenu={onContextMenu}
 					onDoubleClick={onCanvasDoubleClick}
 					onDragOver={(e) => {
@@ -5414,9 +5536,41 @@ function MapCanvas({ view, projectRoot }: { view: MapView; projectRoot: string |
 				{/* Top-right controls: fit-all + search, in a row. They step aside
 				    (left) while the Elements drawer is out. */}
 				<div className="loom-map-controls">
+					{/* What Alt, Ctrl and the right button do, for a finger. */}
+					{tool !== 'select' ? (
+						<button
+							className="loom-map-icon-btn loom-touch-only"
+							aria-label={t('view.map.stopDrawing')}
+							onClick={() => {
+								cancelDraft();
+								setTool('select');
+							}}
+						>
+							<Icon name="x" />
+						</button>
+					) : null}
+					<button
+						className={tool === 'corners' ? 'loom-map-icon-btn loom-touch-only loom-filter-active' : 'loom-map-icon-btn loom-touch-only'}
+						aria-label={t('view.map.selectCorners')}
+						onClick={() => {
+							cancelDraft();
+							setMenu(null);
+							setTool('corners');
+						}}
+					>
+						<Icon name="square-dashed-mouse-pointer" />
+					</button>
+					<button
+						className={snapOff ? 'loom-map-icon-btn loom-touch-only' : 'loom-map-icon-btn loom-touch-only loom-filter-active'}
+						aria-label={t('view.map.snapping')}
+						aria-pressed={!snapOff}
+						onClick={() => setSnapOff(!snapOff)}
+					>
+						<Icon name="magnet" />
+					</button>
 					{/* Fit-all sits left of the search, clear of the right edge (where
 					    the Elements drawer's hover strip is). */}
-					<button className="loom-map-icon-btn loom-map-fit" aria-label={t('view.map.fitAllAria')} onClick={fitAll}>
+					<button className="loom-map-icon-btn" aria-label={t('view.map.fitAllAria')} onClick={fitAll}>
 						<Icon name="maximize" />
 					</button>
 					<div className="loom-map-search">
@@ -5462,6 +5616,7 @@ function MapCanvas({ view, projectRoot }: { view: MapView; projectRoot: string |
 				    label faded out at this zoom). A row flies to it and selects it.
 				    Slides out on hover like the Maps drawer, pins open. */}
 				<ElementsPanel
+					tutorialLit={tutorialStep === 'mapsElements'}
 					query={elementQuery}
 					clickMode={drawerClick.elements}
 					open={drawerOpen.elements}
@@ -5550,7 +5705,7 @@ function MapCanvas({ view, projectRoot }: { view: MapView; projectRoot: string |
 						focusText={menu.focus}
 						sizeRange={labelSizeRange()}
 						onEditStart={beginPending}
-						onEditEnd={commitPending}
+						onEditEnd={() => endPending(true)}
 						onText={(text) => patchLabel(menuLabel.id, { text })}
 						onTextDone={() => {
 							// A label emptied out is removed (inside the same undo step).
@@ -5558,7 +5713,7 @@ function MapCanvas({ view, projectRoot }: { view: MapView; projectRoot: string |
 								putLabels(activeLabels().filter((l) => l.id !== menuLabel.id));
 								setMenu(null);
 							}
-							commitPending();
+							endPending(true);
 						}}
 						onSize={(size) => patchLabel(menuLabel.id, { size })}
 						onDelete={() => {
@@ -5584,6 +5739,7 @@ function MapCanvas({ view, projectRoot }: { view: MapView; projectRoot: string |
 						locationName={locationName(menuZone.location)}
 						locationOptions={locationOptions}
 						usedLocations={usedLocations}
+						createLocation={(onCreated) => createAction(plugin, 'location', project, { onCreated })}
 						mapPageOptions={mapPageOptions}
 						pageName={pageName}
 						doorPinned={new Set(menuZone.doors.map((d) => d.page))}
@@ -5624,7 +5780,7 @@ function MapCanvas({ view, projectRoot }: { view: MapView; projectRoot: string |
 							beginPending();
 							updateZone(menuZone.id, { name });
 						}}
-						onNameDone={commitPending}
+						onNameDone={() => endPending(true)}
 						onToggleNamed={() => {
 							snapshot();
 							const z = menuZone;
@@ -6013,6 +6169,7 @@ function ZonePanel({
 	locationName,
 	locationOptions,
 	usedLocations,
+	createLocation,
 	mapPageOptions,
 	pageName,
 	doorPinned,
@@ -6057,6 +6214,8 @@ function ZonePanel({
 	locationName: string;
 	locationOptions: { value: string; label: string }[];
 	usedLocations: Set<string>;
+	/** The location picker's "+ Create new location". */
+	createLocation: (onCreated: (file: TFile) => void) => ReturnType<typeof createAction>;
 	mapPageOptions: { value: string; label: string }[];
 	pageName: (id: string) => string;
 	doorPinned: Set<string>;
@@ -6172,6 +6331,10 @@ function ZonePanel({
 						// Only grab the caret when changing a link on purpose (the pen
 						// button) — a fresh zone may well be terrain, not a location.
 						autoFocus={editingLoc}
+						action={createLocation((file) => {
+							onPickLocation(file.basename);
+							setEditingLoc(false);
+						})}
 						onPick={(target) => {
 							onPickLocation(target);
 							setEditingLoc(false);
@@ -6507,6 +6670,7 @@ function pinOnEmptyRightClick(togglePin: () => void) {
  *  group collapsible (empty groups left out) — the Maps drawer mirrored: a tab
  *  on the right edge, slides out on hover, pins open. */
 function ElementsPanel({
+	tutorialLit,
 	query,
 	clickMode,
 	open,
@@ -6514,6 +6678,8 @@ function ElementsPanel({
 	onToggleOpen,
 	groups,
 }: {
+	/** The tutorial's Elements step lights the drawer. */
+	tutorialLit: boolean;
 	/** The map search's text: only matching elements are listed. */
 	query: string;
 	clickMode: boolean;
@@ -6537,6 +6703,7 @@ function ElementsPanel({
 			className={drawerClass(true, pinned, clickMode, open)}
 			onClick={drawerTabClick(clickMode, onToggleOpen)}
 			onContextMenu={pinOnEmptyRightClick(() => setPinned((v) => !v))}
+			data-tutorial-target={tutorialLit ? '' : undefined}
 		>
 			<div className="loom-map-panel-inner">
 			<div className="loom-map-panel-head">
@@ -7019,20 +7186,11 @@ function FocusGraphLayer({
 		if (closing) camAnim.animate(mapCameraRef.current);
 		// Glides back once, as closing starts.
 	}, [closing]);
-	// Wheel zoom: on-screen node size (unit × k) kept within FG_ZOOM.
-	useEffect(() => {
-		const el = svgRef.current;
-		if (!el) return;
-		const onWheel = (e: WheelEvent) => {
-			e.preventDefault();
-			e.stopPropagation();
-			camAnim.cancel();
-			const rect = el.getBoundingClientRect();
-			setCam((c) => zoomAt(c, e.clientX - rect.left, e.clientY - rect.top, e.deltaY, FG_ZOOM[0] / unit, FG_ZOOM[1] / unit));
-		};
-		el.addEventListener('wheel', onWheel, { passive: false });
-		return () => el.removeEventListener('wheel', onWheel);
-	}, [unit]);
+	// On-screen node size (unit × k) kept within FG_ZOOM.
+	useCanvasZoom(svgRef, (by, from, to) => {
+		camAnim.cancel();
+		setCam((c) => zoomAt(c, by, from, to, FG_ZOOM[0] / unit, FG_ZOOM[1] / unit));
+	});
 	const dispRef = useRef(new Map<string, Displacement>());
 	const springRaf = useRef(0);
 	useEffect(() => () => window.cancelAnimationFrame(springRaf.current), []);
@@ -7441,6 +7599,7 @@ function FocusGraphLayer({
 				panRef.current = null;
 				if (pan && !pan.moved) onClose();
 			}}
+			onPointerCancel={() => (panRef.current = null)}
 		>
 		<g transform={`translate(${cam.tx},${cam.ty}) scale(${cam.k})`} className="loom-map-focusgraph">
 			{routes.map((rt) => {

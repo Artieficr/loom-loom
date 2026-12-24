@@ -1,30 +1,15 @@
-import { CalendarId, LoomDate, PC_GROUP_NAME } from './types';
+import { LoomDate, PC_GROUP_NAME } from './types';
 import { DEFAULT_PROJECT_KIND, DEFAULT_WRITER_MODE, ProjectKind, WriterMode, isProjectKind, isWriterMode } from './project-kind';
 import { TUTORIAL_STEPS, TutorialState } from './tutorial';
 import { SCRIPT_LANGUAGES, ScriptLanguage } from './fountain';
+import { EMPTY_CALENDAR, StoryCalendar } from './story-date';
+import { activeLocale } from './i18n';
 
 /**
- * Calendar & date-format model.
- *
- * Every project has a `ProjectConfig` (stored in its .loom file) holding the
- * display format and an optional custom calendar. Sessions always
- * track real-world (Gregorian) dates; events and everything else use the
- * project's calendar. A `LoomDate` carries its own `calendar` id so the
- * formatter always knows which month names apply.
+ * A project's config (stored in its .loom file) and its real-world dates: the
+ * days sessions are played on. Dates in the story's own world are free text,
+ * see story-date.ts.
  */
-
-export interface MonthDef {
-	/** Empty string means "use the default" (Month N). */
-	name: string;
-	short: string;
-}
-
-export interface CustomCalendarConfig {
-	enabled: boolean;
-	monthCount: number;
-	months: MonthDef[];
-	useShortNames: boolean;
-}
 
 export const DATE_FORMATS = [
 	'MMM Do, YYYY',
@@ -48,12 +33,18 @@ export interface ProjectConfig {
 	/** Writer/Script only: which language's scene-heading prefixes the script
 	 *  offers (fountain.ts `HEADING_PREFIX_KEYS`). */
 	scriptLanguage: ScriptLanguage;
+	/** How session dates are shown. */
 	dateFormat: DateFormat;
-	customCalendar: CustomCalendarConfig;
+	/** The story world's optional calendar. */
+	calendar: StoryCalendar;
 	/** Display name of the virtual Group (the party); '' = the default "Group". */
 	groupName: string;
 	/** The guided tutorial's progress (tutorial.ts); null = off or finished. */
 	tutorial: TutorialState | null;
+	/** A bundled tutorial project (tutorial-project.ts): kept in its own
+	 *  folder and project-manager group, not counted against the free tier,
+	 *  never snapshotted. */
+	tutorialProject: boolean;
 }
 
 export function defaultProjectConfig(kind: ProjectKind = DEFAULT_PROJECT_KIND): ProjectConfig {
@@ -62,9 +53,10 @@ export function defaultProjectConfig(kind: ProjectKind = DEFAULT_PROJECT_KIND): 
 		writerMode: DEFAULT_WRITER_MODE,
 		scriptLanguage: 'en',
 		dateFormat: 'MMM Do, YYYY',
-		customCalendar: { enabled: false, monthCount: 12, months: [], useShortNames: false },
+		calendar: { ...EMPTY_CALENDAR },
 		groupName: '',
 		tutorial: null,
+		tutorialProject: false,
 	};
 }
 
@@ -102,21 +94,18 @@ export function parseProjectConfig(text: string): ProjectConfig {
 			step: (TUTORIAL_STEPS as readonly unknown[]).includes(tut.step) ? tut.step : null,
 			paused: tut.paused === true,
 		};
-		if ((TUTORIAL_STEPS as readonly unknown[]).includes(tut.returnTo)) config.tutorial.returnTo = tut.returnTo;
+		if (typeof tut.openAfter === 'string') config.tutorial.openAfter = tut.openAfter;
 	}
-	const cc = d.customCalendar;
-	if (typeof cc === 'object' && cc !== null) {
-		if (typeof cc.enabled === 'boolean') config.customCalendar.enabled = cc.enabled;
-		if (typeof cc.useShortNames === 'boolean') config.customCalendar.useShortNames = cc.useShortNames;
-		if (typeof cc.monthCount === 'number' && cc.monthCount >= 1 && cc.monthCount <= 100) {
-			config.customCalendar.monthCount = Math.floor(cc.monthCount);
-		}
-		if (Array.isArray(cc.months)) {
-			config.customCalendar.months = cc.months.map((m) => ({
-				name: typeof m?.name === 'string' ? m.name : '',
-				short: typeof m?.short === 'string' ? m.short : '',
-			}));
-		}
+	config.tutorialProject = d.tutorialProject === true;
+	const cal = d.calendar as Partial<StoryCalendar> | undefined;
+	if (typeof cal === 'object' && cal !== null) {
+		const names = (list: unknown): string[] =>
+			Array.isArray(list) ? list.filter((n): n is string => typeof n === 'string' && n.trim() !== '') : [];
+		config.calendar = {
+			present: typeof cal.present === 'string' ? cal.present.trim() : '',
+			months: names(cal.months),
+			eras: names(cal.eras),
+		};
 	}
 	return config;
 }
@@ -129,44 +118,24 @@ export function serializeProjectConfig(config: ProjectConfig): string {
 
 const DATE_RE = /^(\d{1,4})-(\d{1,2})-(\d{1,2})(?!\d)/;
 
-/**
- * Parses a raw frontmatter date value in year-month-day form. `calendar`
- * decides validation bounds: Gregorian months are 1–12 / days 1–31, custom
- * calendars validate against the configured month count.
- */
-export function parseLoomDate(raw: unknown, calendar: CalendarId, config: ProjectConfig): LoomDate | null {
-	if (typeof raw !== 'string' || raw.trim() === '') return null;
+/** Parses a raw frontmatter date in year-month-day form. */
+export function parseLoomDate(raw: unknown): LoomDate | null {
+	if (typeof raw !== 'string') return null;
 	const m = DATE_RE.exec(raw.trim());
 	if (!m) return null;
-	const year = Number(m[1]);
-	const month = Number(m[2]);
-	const day = Number(m[3]);
-	const maxMonth = calendar === 'custom' ? config.customCalendar.monthCount : 12;
-	const maxDay = calendar === 'custom' ? 99 : 31;
-	if (month < 1 || month > maxMonth || day < 1 || day > maxDay) return null;
-	return {
-		raw: raw.trim(),
-		sortKey: year * 10000 + month * 100 + day,
-		year,
-		month,
-		day,
-		calendar,
-	};
+	const [year, month, day] = [Number(m[1]), Number(m[2]), Number(m[3])];
+	if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+	return { raw: raw.trim(), sortKey: year * 10000 + month * 100 + day, year, month, day };
 }
 
-/** The calendar a record's date is read in — sessions are always Gregorian. */
-export function calendarFor(type: string, config: ProjectConfig): CalendarId {
-	return type !== 'session' && config.customCalendar.enabled ? 'custom' : 'gregorian';
+/** Whether a typed session date can be saved: empty (cleared) or readable. An
+ *  unreadable one would drop the session off the timeline and rename its file
+ *  after it. */
+export function isValidDateInput(raw: string): boolean {
+	return raw.trim() === '' || parseLoomDate(raw) !== null;
 }
 
-/** True for an empty date (cleared) or one `parseLoomDate` can read — checked
- *  before a typed date is saved, since an unreadable one silently drops the
- *  record off the timeline (and renames a session's file after it). */
-export function isValidDateInput(raw: string, type: string, config: ProjectConfig): boolean {
-	return raw.trim() === '' || parseLoomDate(raw, calendarFor(type, config), config) !== null;
-}
-
-/** Today as a raw Gregorian date string (YYYY-MM-DD, local time). */
+/** Today as a raw date string (YYYY-MM-DD, local time). */
 export function todayRaw(): string {
 	const now = new Date();
 	return `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())}`;
@@ -195,28 +164,31 @@ function ordinal(day: number): string {
 	}
 }
 
-function monthName(date: LoomDate, config: ProjectConfig, short: boolean): string {
-	if (date.calendar === 'gregorian') {
-		const names = short ? GREGORIAN_SHORT : GREGORIAN_FULL;
-		return names[date.month - 1] ?? String(date.month);
+/** A date written out with its month's name, the way the interface language
+ *  writes dates. */
+function written(date: LoomDate, month: 'short' | 'long', withYear: boolean): string {
+	if (activeLocale() !== 'en') {
+		// setFullYear: the constructor reads years 0–99 as 19xx.
+		const day = new Date(2000, date.month - 1, date.day);
+		day.setFullYear(date.year);
+		const year = withYear ? 'numeric' : undefined;
+		return new Intl.DateTimeFormat(activeLocale(), { day: 'numeric', month, year }).format(day);
 	}
-	const def = config.customCalendar.months[date.month - 1];
-	const full = def?.name.trim() !== '' && def ? def.name : `Month ${date.month}`;
-	if (!short) return full;
-	return def?.short.trim() !== '' && def ? def.short : full;
+	const name = (month === 'short' ? GREGORIAN_SHORT : GREGORIAN_FULL)[date.month - 1];
+	return `${name} ${ordinal(date.day)}${withYear ? `, ${date.year}` : ''}`;
 }
 
-/** Formats a LoomDate per the project's display format. */
+/** Formats a session date per the project's display format. */
 export function formatLoomDate(date: LoomDate, config: ProjectConfig): string {
 	switch (config.dateFormat) {
 		case 'MMM Do, YYYY':
-			return `${monthName(date, config, true)} ${ordinal(date.day)}, ${date.year}`;
+			return written(date, 'short', true);
 		case 'MMMM Do, YYYY':
-			return `${monthName(date, config, false)} ${ordinal(date.day)}, ${date.year}`;
+			return written(date, 'long', true);
 		case 'MMM Do':
-			return `${monthName(date, config, true)} ${ordinal(date.day)}`;
+			return written(date, 'short', false);
 		case 'MMMM Do':
-			return `${monthName(date, config, false)} ${ordinal(date.day)}`;
+			return written(date, 'long', false);
 		case 'YYYY.MM.DD':
 			return `${date.year}.${pad2(date.month)}.${pad2(date.day)}`;
 		case 'MM.DD':
@@ -226,24 +198,8 @@ export function formatLoomDate(date: LoomDate, config: ProjectConfig): string {
 	}
 }
 
-/**
- * Formats a LoomDate in the compact `MMM Do, YYYY` form (e.g. "Jun 2nd, 2026")
- * regardless of the project's configured display format — for tight spots
- * like session pickers. Custom-calendar months without short names fall back
- * to their full name.
- */
-export function formatLoomDateShort(date: LoomDate, config: ProjectConfig): string {
-	return `${monthName(date, config, true)} ${ordinal(date.day)}, ${date.year}`;
-}
-
-/**
- * Formats available for a project. Short-month formats are only offered when
- * the custom calendar either is off (Gregorian shorts always exist) or has
- * short names enabled.
- */
-export function availableDateFormats(config: ProjectConfig): DateFormat[] {
-	if (config.customCalendar.enabled && !config.customCalendar.useShortNames) {
-		return DATE_FORMATS.filter((f) => !f.startsWith('MMM '));
-	}
-	return [...DATE_FORMATS];
+/** A session date in the compact form ("Jun 2nd, 2026") whatever the project's
+ *  display format, for tight spots like session pickers. */
+export function formatLoomDateShort(date: LoomDate): string {
+	return written(date, 'short', true);
 }

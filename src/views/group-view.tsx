@@ -1,5 +1,5 @@
 import { ViewStateResult } from 'obsidian';
-import { MouseEvent as ReactMouseEvent, ReactElement, useState } from 'react';
+import { MouseEvent as ReactMouseEvent, ReactElement, useEffect, useState } from 'react';
 import {
 	ENTITY_META,
 	ENTITY_TYPES,
@@ -28,8 +28,10 @@ import {
 	buildLinkTargetLabels,
 	noProjectMessage,
 	openEntityLink,
+	StartCue,
 	TutorialSpotlight,
 } from './common';
+import { TutorialStep, advanceTutorial, currentTutorialStep } from '../tutorial';
 import { locationLabel } from '../display';
 import { MarkdownField } from './markdown-field';
 import type { LinkOption } from './markdown-field';
@@ -115,7 +117,17 @@ function GroupPage({ view, projectRoot }: { view: GroupView; projectRoot: string
 	/** Year the month grid currently shows; null = latest session year. */
 	const [filterYear, setFilterYear] = useState<number | null>(null);
 	const project = resolveProject(plugin.indexer, projectRoot);
+	// Tutorial: arriving here completes "open the Group"; its sections follow.
+	const tutorialStep = currentTutorialStep(project?.config);
+	useEffect(() => {
+		if (project && tutorialStep === 'openGroup') advanceTutorial(plugin, project, 'openGroup');
+	}, [tutorialStep, project, plugin]);
 	if (!project) return <>{noProjectMessage()}</>;
+	const tutLit = (step: TutorialStep) => (tutorialStep === step ? '' : undefined);
+	const tutCue = (step: TutorialStep, text: string) =>
+		tutorialStep === step ? (
+			<StartCue key={step} inline text={text} onNext={() => advanceTutorial(plugin, project, step)} />
+		) : null;
 
 	const groupName = groupNameOf(project.config);
 	const pcs = plugin.indexer
@@ -211,7 +223,7 @@ function GroupPage({ view, projectRoot }: { view: GroupView; projectRoot: string
 	})();
 
 	const shortSessionLabel = (s: EntityRecord) =>
-		s.date ? formatLoomDateShort(s.date, project.config) : s.name;
+		s.date ? formatLoomDateShort(s.date) : s.name;
 
 	const toggleNotesOrder = () => {
 		plugin.settings.notesNewestFirst = !plugin.settings.notesNewestFirst;
@@ -340,7 +352,7 @@ function GroupPage({ view, projectRoot }: { view: GroupView; projectRoot: string
 	return (
 		<div className="loom-entity-row">
 			<TutorialSpotlight plugin={plugin} project={project} />
-			<NavRail navigator={view} project={project} active="group" />
+			<NavRail navigator={view} project={project} active="group" tutorialPage="group" />
 			<div className="loom-entity">
 				<div className="loom-entity-header">
 					<button
@@ -378,8 +390,9 @@ function GroupPage({ view, projectRoot }: { view: GroupView; projectRoot: string
 					/>
 				</div>
 
-				<div className="loom-field loom-field-sep">
+				<div className="loom-field loom-field-sep" data-tutorial-target={tutLit('groupMembers')}>
 					<span className="loom-field-label">{t('project.createEntity.membersLabel')}</span>
+					{tutCue('groupMembers', t('tutorial.groupMembers'))}
 					<span className="loom-field-label loom-group-sublabel">{t('view.group.alive')}</span>
 					{aliveActive.length > 0 ? (
 						chipRow(aliveActive)

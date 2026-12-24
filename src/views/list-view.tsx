@@ -18,6 +18,7 @@ import {
 	MAPS_ICON,
 	PC_TAG,
 	QUEST_OUTCOMES,
+	eventStatusLabel,
 	questOutcomeLabel,
 	VIEW_LIST,
 	VIEW_MAP,
@@ -46,7 +47,7 @@ import { managedSessionFileName } from '../naming';
 import { reconcileSessionBeforeLink } from '../gm-decision-point';
 import { recomputeEventLocks, waitForMetadataSync } from '../gm-lock';
 import { LocaleKey, article, t } from '../i18n';
-import { TutorialPage, currentTutorialStep, tutorialRoute } from '../tutorial';
+import { currentTutorialStep, tutorialListPageOf, tutorialRoute } from '../tutorial';
 import { linkTargetOf } from '../indexer';
 import { appendLoomList, involveInFirstNote, newNoteEntry, setLoomKey, writeFmAt } from '../fm';
 import { LoomReactView } from './react-view';
@@ -62,7 +63,9 @@ import {
 	StartCue,
 	useCloseOnOutsideClick,
 } from './common';
-import { locationLabel, notesPreview, recordDate, recordLabel } from '../display';
+import { locationLabel, notesPreview, recordLabel } from '../display';
+import { worldOrder } from '../columns';
+import { addStoryDateItem } from './story-date-field';
 import { resolveProject, useIndexVersion } from './hooks';
 import { deleteEntity, deleteEntityMessage } from './script-view';
 import { useScriptBuffer } from './script-buffer';
@@ -116,7 +119,8 @@ function compare(
 	a: EntityRecord,
 	b: EntityRecord,
 	mode: SortMode,
-	appearance?: Map<string, number> | null
+	/** For 'appearance' and an event list's 'date': where each record comes. */
+	place?: Map<string, number> | null
 ): number {
 	switch (mode) {
 		case 'created':
@@ -124,8 +128,8 @@ function compare(
 		case 'modified':
 			return b.modified - a.modified;
 		case 'date': {
-			const ka = a.date?.sortKey ?? Number.POSITIVE_INFINITY;
-			const kb = b.date?.sortKey ?? Number.POSITIVE_INFINITY;
+			const key = (r: EntityRecord) => (place ? place.get(r.path) : r.date?.sortKey) ?? Number.POSITIVE_INFINITY;
+			const [ka, kb] = [key(a), key(b)];
 			return ka === kb ? a.name.localeCompare(b.name) : ka - kb;
 		}
 		case 'order': {
@@ -140,8 +144,8 @@ function compare(
 			// named on a cue (mentioned only in action text, or not in the
 			// script at all) sort after every one that appears, then fall back
 			// to name so the ordering is still stable.
-			const ka = appearance?.get(a.name.trim().toLowerCase()) ?? Number.POSITIVE_INFINITY;
-			const kb = appearance?.get(b.name.trim().toLowerCase()) ?? Number.POSITIVE_INFINITY;
+			const ka = place?.get(a.name.trim().toLowerCase()) ?? Number.POSITIVE_INFINITY;
+			const kb = place?.get(b.name.trim().toLowerCase()) ?? Number.POSITIVE_INFINITY;
 			return ka === kb ? a.name.localeCompare(b.name) : ka - kb;
 		}
 		default:
@@ -149,6 +153,15 @@ function compare(
 	}
 }
 
+
+/** What the tutorial's cue on a list's first row says, per list type. */
+const ROW_CUES: Partial<Record<string, LocaleKey>> = {
+	scene: 'tutorial.openSceneRow',
+	chapter: 'tutorial.openChapterRow',
+	location: 'tutorial.openLocation',
+	session: 'tutorial.openSessionRow',
+	event: 'tutorial.openEventRow',
+};
 /** Sentinel path of the synthetic "Unspecified Region" group in the location
  *  list — locations with no region nest under it. */
 const UNSPEC_REGION = 'loom:unspecified-region';
@@ -177,7 +190,10 @@ function EntityList({
 	// separate from `hasScriptFilter` below (a materially different set of
 	// types) so switching to, say, the Characters list can't leave a stale
 	// Involved/Location pick from the Scenes list silently filtering it.
-	const hasInvolvedLocationFilter = role === 'beat' || type === 'act';
+	// A writer's background events involve nobody and happen nowhere in
+	// particular: nothing to filter by.
+	const hasInvolvedLocationFilter =
+		(role === 'beat' && (type !== 'event' || projectRoleType(project?.config, 'beat') === 'event')) || type === 'act';
 	/** Every type whose "connection to the actual story" is meaningfully
 	 *  script-derived gets the "Not in the script" filter/highlight — Scenes
 	 *  and Acts check their OWN script presence (`notInScript`); the rest
@@ -456,12 +472,14 @@ function EntityList({
 		if (!project) return [];
 		const q = query.toLowerCase();
 		const dir = sortAsc ? 1 : -1;
+		const place = type === 'event' && sort === 'date' ? worldOrder(plugin.indexer, project) : characterAppearance;
 		return plugin.indexer
 			.getAll(type, project.root)
 			.filter(
 				(r) =>
 					q === '' ||
 					recordLabel(r, project).toLowerCase().includes(q) ||
+					r.storyDate.toLowerCase().includes(q) ||
 					r.notes.toLowerCase().includes(q)
 			)
 			.filter((r) => tagFilter === '' || r.loomTags.includes(tagFilter))
@@ -476,7 +494,7 @@ function EntityList({
 			)
 			.filter((r) => !hasInvolvedLocationFilter || eventLocation === null || eventAtLocation(r, eventLocation))
 			.filter((r) => !hasScriptFilter || !scriptFilter || isOrphan(r))
-			.sort((a, b) => dir * compare(a, b, sort, characterAppearance));
+			.sort((a, b) => dir * compare(a, b, sort, place));
 	}, [
 		plugin.indexer,
 		version,
@@ -690,11 +708,6 @@ function EntityList({
 			t('view.list.pickAnchor', { anchor: anchorLabel }),
 			pickLabel
 		).open();
-	const dateReadable = (value: string, r: EntityRecord): boolean => {
-		if (!project || isValidDateInput(value, r.type, project.config)) return true;
-		new Notice(t('common.invalidDate', { example: todayRaw() }));
-		return false;
-	};
 	const changeSessionDate = (r: EntityRecord) =>
 		new TextInputModal(plugin.app, {
 			title: t('view.list.changeDate'),
@@ -702,10 +715,13 @@ function EntityList({
 			placeholder: 'YYYY-MM-DD',
 			cta: t('project.common.save'),
 			onSubmit: (value) => {
-				if (!dateReadable(value, r)) return;
+				if (!isValidDateInput(value)) {
+					new Notice(t('common.invalidDate', { example: todayRaw() }));
+					return;
+				}
 				writeFmOf(r, (fm) => setLoomKey(fm, FM.date, value));
 				const file = plugin.app.vault.getFileByPath(r.path);
-				if (!file || !project) return;
+				if (!file) return;
 				const base = managedSessionFileName(project.name, value);
 				const parent = file.parent?.path ?? '';
 				const newPath = normalizePath(parent === '' ? `${base}.md` : `${parent}/${base}.md`);
@@ -1087,42 +1103,27 @@ function EntityList({
 			);
 		}
 
-		// Events only: a scene/chapter picks its act at creation (mandatory) and
-		// has no date — its place is the script/book order.
-		if (r.type === 'event') {
+		if (roleOf(r.type) !== null) {
 			menu.addSeparator();
-			menu.addItem((i) =>
-				i
-					.setTitle(t('view.list.addAnchorNote', { anchor: anchorLabel }))
-					.setIcon(ENTITY_META[anchorType].icon)
-					.onClick(() => pickSessionNoteFor(r))
-			);
-			menu.addItem((i) =>
-				i
-					.setTitle(r.date ? t('view.list.changeDate') : t('view.list.addDate'))
-					.setIcon('calendar')
-					.onClick(() =>
-						new TextInputModal(plugin.app, {
-							title: r.date ? t('view.list.changeDate') : t('view.list.addDate'),
-							initial: r.date?.raw ?? '',
-							placeholder: 'YYYY-MM-DD',
-							cta: t('project.common.save'),
-							onSubmit: (value) => {
-								if (dateReadable(value, r)) writeFmOf(r, (fm) => setLoomKey(fm, FM.date, value));
-							},
-						}).open()
-					)
-			);
-		}
-
-		if (roleOf(r.type) === 'anchor') {
-			menu.addSeparator();
-			// An act has no date — it's ordered, not dated.
+			// A scene/chapter picks its act at creation, and a writer's background
+			// events are told nowhere.
+			if (r.type === 'event' && beatType === 'event') {
+				menu.addItem((i) =>
+					i
+						.setTitle(t('view.list.addAnchorNote', { anchor: anchorLabel }))
+						.setIcon(ENTITY_META[anchorType].icon)
+						.onClick(() => pickSessionNoteFor(r))
+				);
+			}
 			if (r.type === 'session') {
 				menu.addItem((i) =>
 					i.setTitle(t('view.list.changeDate')).setIcon('calendar').onClick(() => changeSessionDate(r))
 				);
 			}
+			addStoryDateItem(menu, plugin, project, r);
+		}
+
+		if (roleOf(r.type) === 'anchor') {
 			const pcs = sessionPcs(r);
 			if (pcs.length > 0) menu.addSeparator();
 			for (const pc of pcs) {
@@ -1180,24 +1181,23 @@ function EntityList({
 
 	// Nothing of this type at all (not just filtered away): point at the button.
 	const noneYet = plugin.indexer.getAll(type, project.root).length === 0;
-	// The Acts list is the tutorial's way to an act's page.
 	// The tutorial: this list leads on to its step when the step happens on
 	// one of its records' pages — light the rows.
-	const listPage: TutorialPage =
-		project.config.kind !== 'writer'
-			? 'other'
-			: type === 'act'
-				? 'actList'
-				: type === 'scene'
-					? 'sceneList'
-					: type === 'location'
-						? 'locationList'
-						: 'other';
+	const listPage = tutorialListPageOf(type);
 	const tutorialStep = currentTutorialStep(project.config);
 	const tutOpenRow = tutorialStep !== null && tutorialRoute(tutorialStep, listPage) === 'list';
-	// The cue goes on the first openable row — under an act's group header
-	// when scenes are grouped by act.
-	const cueRowPath = (groupsByAct ? childrenOf.get(roots[0]?.path ?? '')?.[0] : roots[0])?.path;
+	// The cue goes on the first row of the list's own type — inside a group
+	// when the list groups under headers (scenes under acts, locations under
+	// regions, events under Decision Points), never on a header.
+	const firstOfType = (rows: readonly EntityRecord[]): EntityRecord | undefined => {
+		for (const r of rows) {
+			if (r.type === type) return r;
+			const inside = firstOfType(childrenOf.get(r.path) ?? []);
+			if (inside) return inside;
+		}
+		return undefined;
+	};
+	const cueRowPath = firstOfType(roots)?.path;
 	const toolbar = (
 		<>
 			<input
@@ -1456,13 +1456,7 @@ function EntityList({
 				{tutOpenRow && r.path === cueRowPath ? (
 					<StartCue
 						side="left"
-						text={
-							type === 'scene'
-								? t('tutorial.openScene')
-								: type === 'location'
-									? t('tutorial.openLocation')
-									: t('tutorial.openAct')
-						}
+						text={t(ROW_CUES[type] ?? 'tutorial.continueHere')}
 					/>
 				) : null}
 				{hasChildren ? (
@@ -1496,10 +1490,13 @@ function EntityList({
 				{r.type === 'character' && !r.alive ? (
 					<span className="loom-chip loom-chip-dead">{t('view.list.deadChip')}</span>
 				) : null}
-				{r.date && r.type !== 'session' ? (
-					<span className="loom-row-date">{recordDate(r, project)}</span>
+				{r.type === 'event' && features(project.config).eventPlanning ? (
+					<span className={r.eventKind === 'locked' ? 'loom-chip loom-chip-locked' : 'loom-chip'}>
+						{eventStatusLabel(r.eventKind)}
+					</span>
 				) : null}
-				<span className="loom-row-desc">{notesPreview(r.notes)}</span>
+				{r.storyDate !== '' ? <span className="loom-row-date">{r.storyDate}</span> : null}
+				<span className="loom-row-desc">{notesPreview(r, plugin)}</span>
 				{hasScriptFilter && isOrphan(r) ? (
 				<span className="loom-chip loom-chip-orphan">{t('view.list.orphanChip')}</span>
 			) : null}
@@ -1557,7 +1554,7 @@ function EntityList({
 					<span className="loom-quest-card-value">
 						{received && roleOf(received.type) === questRole ? (
 							<button className="loom-subloc-link" onClick={() => view.openEntity(received.path)}>
-								{recordLabel(received, project)}
+								<Truncated className="loom-clip" text={recordLabel(received, project)} />
 							</button>
 						) : (
 							<span>—</span>
@@ -1575,7 +1572,7 @@ function EntityList({
 						<span className="loom-quest-card-label">{questRole === 'beat' ? t('view.list.completedIn') : t('view.list.completedOn')}</span>
 						<span className="loom-quest-card-value">
 							<button className="loom-subloc-link" onClick={() => view.openEntity(outcomeSes.path)}>
-								{recordLabel(outcomeSes, project)}
+								<Truncated className="loom-clip" text={recordLabel(outcomeSes, project)} />
 							</button>
 						</span>
 					</div>

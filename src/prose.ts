@@ -316,20 +316,26 @@ export function removeBookPageBreak(text: string, id: string): string | null {
 	return lines.join('\n');
 }
 
-/** Moves a chapter under a different act: its whole block lifts out and
- *  re-inserts at the end of the target act's own span. Mirrors
- *  `moveSceneToSection`. */
-export function moveBookChapterToAct(text: string, chapterId: string, actId: string): string | null {
+/** Moves a chapter into an act: its whole block lifts out and re-inserts in
+ *  front of the act's chapter `beforeId`, or at the act's end without one.
+ *  Mirrors `moveSceneToSection`. */
+export function moveBookChapterToAct(
+	text: string,
+	chapterId: string,
+	actId: string,
+	beforeId?: string | null
+): string | null {
 	const parsed = parseBook(text);
 	const chapter = parsed.chapters.find((c) => c.loomId === chapterId);
 	const target = parsed.acts.find((a) => a.loomId === actId);
 	if (!chapter || !target) return null;
 	const lines = text.split(/\r?\n/);
+	const before = beforeId ? parsed.chapters.find((c) => c.loomId === beforeId) : undefined;
 	return relocateBlock(
 		lines,
 		chapter.line,
 		chapterEndLine(parsed, chapter, lines.length),
-		actEndLine(parsed, target, lines.length)
+		before?.line ?? actEndLine(parsed, target, lines.length)
 	);
 }
 

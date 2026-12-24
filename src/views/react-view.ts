@@ -87,16 +87,26 @@ export abstract class LoomReactView extends ItemView implements LoomNavigator {
 		return typeof project === 'string' ? project : null;
 	}
 
+	/** Not before the vault is indexed: a page that mounts without its project
+	 *  has no canvas yet, so nothing that belongs to one gets set up. */
 	protected renderNow(): void {
-		this.root?.render(this.renderReact());
+		void this.plugin.indexReady.then(() => this.root?.render(this.renderReact()));
 		this.plugin.syncDeleteOverlay(this);
+		this.refreshTitle();
+	}
+
+	/** Obsidian writes both titles before the view state (project, entity
+	 *  type) is set, so they're redrawn once it is. `titleEl` isn't public API. */
+	private refreshTitle(): void {
+		refreshTabHeader(this.leaf);
+		(this as unknown as { titleEl?: HTMLElement }).titleEl?.setText(this.getDisplayText());
 	}
 
 	async onOpen(): Promise<void> {
 		this.contentEl.addClass('loom-view');
 		this.root = createRoot(this.contentEl);
 		this.detachDeleteOverlay = this.plugin.attachDeleteOverlay(this);
-		this.registerEvent(this.plugin.indexer.events.on('changed', () => refreshTabHeader(this.leaf)));
+		this.registerEvent(this.plugin.indexer.events.on('changed', () => this.refreshTitle()));
 		this.renderNow();
 	}
 
@@ -157,8 +167,9 @@ export abstract class LoomFileReactView extends FileView implements LoomNavigato
 		return this.file ? (this.plugin.indexer.projectForPath(this.file.path)?.root ?? null) : null;
 	}
 
+	/** Once the vault is indexed, as in `LoomReactView`. */
 	protected renderNow(): void {
-		this.root?.render(this.renderReact());
+		void this.plugin.indexReady.then(() => this.root?.render(this.renderReact()));
 		this.plugin.syncDeleteOverlay(this);
 	}
 

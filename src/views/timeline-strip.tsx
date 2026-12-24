@@ -10,29 +10,57 @@ import {
 	useState,
 } from 'react';
 import { createPortal } from 'react-dom';
-import { ENTITY_META, EntityRecord, FM, TimelineDef, entityLabel, newEntityTitle, bySeq } from '../types';
+import { ENTITY_META, EntityRecord, EntityType, FM, TimelineDef, entityLabel, newEntityTitle, bySeq } from '../types';
+import { moveSceneToSection, reorderScenesInSection } from '../fountain';
+import { moveBookChapterToAct, reorderBookChaptersInAct } from '../prose';
+import { editScriptAndSync, entityBacking } from './script-view';
+import { editBookAndSync } from './book-view';
 import { projectRoleType, roleOf } from '../project-kind';
-import { buildColumns } from '../columns';
+import { WorldDate, buildColumns, buildWorld, sameDateOrder, storyCalendar } from '../columns';
+import { dateKey, dateSpot, isSettled, spotBetween, storeSpot } from '../story-date';
 import { ProjectDef, extractLinkpath, linkTargetOf } from '../indexer';
-import { editLoomList, newNoteEntry, setLoomKey, withoutRelationships, writeFmAt } from '../fm';
-import { ConfirmModal, CreateEntityModal, RecordSuggestModal } from '../project';
+import { editLoomList, newNoteEntry, withoutRelationships, writeFmAt } from '../fm';
+import { ConfirmModal, CreateEntityModal, CreateEntityOptions, RecordSuggestModal } from '../project';
 import { LoomNavigator } from './react-view';
-import { Icon } from './common';
-import { notesPreview, recordDate, recordLabel } from '../display';
+import { Icon, Truncated, dealOrder, scrollAtEdges, usePickUp } from './common';
+import { CalendarModal, addStoryDateItem, openStoryDate, storyDateLabel, writeStoryDate } from './story-date-field';
+import { notesPreview, recordLabel } from '../display';
 import { useIndexVersion } from './hooks';
 import { t } from '../i18n';
 
 /** Longest description shown in the hover tooltip, in words. */
 const TOOLTIP_MAX_WORDS = 30;
 
-/** "No date" panel state, remembered across re-mounts within the session. */
-let nodateOpen = true;
-let nodateWidth = 170;
-const NODATE_MIN = 120;
-const NODATE_MAX = 400;
+/** What the strip shows: the order things are told in (sessions or acts), or
+ *  the order they happened in. */
+export type TimelineMode = 'told' | 'world';
 
-/** Cursor travel (px) that turns a press into a drag instead of a click. */
-const DRAG_THRESHOLD = 5;
+/** "Not placed" panel state, remembered across re-mounts within the session. */
+let unplacedOpen = true;
+let unplacedWidth = 170;
+const UNPLACED_MIN = 120;
+const UNPLACED_MAX = 400;
+
+/** Drop zones: the side panel, a session or act (its path), a date of the
+ *  World timeline (`date:` + its key), or the space before the date at an
+ *  index (`gap:` + the index). A date being dragged goes by its zone too. */
+const PANEL = 'unplaced';
+const DATE = 'date:';
+const GAP = 'gap:';
+
+/** One column of the strip: a session or act, or a date of the World timeline. */
+interface StripColumn {
+	/** Its drop zone. */
+	key: string;
+	anchor?: EntityRecord;
+	date?: WorldDate;
+	bubbles: EntityRecord[];
+}
+
+/** The place picked by hand for a date, if any. */
+const handPlace = (date: WorldDate): number | null =>
+	date.records.find((r) => r.storyPos !== null)?.storyPos ?? null;
+
 /** Fallback slide distance when a list has too few bubbles to measure. */
 const DEFAULT_SLOT = 34;
 /** CSS geometry of `.loom-col-events`, in unzoomed px (scaled by `zoom` when
@@ -51,8 +79,6 @@ interface TooltipState {
 	record: EntityRecord;
 	/** Full display label — the tooltip header when the strip cut it off. */
 	label: string;
-	/** Whether the name is ellipsized in the strip (measured on hover). */
-	truncated: boolean;
 	x: number;
 	y: number;
 	/** Rendered above the chip when there's no room below it. */
@@ -63,9 +89,10 @@ interface TooltipState {
 
 /** A pointer drag in progress (state drives the live transforms). */
 interface LiveDrag {
+	/** The dragged note's path, or a dragged date's zone. */
 	path: string;
-	/** List the bubble came from: 'nodate' or a session path; null for
-	 *  bubbles outside any reorderable list (dated sessionless anchors). */
+	/** Zone of the list the bubble came from; null for one outside any
+	 *  reorderable list. */
 	originKey: string | null;
 	originIndex: number;
 	dx: number;
@@ -78,13 +105,16 @@ interface LiveDrag {
 	slot: number;
 	/** Slide distance of the origin list (gap closing). */
 	originSlot: number;
-	/** Viewport spot where the bubble would land — the ghost preview. */
+	/** Viewport spot where the bubble would land — the ghost preview; null
+	 *  between two dates, where a line shows it. */
 	ghost: { x: number; y: number; width: number } | null;
 }
 
+/** Node color as a translucent fill + solid border, exactly like EntityChip. */
+const bubbleColors = (color: string): CSSProperties => ({ background: color + '40', borderColor: color });
+
 function Bubble({
 	record,
-	kind,
 	label,
 	navigator,
 	setTooltip,
@@ -92,12 +122,8 @@ function Bubble({
 	className,
 	style,
 	onDragDown,
-	onDragMove,
-	onDragUp,
-	clickSuppressed,
 }: {
 	record: EntityRecord;
-	kind: 'anchor' | 'beat';
 	label: string;
 	navigator: LoomNavigator;
 	setTooltip: (t: TooltipState | null) => void;
@@ -105,33 +131,19 @@ function Bubble({
 	className?: string;
 	style?: CSSProperties;
 	onDragDown?: (e: ReactPointerEvent<HTMLButtonElement>) => void;
-	onDragMove?: (e: ReactPointerEvent<HTMLButtonElement>) => void;
-	onDragUp?: (e: ReactPointerEvent<HTMLButtonElement>) => void;
-	/** Reads-and-clears the "that press was a drag" flag. */
-	clickSuppressed?: () => boolean;
 }) {
-	// Node color (session/event) as a translucent fill + solid border, exactly
-	// like EntityChip; incoming style (drag transform / visibility) wins.
-	const nodeColor = navigator.plugin.settings.nodeColors[record.type];
 	// GM projects: a Locked event greys out (still fully clickable) — the
 	// eventKind field is '' for every non-GM record, so this is a no-op
 	// everywhere else.
 	const locked = record.type === 'event' && record.eventKind === 'locked';
 	return (
 		<button
-			className={['loom-bubble', `loom-bubble-${kind}`, locked ? 'loom-bubble-locked' : '', className ?? '']
-				.filter(Boolean)
-				.join(' ')}
-			style={{ background: nodeColor + '40', borderColor: nodeColor, ...style }}
+			className={['loom-bubble', locked ? 'loom-bubble-locked' : '', className ?? ''].filter(Boolean).join(' ')}
+			// Incoming style (drag transform / visibility) wins.
+			style={{ ...bubbleColors(navigator.plugin.settings.nodeColors[record.type]), ...style }}
 			data-bubble-path={record.path}
 			onPointerDown={onDragDown}
-			onPointerMove={onDragMove}
-			onPointerUp={onDragUp}
-			onPointerCancel={onDragUp}
-			onClick={() => {
-				if (clickSuppressed?.()) return;
-				navigator.openEntity(record.path);
-			}}
+			onClick={() => navigator.openEntity(record.path)}
 			onAuxClick={(e) => {
 				// Middle click opens the node in a new tab.
 				if (e.button === 1) {
@@ -142,8 +154,6 @@ function Bubble({
 			onMouseEnter={(e) => {
 				if (suppressTooltip) return;
 				const el = e.currentTarget;
-				const nameEl = el.querySelector('.loom-bubble-name');
-				const truncated = nameEl instanceof HTMLElement && nameEl.scrollWidth > nameEl.clientWidth + 1;
 				const rect = el.getBoundingClientRect();
 				// Flip above the chip when a below-tooltip would leave the window
 				// (the drawer sits at the bottom of the screen).
@@ -151,7 +161,6 @@ function Bubble({
 				setTooltip({
 					record,
 					label,
-					truncated,
 					x: rect.left + rect.width / 2,
 					y: above ? rect.top : rect.bottom,
 					above,
@@ -165,21 +174,48 @@ function Bubble({
 	);
 }
 
+/** The tutorial ghosts' mouse pointer (graph and timeline hints). */
+export function GhostCursor() {
+	return (
+		<svg className="loom-graph-ghost-cursor" viewBox="0 0 24 24">
+			<path d="M5 3 L5 19 L9 15 L12 21 L14.5 20 L11.5 14 L17 14 Z" />
+		</svg>
+	);
+}
+
+/** The tutorial's looping hint over a column's first bubble: a cursor
+ *  presses it and carries it into the next column. Pure CSS keyframes. */
+function TimelineGhost() {
+	return (
+		<div className="loom-timeline-ghost" aria-hidden="true">
+			<div className="loom-timeline-ghost-bubble" />
+			<div className="loom-graph-ghost-pointer loom-timeline-ghost-pointer">
+				<GhostCursor />
+			</div>
+		</div>
+	);
+}
+
 /**
- * The chronological session/event strip — the timeline drawer's whole body.
+ * The chronological strip — the timeline drawer's whole body.
  *
- * Layout: [No date panel][vertical toggle bar][scrolling strip], all full
+ * Its columns are the sessions or acts in the order they're told, with their
+ * events or scenes beneath; or, on the World timeline (`mode`), the dates of
+ * the story's world from past to future, with Now holding the sessions or acts.
+ *
+ * Layout: [Not placed panel][vertical toggle bar][scrolling strip], all full
  * height. The panel slides out of the strip's left edge exactly like the
  * timeline drawer slides out of the workspace bottom — the bar is the toggle
  * (chevron), its edge strip resizes the panel.
  *
- * Event bubbles drag with the pointer (no native DnD): inside their own list
- * the bubble rides a vertical rail stuck to the cursor while siblings slide
- * out of the way in real time; leaving the list frees both axes, and
- * dropping on a session column pins the event there, on the panel unpins it
- * and clears its date. Left-button drag on empty space pans within the
- * scroll bounds; plain wheel scrolls vertically, Ctrl+wheel horizontally;
- * right-click opens the create menu.
+ * Bubbles drag with the pointer (no native DnD): inside their own list the
+ * bubble rides a vertical rail stuck to the cursor while siblings slide out of
+ * the way in real time; leaving the list frees both axes. Dropping an event on
+ * a session column pins it there, on the panel unpins it. On the World
+ * timeline a drop gives a note that date, or a place between two dates, and
+ * the dates themselves drag between each other. Left-button drag on empty
+ * space pans within the scroll bounds; plain wheel scrolls vertically,
+ * Ctrl+wheel horizontally; right-click opens the create menu.
  */
 // Memoized: the graph re-renders on every drag/spring frame, but the timeline's
 // props (navigator, project, def, zoom) don't change then, so this subtree is
@@ -188,13 +224,23 @@ export const TimelineStrip = memo(function TimelineStrip({
 	navigator,
 	project,
 	def,
+	mode = 'told',
 	zoom = 1,
+	onBeatMoved,
+	moveDemo = false,
 }: {
 	navigator: LoomNavigator;
 	project: ProjectDef;
+	/** Which notes the told order holds; the World timeline holds them all. */
 	def: TimelineDef | null;
+	mode?: TimelineMode;
 	/** Camera scale for the whole strip (< 1 zooms out to fit more). */
 	zoom?: number;
+	/** Called once a dragged event/scene/chapter actually lands somewhere new. */
+	onBeatMoved?: () => void;
+	/** The tutorial's looping hint: a ghost cursor carrying the first bubble
+	 *  into the next column, until the user presses a bubble. */
+	moveDemo?: boolean;
 }) {
 	const plugin = navigator.plugin;
 	const indexer = plugin.indexer;
@@ -206,14 +252,14 @@ export const TimelineStrip = memo(function TimelineStrip({
 	const anchorLabel = entityLabel(anchorType).toLowerCase();
 	const beatLabel = entityLabel(beatType).toLowerCase();
 	const [tooltip, setTooltip] = useState<TooltipState | null>(null);
-	const [open, setOpenState] = useState(nodateOpen);
+	const [open, setOpenState] = useState(unplacedOpen);
 	const setOpen = (v: boolean) => {
-		nodateOpen = v;
+		unplacedOpen = v;
 		setOpenState(v);
 	};
-	const [panelWidth, setPanelWidthState] = useState(nodateWidth);
+	const [panelWidth, setPanelWidthState] = useState(unplacedWidth);
 	const setPanelWidth = (w: number) => {
-		nodateWidth = w;
+		unplacedWidth = w;
 		setPanelWidthState(w);
 	};
 	const [panelResizing, setPanelResizing] = useState(false);
@@ -230,6 +276,9 @@ export const TimelineStrip = memo(function TimelineStrip({
 		pointerId: number;
 		startX: number;
 		startY: number;
+		/** The pointer now. */
+		x: number;
+		y: number;
 		active: boolean;
 		path: string;
 		originKey: string | null;
@@ -238,8 +287,10 @@ export const TimelineStrip = memo(function TimelineStrip({
 		 *  chase the sliding bubbles): a uniform slot grid — `areaTop` is slot 0's
 		 *  top (the topmost bubble incl. the hidden dragged one, or just below an
 		 *  empty column's header), `slot` the row pitch, `left` the bubble x,
-		 *  `otherCount` the non-dragged bubbles in the list. */
+		 *  `otherCount` the non-dragged bubbles in the list. Every list but the
+		 *  side panel's follows the strip's scroll, last seen at `scroll`. */
 		snapshot: Map<string, { areaTop: number; left: number; slot: number; otherCount: number }>;
+		scroll: { x: number; y: number };
 		/** Dragged bubble's own size + start position (viewport coords) so a
 		 *  portalled copy can ride the cursor above every clip/stack context. */
 		ghostWidth: number;
@@ -249,29 +300,34 @@ export const TimelineStrip = memo(function TimelineStrip({
 		body: HTMLElement;
 	} | null>(null);
 	const dragRafRef = useRef(0);
-	const suppressClickRef = useRef(false);
+	const splitRef = useRef<HTMLDivElement>(null);
+	const pickUp = usePickUp(splitRef);
 
-	// Manual order lives in each event's `loomSeq` frontmatter (shared with the
-	// session page); unstamped events stay chronological via their ctime.
-	const applyOrder = (list: EntityRecord[]) => list.slice().sort(bySeq);
-
-	const { columns, undated } = useMemo(() => {
+	const world = useMemo(() => buildWorld(indexer, project), [indexer, version, project]);
+	/** The strip's columns, and the events waiting in the side panel. */
+	const { columns, unplaced } = useMemo((): { columns: StripColumn[]; unplaced: EntityRecord[] } => {
+		if (mode === 'world') {
+			return {
+				columns: world.columns.map((date) => ({ key: DATE + date.key, date, bubbles: date.records })),
+				unplaced: world.undated,
+			};
+		}
 		const all = buildColumns(indexer, def, project.root);
-		// Dateless session-less events dock in the panel instead of anchoring
-		// their own columns (dated ones keep their chronological spot).
-		const cols = all.filter((c) => !(roleOf(c.anchor.type) === 'beat' && c.anchor.date === null));
-		for (const c of cols) c.events = applyOrder(c.events);
+		// What happened before the story and is told nowhere is background: only
+		// the World timeline shows it, like a writer's events, never in the text.
+		const past = new Set(world.columns.filter((c) => c.spot.pos < 0).flatMap((c) => c.records.map((r) => r.path)));
+		const told = (list: EntityRecord[]) => list.filter((r) => r.type === beatType).sort(bySeq);
 		return {
-			columns: cols,
-			undated: applyOrder(
-				all.filter((c) => roleOf(c.anchor.type) === 'beat' && c.anchor.date === null).map((c) => c.anchor)
-			),
+			columns: all
+				.filter((c) => c.anchor.type === anchorType)
+				.map((c) => ({ key: c.anchor.path, anchor: c.anchor, bubbles: told(c.events) })),
+			unplaced: told(all.map((c) => c.anchor)).filter((r) => !past.has(r.path)),
 		};
 		// A reorder rewrites loomSeq, bumping the index version → re-sorts here.
-	}, [indexer, version, def, project]);
+	}, [indexer, version, def, project, mode, world, anchorType, beatType]);
 
 	const listByKey = (key: string): EntityRecord[] =>
-		key === 'nodate' ? undated : columns.find((c) => c.anchor.path === key)?.events ?? [];
+		key === PANEL ? unplaced : columns.find((c) => c.key === key)?.bubbles ?? [];
 
 	/** Distinct sessions an event is connected to (its current columns). */
 	const sessionsOf = (event: EntityRecord): EntityRecord[] => {
@@ -292,12 +348,10 @@ export const TimelineStrip = memo(function TimelineStrip({
 	};
 	const editList = (path: string, key: string, apply: (arr: unknown[]) => unknown[] | void) =>
 		writeFm(path, key, (fm) => editLoomList(fm, key, apply));
-	const setKey = (path: string, key: string, value: unknown) => writeFm(path, key, (fm) => setLoomKey(fm, key, value));
 
 	/**
 	 * Rewrites every frontmatter binding between the event and its current
-	 * sessions to point at `to` (null = the panel: unpin AND clear the date):
-	 * session-note pins retarget in place (their text survives), event-side
+	 * sessions to point at `to` (null = the panel: unpin): session-note pins retarget in place (their text survives), event-side
 	 * relationships retarget or drop, session-side relationships move to the
 	 * new session's note. A plain [[link]] in body text can't be moved — it
 	 * gets a Notice instead.
@@ -367,10 +421,6 @@ export const TimelineStrip = memo(function TimelineStrip({
 				arr.push(newNoteEntry(toLink));
 			});
 		}
-		// The panel means "no session, no date" — clear the date field too.
-		if (to === null && event.date !== null) {
-			setKey(event.path, FM.date, '');
-		}
 		// Body [[links]] to an old session still count as connections and keep
 		// the event in that column — they can only be edited in the note text.
 		const bodyBound = from.length > 0 && noteHits === 0 && relHits === 0 && sessionSide.length === 0;
@@ -379,135 +429,303 @@ export const TimelineStrip = memo(function TimelineStrip({
 		}
 	};
 
-	const handleDropPath = (path: string, to: EntityRecord | null) => {
+	/**
+	 * Writer projects: a scene or chapter is its stretch of the script/book,
+	 * and its act is wherever that text sits — so it moves by moving the text
+	 * (the sync then updates its note), never by rewriting its links.
+	 * `insertIndex` is its slot among the act's other beats.
+	 */
+	const moveInText = (beat: EntityRecord, act: EntityRecord, insertIndex: number) => {
+		const before = listByKey(act.path).filter((r) => r.path !== beat.path)[insertIndex];
+		if (entityBacking(project, beat) === 'script') {
+			void editScriptAndSync(plugin, project, (raw) =>
+				moveSceneToSection(raw, beat.sceneId, act.actId, before?.sceneId)
+			);
+		} else {
+			void editBookAndSync(plugin, project, (raw) =>
+				moveBookChapterToAct(raw, beat.chapterId, act.actId, before?.chapterId)
+			);
+		}
+	};
+
+	/** A list with `record` at `index` among its other notes. */
+	const withAt = (key: string, record: EntityRecord, index: number): EntityRecord[] => {
+		const next = listByKey(key).filter((r) => r.path !== record.path);
+		next.splice(Math.max(0, index), 0, record);
+		return next;
+	};
+
+	/** Asks before a drag changes something, unless asking is off. */
+	const confirmMove = (type: EntityType, message: string, apply: () => void) => {
+		if (!plugin.settings.confirmTimelineMove) {
+			apply();
+			return;
+		}
+		new ConfirmModal(
+			plugin.app,
+			t('timeline.moveEventTitle', { beat: entityLabel(type).toLowerCase() }),
+			message,
+			apply,
+			t('timeline.moveButton'),
+			undefined,
+			false
+		).open();
+	};
+
+	const handleDropPath = (path: string, to: EntityRecord | null, insertIndex = Number.POSITIVE_INFINITY) => {
 		const event = indexer.get(path);
 		if (!event || roleOf(event.type) !== 'beat') return;
 		const from = sessionsOf(event);
 		if (to !== null && from.some((s) => s.path === to.path)) return;
-		if (to === null && from.length === 0 && event.date === null) return;
-		const apply = () => performMove(event, from, to);
-		if (to !== null && from.length > 0 && plugin.settings.confirmTimelineMove) {
-			new ConfirmModal(
-				plugin.app,
-				t('timeline.moveEventTitle'),
-				t('timeline.moveEventMessage', {
-					name: event.name,
-					from: from.map((s) => recordLabel(s, project)).join(', '),
-					to: recordLabel(to, project),
-				}),
-				apply,
-				t('timeline.moveButton')
-			).open();
-		} else {
+		if (to === null && from.length === 0) return;
+		const inText = entityBacking(project, event) !== null;
+		// A scene/chapter always sits in some act's text.
+		if (inText && to === null) return;
+		const apply = () => {
+			if (inText && to !== null) moveInText(event, to, insertIndex);
+			else {
+				performMove(event, from, to);
+				dealOrder(plugin, withAt(to?.path ?? PANEL, event, insertIndex));
+			}
+			onBeatMoved?.();
+		};
+		if (to === null || from.length === 0) {
 			apply();
+			return;
+		}
+		const names = { name: event.name, from: from.map((s) => recordLabel(s, project)).join(', ') };
+		confirmMove(event.type, t('timeline.moveEventMessage', { ...names, to: recordLabel(to, project) }), apply);
+	};
+
+	/** The place before the date at `index` of the World timeline, as a note
+	 *  stores it. */
+	const placeBefore = (index: number): number =>
+		storeSpot(
+			spotBetween(world.columns[index - 1]?.spot ?? null, world.columns[index]?.spot ?? null),
+			storyCalendar(indexer, project)
+		);
+
+	/** What dropping `record` on a zone of the World timeline writes to which
+	 *  notes; null = it stays as it is. */
+	const worldDrop = (
+		record: EntityRecord,
+		zone: string
+	): { records: EntityRecord[]; date: string; pos: number | null } | null => {
+		const text = record.storyDate;
+		const at = world.columns.findIndex((c) => c.records.includes(record));
+		const own: WorldDate | undefined = world.columns[at] ?? world.unread.find((d) => d.records.includes(record));
+		const sharing = own?.records.filter((r) => dateKey(r.storyDate) === dateKey(text)) ?? [];
+		const read = dateSpot(text, storyCalendar(indexer, project));
+		if (zone === PANEL) {
+			if (at < 0) return null;
+			return { records: [record], date: read === null && sharing.length === 1 ? text : '', pos: null };
+		}
+		// A date that can't tell its place comes along to the one picked for it.
+		const vague = text !== '' && (read === null || !isSettled(read));
+		const place = (pos: number) =>
+			vague && (at < 0 || sharing.length === 1)
+				? { records: sharing, date: text, pos }
+				: { records: [record], date: '', pos };
+		if (zone.startsWith(GAP)) {
+			const before = Number(zone.slice(GAP.length));
+			// Beside its own date, with nothing else on it: the same place.
+			if (own?.key && own.records.length === 1 && (before === at || before === at + 1)) return null;
+			return place(placeBefore(before));
+		}
+		const to = columns.find((c) => c.key === zone)?.date;
+		if (!to || to === own) return null;
+		if (to.date !== '') return { records: [record], date: to.date, pos: handPlace(to) };
+		// A session or act with no date is at Now by itself.
+		if (to.key === '' && !vague && roleOf(record.type) === 'anchor') return { records: [record], date: '', pos: null };
+		return place(to.key === '' ? 0 : handPlace(to) ?? 0);
+	};
+
+	const dropInWorld = (record: EntityRecord, zone: string, insertIndex: number) => {
+		const drop = worldDrop(record, zone);
+		if (!drop) return;
+		const apply = () => {
+			void writeStoryDate(plugin, drop.records, drop.date, drop.pos);
+			if (!zone.startsWith(GAP) && isFreeOrder(zone, record)) dealOrder(plugin, withAt(zone, record, insertIndex));
+		};
+		const from = record.storyDate;
+		if (from === '' || dateKey(drop.date) === dateKey(from)) apply();
+		else {
+			const name = recordLabel(record, project);
+			confirmMove(
+				record.type,
+				drop.date === ''
+					? t('timeline.loseDateMessage', { name, date: from })
+					: t('timeline.moveEventMessage', { name, from, to: drop.date }),
+				apply
+			);
 		}
 	};
+
+	/** Whether the notes on a date are in an order of their own: only events
+	 *  are; the rest go by where they're told. */
+	const isFreeOrder = (zone: string, record: EntityRecord): boolean =>
+		record.type === 'event' && listByKey(zone).every((r) => r.type === 'event');
 
 	/** Persists a list's order with the dragged bubble at `insertIndex`
 	 *  (index within the list excluding the dragged bubble itself). */
 	const reorderTo = (key: string, draggedPath: string, insertIndex: number) => {
 		const list = listByKey(key);
 		const dragged = list.find((r) => r.path === draggedPath);
-		if (!dragged) return;
-		const next = list.filter((r) => r.path !== draggedPath);
-		next.splice(Math.max(0, Math.min(next.length, insertIndex)), 0, dragged);
-		// Re-stamp the whole list's loomSeq in its new order; the shared frontmatter
-		// makes the session page reflect the same order (and vice versa).
-		const base = Date.now();
-		next.forEach((r, i) => {
-			indexer.patchRecord(r.path, { seq: base + i });
-			setKey(r.path, FM.seq, base + i);
-		});
+		if (!dragged || (mode === 'world' && !isFreeOrder(key, dragged))) return;
+		const next = withAt(key, dragged, insertIndex);
+		if (next.every((r, i) => r === list[i])) return;
+		if (mode === 'told') onBeatMoved?.();
+		const backing = entityBacking(project, dragged);
+		const act = indexer.get(key);
+		if (backing !== null && !act) return;
+		dealOrder(plugin, next);
+		// A scene's or chapter's place is its place in the text.
+		if (backing === 'script') {
+			void editScriptAndSync(plugin, project, (raw) =>
+				reorderScenesInSection(raw, act?.actId ?? '', next.map((r) => r.sceneId))
+			);
+		} else if (backing === 'book') {
+			void editBookAndSync(plugin, project, (raw) =>
+				reorderBookChaptersInAct(raw, act?.actId ?? '', next.map((r) => r.chapterId))
+			);
+		}
 	};
 
 	// --- Pointer drag ---------------------------------------------------------
 
-	const onBubbleDown = (
+	const onPress = (
 		e: ReactPointerEvent<HTMLButtonElement>,
-		record: EntityRecord,
+		path: string,
 		originKey: string | null,
 		originIndex: number
 	) => {
-		if (e.button !== 0) return;
-		e.currentTarget.setPointerCapture(e.pointerId);
+		if (e.button !== 0 || !e.isPrimary) return;
 		const rect = e.currentTarget.getBoundingClientRect();
 		pressRef.current = {
 			pointerId: e.pointerId,
 			startX: e.clientX,
 			startY: e.clientY,
+			x: e.clientX,
+			y: e.clientY,
 			active: false,
-			path: record.path,
+			path,
 			originKey,
 			originIndex,
 			snapshot: new Map(),
+			scroll: { x: 0, y: 0 },
 			ghostWidth: rect.width,
 			ghostHeight: rect.height,
 			startLeft: rect.left,
 			startTop: rect.top,
 			body: e.currentTarget.doc.body,
 		};
+		pickUp(e, startDrag);
 	};
 
-	const onBubbleMove = (e: ReactPointerEvent<HTMLButtonElement>) => {
+	/** The press has become a drag: the bubble comes up. */
+	const startDrag = () => {
+		const press = pressRef.current;
+		if (!press) return;
+		press.active = true;
+		setTooltip(null);
+		press.scroll = { x: scrollRef.current?.scrollLeft ?? 0, y: scrollRef.current?.scrollTop ?? 0 };
+		scrollAtEdges(press.body.win, () => {
+			const el = scrollRef.current;
+			if (!pressRef.current?.active || !el) return null;
+			const { x } = pressRef.current;
+			// Not from over the side panel at its left.
+			return x > el.getBoundingClientRect().left ? [{ el, x }] : [];
+		});
+		// Snapshot every list as a uniform slot grid before anything slides.
+		for (const zone of press.body.querySelectorAll('[data-dropzone]')) {
+			if (!zone.instanceOf(HTMLElement)) continue;
+			const key = zone.dataset.dropzone;
+			// Between two dates there's no list to land in.
+			if (key === undefined || key.startsWith(GAP)) continue;
+			const listEl = zone.querySelector('[data-bubble-list]');
+			const bubbles = listEl ? [...listEl.querySelectorAll('.loom-bubble')] : [];
+			// All bubbles (incl. the hidden dragged one, which keeps its slot)
+			// define the grid; only the non-dragged ones are the reorder targets.
+			const rects = bubbles.map((el) => el.getBoundingClientRect());
+			const otherCount = bubbles.filter(
+				(el) => el.getAttribute('data-bubble-path') !== press.path
+			).length;
+			// Row pitch: measured between the first two bubbles, else the dragged
+			// bubble's own height + the gap (covers 0- and 1-bubble columns).
+			const slot =
+				rects.length >= 2
+					? Math.abs(rects[1].top - rects[0].top) || DEFAULT_SLOT
+					: press.ghostHeight + EVENTS_GAP * zoom;
+			let areaTop: number;
+			let left: number;
+			if (rects.length > 0) {
+				areaTop = Math.min(...rects.map((r) => r.top));
+				left = rects[0].left;
+			} else {
+				// Empty column: no bubbles to go by — place slot 0 just below the
+				// header, indented like they would be.
+				const header = zone.querySelector('.loom-col-header');
+				const base = (header ?? zone).getBoundingClientRect();
+				areaTop = (header ? base.bottom : base.top) + COL_GAP * zoom;
+				left = zone.getBoundingClientRect().left + EVENTS_INDENT * zoom;
+			}
+			press.snapshot.set(key, { areaTop, left, slot, otherCount });
+		}
+		trackDrag();
+	};
+
+	const onPressMove = (e: ReactPointerEvent) => {
 		const press = pressRef.current;
 		if (!press || press.pointerId !== e.pointerId) return;
-		const dx = e.clientX - press.startX;
-		const dy = e.clientY - press.startY;
-		const doc = e.currentTarget.doc;
-		if (!press.active) {
-			if (Math.hypot(dx, dy) < DRAG_THRESHOLD) return;
-			press.active = true;
-			suppressClickRef.current = true;
-			setTooltip(null);
-			// Snapshot every list as a uniform slot grid before anything slides.
-			for (const zone of doc.querySelectorAll('[data-dropzone]')) {
-				if (!zone.instanceOf(HTMLElement)) continue;
-				const key = zone.dataset.dropzone;
-				if (key === undefined) continue;
-				const listEl = zone.querySelector('[data-bubble-list]');
-				const bubbles = listEl ? [...listEl.querySelectorAll('.loom-bubble')] : [];
-				// All bubbles (incl. the hidden dragged one, which keeps its slot)
-				// define the grid; only the non-dragged ones are the reorder targets.
-				const rects = bubbles.map((el) => el.getBoundingClientRect());
-				const otherCount = bubbles.filter(
-					(el) => el.getAttribute('data-bubble-path') !== press.path
-				).length;
-				// Row pitch: measured between the first two bubbles, else the dragged
-				// bubble's own height + the gap (covers 0- and 1-bubble columns).
-				const slot =
-					rects.length >= 2
-						? Math.abs(rects[1].top - rects[0].top) || DEFAULT_SLOT
-						: press.ghostHeight + EVENTS_GAP * zoom;
-				let areaTop: number;
-				let left: number;
-				if (rects.length > 0) {
-					areaTop = Math.min(...rects.map((r) => r.top));
-					left = rects[0].left;
-				} else {
-					// Empty session column: no events container — place slot 0 just
-					// below the header, indented like the events would be.
-					const header = zone.querySelector('.loom-col-header');
-					const base = (header ?? zone).getBoundingClientRect();
-					areaTop = (header ? base.bottom : base.top) + COL_GAP * zoom;
-					left = zone.getBoundingClientRect().left + EVENTS_INDENT * zoom;
-				}
-				press.snapshot.set(key, { areaTop, left, slot, otherCount });
-			}
-		}
+		press.x = e.clientX;
+		press.y = e.clientY;
+		if (press.active) trackDrag();
+	};
+
+	/** Scrolling under a held bubble carries the lists along. */
+	const onStripScroll = () => {
+		const press = pressRef.current;
+		const el = scrollRef.current;
+		if (!press?.active || !el) return;
+		press.snapshot.forEach((list, key) => {
+			if (key === PANEL) return;
+			list.left -= el.scrollLeft - press.scroll.x;
+			list.areaTop -= el.scrollTop - press.scroll.y;
+		});
+		press.scroll = { x: el.scrollLeft, y: el.scrollTop };
+		trackDrag();
+	};
+
+	/** Works out where the held bubble would land, and shows it. */
+	const trackDrag = () => {
+		const press = pressRef.current;
+		if (!press) return;
 		// The dragged bubble is pointer-events:none, so the hit test lands on
 		// the column/panel under the cursor — never on the bubble's old home.
-		const under = doc.elementFromPoint(e.clientX, e.clientY);
+		const under = press.body.doc.elementFromPoint(press.x, press.y);
 		const zoneEl = under?.closest('[data-dropzone]') ?? null;
-		const overKey = zoneEl?.instanceOf(HTMLElement) ? zoneEl.dataset.dropzone ?? null : null;
+		let overKey = zoneEl?.instanceOf(HTMLElement) ? zoneEl.dataset.dropzone ?? null : null;
+		if (press.path.startsWith(DATE) && zoneEl && overKey !== null && !overKey.startsWith(GAP)) {
+			// A date only goes between others: to the nearer side of the one it's over.
+			const at = columns.findIndex((c) => c.key === overKey);
+			const { left, width } = zoneEl.getBoundingClientRect();
+			overKey = at < 0 ? null : `${GAP}${press.x < left + width / 2 ? at : at + 1}`;
+		}
 		const overSnap = overKey !== null ? press.snapshot.get(overKey) : undefined;
 		// Which slot the cursor sits over, snapped to the grid and clamped to the
-		// list's ends; the ghost lands exactly on that slot.
-		const insertIndex = overSnap
-			? Math.max(
-					0,
-					Math.min(overSnap.otherCount, Math.floor((e.clientY - overSnap.areaTop) / overSnap.slot + 0.5))
-				)
-			: 0;
+		// list's ends; the ghost lands exactly on that slot. Where the order isn't
+		// free, the slot is where the note sorts.
+		const record = indexer.get(press.path);
+		const order = sameDateOrder(project);
+		const insertIndex =
+			!overSnap || overKey === null
+				? 0
+				: mode === 'world' && record && !isFreeOrder(overKey, record)
+					? listByKey(overKey).filter((r) => r.path !== press.path && order(r, record) < 0).length
+					: Math.max(
+							0,
+							Math.min(overSnap.otherCount, Math.floor((press.y - overSnap.areaTop) / overSnap.slot + 0.5))
+						);
 		const ghost = overSnap
 			? { x: overSnap.left, y: overSnap.areaTop + insertIndex * overSnap.slot, width: press.ghostWidth }
 			: null;
@@ -516,9 +734,9 @@ export const TimelineStrip = memo(function TimelineStrip({
 			originKey: press.originKey,
 			originIndex: press.originIndex,
 			// Free on both axes — the bubble can leave its column any direction.
-			dx,
-			dy,
-			overKey: overKey ?? null,
+			dx: press.x - press.startX,
+			dy: press.y - press.startY,
+			overKey,
 			insertIndex,
 			slot: overSnap?.slot ?? DEFAULT_SLOT,
 			originSlot: press.originKey !== null ? press.snapshot.get(press.originKey)?.slot ?? DEFAULT_SLOT : DEFAULT_SLOT,
@@ -529,7 +747,7 @@ export const TimelineStrip = memo(function TimelineStrip({
 		dragRafRef.current = window.requestAnimationFrame(() => setDrag(dragRef.current));
 	};
 
-	const onBubbleUp = (e: ReactPointerEvent<HTMLButtonElement>) => {
+	const onPressUp = (e: ReactPointerEvent) => {
 		const press = pressRef.current;
 		if (!press || press.pointerId !== e.pointerId) return;
 		const live = dragRef.current;
@@ -537,20 +755,34 @@ export const TimelineStrip = memo(function TimelineStrip({
 		dragRef.current = null;
 		window.cancelAnimationFrame(dragRafRef.current);
 		setDrag(null);
-		if (!press.active || !live) return;
-		if (live.overKey === null) return; // dropped nowhere: cancel
+		// Cancelled isn't a drop: a finger scrolled, or only rested on it.
+		if (e.type === 'pointercancel' || !press.active || !live) return;
+		if (live.overKey === null) return; // dropped nowhere
 		if (live.overKey === press.originKey) {
 			reorderTo(live.overKey, press.path, live.insertIndex);
 			return;
 		}
-		if (live.overKey === 'nodate') handleDropPath(press.path, null);
-		else handleDropPath(press.path, indexer.get(live.overKey) ?? null);
+		if (press.path.startsWith(DATE)) {
+			moveDate(press.path, Number(live.overKey.slice(GAP.length)));
+			return;
+		}
+		const record = indexer.get(press.path);
+		if (!record) return;
+		if (mode === 'world') dropInWorld(record, live.overKey, live.insertIndex);
+		else if (live.overKey === PANEL) handleDropPath(record.path, null, live.insertIndex);
+		else handleDropPath(record.path, indexer.get(live.overKey) ?? null, live.insertIndex);
 	};
 
-	const clickSuppressed = () => {
-		const was = suppressClickRef.current;
-		suppressClickRef.current = false;
-		return was;
+	/** The date a `date:` zone stands for. */
+	const dateAt = (zone: string): WorldDate | undefined =>
+		[...world.columns, ...world.unread].find((d) => DATE + d.key === zone);
+
+	/** Puts a whole date before the one at `index`, whatever it reads as. */
+	const moveDate = (zone: string, index: number) => {
+		const date = dateAt(zone);
+		const at = world.columns.findIndex((c) => c === date);
+		if (!date || (at >= 0 && (index === at || index === at + 1))) return;
+		void writeStoryDate(plugin, date.records, date.date, placeBefore(index));
 	};
 
 	/**
@@ -575,7 +807,7 @@ export const TimelineStrip = memo(function TimelineStrip({
 		const shift = originKey !== null ? shiftFor(originKey, originIndex, record.path) : 0;
 		// The dragged bubble keeps its layout slot but goes invisible; a portalled
 		// copy (below) rides the cursor above every clip/stack context (so it can
-		// float over the "No date" panel instead of vanishing behind it).
+		// float over the side panel instead of vanishing behind it).
 		const style: CSSProperties | undefined = isDragged
 			? { visibility: 'hidden' }
 			: shift !== 0
@@ -585,11 +817,7 @@ export const TimelineStrip = memo(function TimelineStrip({
 			suppressTooltip: drag !== null,
 			className: isDragged ? 'loom-bubble-dragging' : drag !== null ? 'loom-bubble-slide' : undefined,
 			style,
-			onDragDown: (e: ReactPointerEvent<HTMLButtonElement>) =>
-				onBubbleDown(e, record, originKey, originIndex),
-			onDragMove: onBubbleMove,
-			onDragUp: onBubbleUp,
-			clickSuppressed,
+			onDragDown: (e: ReactPointerEvent<HTMLButtonElement>) => onPress(e, record.path, originKey, originIndex),
 		};
 	};
 
@@ -604,7 +832,7 @@ export const TimelineStrip = memo(function TimelineStrip({
 	const onResizeMove = (e: ReactPointerEvent<HTMLDivElement>) => {
 		const r = resizeRef.current;
 		if (!r || r.id !== e.pointerId) return;
-		setPanelWidth(Math.max(NODATE_MIN, Math.min(NODATE_MAX, r.w + (e.clientX - r.x))));
+		setPanelWidth(Math.max(UNPLACED_MIN, Math.min(UNPLACED_MAX, r.w + (e.clientX - r.x))));
 	};
 	const onResizeUp = (e: ReactPointerEvent<HTMLDivElement>) => {
 		if (resizeRef.current?.id === e.pointerId) {
@@ -617,7 +845,7 @@ export const TimelineStrip = memo(function TimelineStrip({
 	const onStripPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
 		if (e.button !== 0) return;
 		const target = e.target as HTMLElement;
-		if (target.closest('.loom-bubble')) return; // clicks/drags on bubbles
+		if (target.closest('button')) return; // clicks/drags on bubbles and dates
 		e.currentTarget.setPointerCapture(e.pointerId);
 		panRef.current = { id: e.pointerId, x: e.clientX, y: e.clientY, moved: false };
 	};
@@ -652,20 +880,26 @@ export const TimelineStrip = memo(function TimelineStrip({
 
 	/**
 	 * Right-click menu (graph-style, timeline-scoped):
-	 * - on an event node → "Move to…" a session (searchable picker);
-	 * - on a session node / its column → "New event in <session>";
-	 * - on empty space → create a session or an event.
+	 * - on a note → its date; an event also goes "Move to…" a session (searchable
+	 *   picker), a session gets "New event in <session>";
+	 * - on a date of the World timeline, or beneath it → "New event on this date";
+	 * - on empty space (including the area below a session's events) → create a
+	 *   session or an event.
 	 */
 	const onStripContextMenu = (e: ReactMouseEvent<HTMLDivElement>) => {
 		e.preventDefault();
 		const target = e.target as HTMLElement;
-		const bubbleEl = target.closest('[data-bubble-path]');
-		const bubblePath = bubbleEl instanceof HTMLElement ? bubbleEl.dataset.bubblePath : undefined;
-		const bubble = bubblePath ? indexer.get(bubblePath) : undefined;
+		const bubble = indexer.get(target.closest<HTMLElement>('[data-bubble-path]')?.dataset.bubblePath ?? '');
 		const menu = new Menu();
+		const create = (type: EntityType, title: string, options: CreateEntityOptions = {}) =>
+			menu.addItem((item) =>
+				item
+					.setTitle(title)
+					.setIcon(ENTITY_META[type].icon)
+					.onClick(() => new CreateEntityModal(plugin, type, project, { onCreated: () => {}, ...options }).open())
+			);
 
-		if (bubble && roleOf(bubble.type) === 'beat') {
-			// Event node: move it to a session picked from a fuzzy search.
+		if (bubble?.type === beatType) {
 			menu.addItem((item) =>
 				item
 					.setTitle(t('timeline.moveToMenuItem'))
@@ -684,86 +918,140 @@ export const TimelineStrip = memo(function TimelineStrip({
 						).open();
 					})
 			);
-			menu.showAtMouseEvent(e.nativeEvent);
-			return;
 		}
-
-		// Session node → new event pinned there. Detection is the bubble itself,
-		// not the column dropzone (which extends over the empty area below the
-		// events, where a right-click should offer creation instead).
-		if (bubble && roleOf(bubble.type) === 'anchor') {
-			menu.addItem((item) =>
-				item
-					.setTitle(
-						t('timeline.newBeatInAnchor', { beat: beatLabel, anchor: recordLabel(bubble, project) })
-					)
-					.setIcon(ENTITY_META[beatType].icon)
-					.onClick(() =>
-						new CreateEntityModal(plugin, beatType, project, {
-							noteSession: bubble,
-							onCreated: () => {},
-						}).open()
-					)
-			);
-			menu.showAtMouseEvent(e.nativeEvent);
-			return;
+		if (bubble?.type === anchorType) {
+			create(beatType, t('timeline.newBeatInAnchor', { beat: beatLabel, anchor: recordLabel(bubble, project) }), {
+				noteSession: bubble,
+				// Scene/chapter dialogs pick their act from this instead.
+				defaultAct: bubble,
+			});
 		}
-
-		// Empty space (including the area below a session's events): create a
-		// session or a session-less event.
-		menu.addItem((item) =>
-			item
-				.setTitle(newEntityTitle(anchorType))
-				.setIcon(ENTITY_META[anchorType].icon)
-				.onClick(() =>
-					new CreateEntityModal(plugin, anchorType, project, { onCreated: () => {} }).open()
-				)
-		);
-		menu.addItem((item) =>
-			item
-				.setTitle(newEntityTitle(beatType))
-				.setIcon(ENTITY_META[beatType].icon)
-				.onClick(() =>
-					new CreateEntityModal(plugin, beatType, project, { onCreated: () => {} }).open()
-				)
-		);
+		if (bubble) addStoryDateItem(menu, plugin, project, bubble);
+		else if (mode === 'world') {
+			const zone = target.closest<HTMLElement>('[data-dropzone]')?.dataset.dropzone;
+			const date = world.columns.find((c) => DATE + c.key === zone);
+			const now = date?.key === '';
+			create('event', date && !now ? t('timeline.newEventOnDate') : newEntityTitle('event'), {
+				storyDate: date && { text: date.date, pos: now ? 0 : handPlace(date), past: date.spot.pos < 0 },
+			});
+		} else {
+			create(anchorType, newEntityTitle(anchorType));
+			create(beatType, newEntityTitle(beatType));
+		}
 		menu.showAtMouseEvent(e.nativeEvent);
 	};
 
 	const bubbleProps = { navigator, setTooltip };
+	// The demo plays over the first column that has a column after it to move into.
+	const [demoOff, setDemoOff] = useState(false);
+	useEffect(() => setDemoOff(false), [moveDemo]);
+	useEffect(() => {
+		if (drag !== null) setDemoOff(true);
+	}, [drag]);
+	const demoColumn =
+		moveDemo && !demoOff
+			? columns.findIndex((c, i) => c.anchor && c.bubbles.length > 0 && i < columns.length - 1)
+			: -1;
+
+	/** Places a copy drawn over the page, at the strip's own scale. */
+	const overPage = (left: number, top: number, width: number, height?: number): CSSProperties => ({
+		zoom,
+		left: left / zoom,
+		top: top / zoom,
+		width: width / zoom,
+		height: height === undefined ? undefined : height / zoom,
+	});
+	const pickedUp = drag ? indexer.get(drag.path) : undefined;
+	const pickedUpDate = drag ? dateAt(drag.path) : undefined;
+	const cx = (...names: (string | false | undefined)[]) => names.filter(Boolean).join(' ');
+
+	/** What a date's box says; '' for a place picked by hand. */
+	const dateText = (date: WorldDate): string =>
+		date.key === '' ? [t('storyDate.now'), project.config.calendar.present].filter(Boolean).join(' · ') : date.date;
+	/** A date's box on the World timeline, a dot where it has no words. Now
+	 *  opens the calendar, where the story's present is set. */
+	const dateLabel = (date: WorldDate) => {
+		const key = DATE + date.key;
+		const now = date.key === '';
+		const text = dateText(date);
+		return (
+			<button
+				className={cx('loom-date-label', now && 'loom-date-now', text === '' && 'loom-date-dot', drag?.path === key && 'loom-bubble-dragging')}
+				aria-label={text === '' ? t('storyDate.placedByHand') : undefined}
+				onPointerDown={now ? undefined : (e) => onPress(e, key, null, 0)}
+				onClick={() => {
+					if (now) new CalendarModal(plugin, project).open();
+					else openStoryDate(plugin, project, date.records);
+				}}
+			>
+				<Truncated className="loom-clip" text={text} />
+			</button>
+		);
+	};
+	const gapClass = (index: number, name: string) => cx(name, drag?.overKey === GAP + index && 'loom-gap-active');
+	const waiting = unplaced.length + (mode === 'world' ? world.unread.flatMap((d) => d.records).length : 0);
 
 	return (
-		<div className={drag !== null ? 'loom-timeline-split loom-timeline-dragging' : 'loom-timeline-split'}>
+		<div
+			className={cx('loom-timeline-split', drag !== null && 'loom-timeline-dragging')}
+			ref={splitRef}
+			onPointerMove={onPressMove}
+			onPointerUp={onPressUp}
+			onPointerCancel={onPressUp}
+			onContextMenu={onStripContextMenu}
+		>
 			{/* Slides out of the strip's left edge; the bar mirrors the timeline
 			    drawer's toggle bar, rotated vertical. Always mounted. */}
 			<div
-				className={panelResizing ? 'loom-nodate-panel' : 'loom-nodate-panel loom-nodate-anim'}
+				className={panelResizing ? 'loom-unplaced-panel' : 'loom-unplaced-panel loom-unplaced-anim'}
 				style={{ width: open ? panelWidth : 0 }}
-				data-dropzone="nodate"
+				data-dropzone={PANEL}
 			>
-				<div className="loom-nodate-inner" style={{ width: panelWidth }}>
-					<div className="loom-nodate-label">{t('timeline.noDate')}</div>
-					<div className="loom-nodate-list" data-bubble-list>
-						{undated.map((ev, i) => (
+				<div className="loom-unplaced-inner" style={{ width: panelWidth }}>
+					<div className="loom-unplaced-label">{t('timeline.notPlaced')}</div>
+					<div className="loom-unplaced-list" data-bubble-list>
+						{unplaced.map((ev, i) => (
 							<Bubble
 								key={ev.path}
 								record={ev}
-								kind="beat"
 								label={ev.name}
 								{...bubbleProps}
-								{...bubbleDragProps(ev, 'nodate', i)}
+								{...bubbleDragProps(ev, PANEL, i)}
 							/>
 						))}
 					</div>
-					{undated.length === 0 ? (
-						<div className="loom-nodate-empty">{t('timeline.noDateEmpty')}</div>
+					{/* A date Loom can't read is placed once, with everything on it. */}
+					{mode === 'world'
+						? world.unread.map((date) => (
+								<div key={date.key} className="loom-unplaced-date">
+									{dateLabel(date)}
+									<div className="loom-col-events">
+										{date.records.map((r) => (
+											<Bubble
+												key={r.path}
+												record={r}
+												label={recordLabel(r, project)}
+												{...bubbleProps}
+												{...bubbleDragProps(r, null, 0)}
+											/>
+										))}
+									</div>
+								</div>
+							))
+						: null}
+					{waiting === 0 ? (
+						<div className="loom-unplaced-empty">
+							{mode === 'world'
+								? t('timeline.worldEmpty')
+								: t('timeline.noDateEmpty', { beat: beatLabel, anchor: anchorLabel })}
+						</div>
 					) : null}
 				</div>
 			</div>
-			<div className="loom-nodate-bar" onClick={() => setOpen(!open)}>
+			<div className="loom-unplaced-bar" onClick={() => setOpen(!open)}>
 				{open ? (
 					<div
-						className="loom-nodate-handle"
+						className="loom-unplaced-handle"
 						onPointerDown={onResizeDown}
 						onPointerMove={onResizeMove}
 						onPointerUp={onResizeUp}
@@ -771,95 +1059,76 @@ export const TimelineStrip = memo(function TimelineStrip({
 						onClick={(e) => e.stopPropagation()}
 					/>
 				) : null}
-				<div className="loom-nodate-chevron">
+				<div className="loom-unplaced-chevron">
 					<Icon name={open ? 'chevron-left' : 'chevron-right'} />
 				</div>
 				{/* Count pinned to the bar's bottom, so a collapsed panel still shows
-				    there are undated events waiting inside. */}
-				{undated.length > 0 ? <div className="loom-nodate-count">{undated.length}</div> : null}
+				    there are events waiting inside. */}
+				{waiting > 0 ? <div className="loom-unplaced-count">{waiting}</div> : null}
 			</div>
 			<div
 				className="loom-timeline-scroll"
 				ref={scrollRef}
+				onScroll={onStripScroll}
 				onPointerDown={onStripPointerDown}
 				onPointerMove={onStripPointerMove}
 				onPointerUp={onStripPointerUp}
 				onPointerCancel={onStripPointerUp}
-				onContextMenu={onStripContextMenu}
 			>
 				<div className="loom-timeline" style={{ zoom }}>
 					<div className="loom-timeline-columns">
-						{columns.map((col, ci) => {
-							const isSession = roleOf(col.anchor.type) === 'anchor';
-							return (
-								<div
-									key={col.anchor.path}
-									className="loom-col"
-									data-dropzone={isSession ? col.anchor.path : undefined}
-								>
-									{/* Fixed-height header band: session bubbles and the date
-									    labels of sessionless events share one line, so the
-									    events below all start on the same line too. */}
-									<div
-										className={isSession ? 'loom-col-header' : 'loom-col-header loom-col-header-date'}
-									>
-										{isSession ? (
-											<>
-												<Bubble
-													record={col.anchor}
-													kind="anchor"
-													label={recordLabel(col.anchor, project) || t('timeline.noDate')}
-													suppressTooltip={drag !== null}
-													{...bubbleProps}
-												/>
-												{/* Thread to the next node; skip the last column (nothing
-												    to its right to connect to). */}
-												{ci < columns.length - 1 ? (
-													<div className="loom-session-connector" />
-												) : null}
-											</>
-										) : (
-											<div className="loom-col-date">
-												{recordDate(col.anchor, project) || t('timeline.noDate')}
-											</div>
-										)}
-									</div>
-									{isSession ? (
-										col.events.length > 0 ? (
-											<div
-												className={
-													drag?.overKey === col.anchor.path
-														? 'loom-col-events loom-col-events-active'
-														: 'loom-col-events'
-												}
-												data-bubble-list
-											>
-												{col.events.map((ev, i) => (
-													<Bubble
-														key={ev.path}
-														record={ev}
-														kind="beat"
-														label={ev.name}
-														{...bubbleProps}
-														{...bubbleDragProps(ev, col.anchor.path, i)}
-													/>
-												))}
-											</div>
-										) : null
-									) : (
-										<div className="loom-col-events loom-col-events-root">
-											<Bubble
-												record={col.anchor}
-												kind="beat"
-												label={col.anchor.name}
-												{...bubbleProps}
-												{...bubbleDragProps(col.anchor, null, 0)}
-											/>
-										</div>
-									)}
+						{mode === 'world' ? (
+							<div className={gapClass(0, 'loom-world-end')} data-dropzone={GAP + 0}>
+								<div className="loom-col-header">
+									{t('timeline.earlier')}
+									<div className="loom-session-connector" />
 								</div>
-							);
-						})}
+							</div>
+						) : null}
+						{columns.map((col, ci) => (
+							<div key={col.key} className="loom-col" data-dropzone={col.key}>
+								{/* Fixed-height header band: sessions and dates share one line, so
+								    the bubbles below all start on the same line too. */}
+								<div className="loom-col-header">
+									{col.anchor ? (
+										<Bubble
+											record={col.anchor}
+											label={recordLabel(col.anchor, project) || t('timeline.noDate')}
+											suppressTooltip={drag !== null}
+											{...bubbleProps}
+										/>
+									) : null}
+									{col.date ? dateLabel(col.date) : null}
+									{/* Thread to the next node; skip the last column when there's
+									    nothing to its right to connect to. */}
+									{col.date || ci < columns.length - 1 ? <div className="loom-session-connector" /> : null}
+								</div>
+								{col.bubbles.length > 0 ? (
+									<div
+										className={cx('loom-col-events', drag?.overKey === col.key && 'loom-col-events-active')}
+										data-bubble-list
+									>
+										{ci === demoColumn ? <TimelineGhost /> : null}
+										{col.bubbles.map((r, i) => (
+											<Bubble
+												key={r.path}
+												record={r}
+												label={recordLabel(r, project) || t('timeline.noDate')}
+												{...bubbleProps}
+												{...bubbleDragProps(r, col.key, i)}
+											/>
+										))}
+									</div>
+								) : null}
+								{/* The space before this date, a drop target while dragging. */}
+								{col.date && ci > 0 ? <div className={gapClass(ci, 'loom-gap')} data-dropzone={GAP + ci} /> : null}
+							</div>
+						))}
+						{mode === 'world' ? (
+							<div className={gapClass(columns.length, 'loom-world-end')} data-dropzone={GAP + columns.length}>
+								<div className="loom-col-header">{t('timeline.later')}</div>
+							</div>
+						) : null}
 					</div>
 				</div>
 			</div>
@@ -868,9 +1137,9 @@ export const TimelineStrip = memo(function TimelineStrip({
 				// rail spanning that column's events (plus the new slot) animates in,
 				// growing to embrace the incoming node. Portalled to the body so it's
 				// never clipped; keyed by target so re-entering a column replays the
-				// grow. Skips the "No date" panel (no nesting there).
+				// grow. Skips the side panel (no nesting there).
 				const press = pressRef.current;
-				if (!drag || !press || !drag.ghost || drag.overKey === null || drag.overKey === 'nodate') {
+				if (!drag || !press || !drag.ghost || drag.overKey === null || drag.overKey === PANEL) {
 					return null;
 				}
 				// Same column it was picked up from: the real nesting rail already
@@ -892,20 +1161,28 @@ export const TimelineStrip = memo(function TimelineStrip({
 			})()}
 			{drag !== null && pressRef.current !== null
 				? // The carried bubble: a solid copy stuck to the cursor, portalled to
-					// the body so it floats above the scroll clip and the "No date"
-					// panel (the in-flow original stays hidden in its slot).
+					// the body so it floats above the scroll clip and the side panel
+					// (the in-flow original stays hidden in its slot).
 					createPortal(
 						<div
-							className="loom-bubble loom-bubble-event loom-bubble-carried"
+							className={cx(
+								pickedUp ? 'loom-bubble' : 'loom-date-label',
+								pickedUpDate?.date === '' && 'loom-date-dot',
+								'loom-bubble-carried'
+							)}
 							style={{
-								left: pressRef.current.startLeft + drag.dx,
-								top: pressRef.current.startTop + drag.dy,
-								width: pressRef.current.ghostWidth,
-								background: plugin.settings.nodeColors.event + '40',
-								borderColor: plugin.settings.nodeColors.event,
+								...overPage(
+									pressRef.current.startLeft + drag.dx,
+									pressRef.current.startTop + drag.dy,
+									pressRef.current.ghostWidth,
+									pressRef.current.ghostHeight
+								),
+								...(pickedUp ? bubbleColors(plugin.settings.nodeColors[pickedUp.type]) : {}),
 							}}
 						>
-							<span className="loom-bubble-name">{indexer.get(drag.path)?.name ?? ''}</span>
+							<span className="loom-bubble-name">
+								{pickedUp ? recordLabel(pickedUp, project) : pickedUpDate?.date}
+							</span>
 						</div>,
 						pressRef.current.body
 					)
@@ -917,10 +1194,10 @@ export const TimelineStrip = memo(function TimelineStrip({
 					// the scroll container.
 					createPortal(
 						<div
-							className="loom-bubble loom-bubble-event loom-bubble-ghost"
-							style={{ left: drag.ghost.x, top: drag.ghost.y, width: drag.ghost.width }}
+							className="loom-bubble loom-bubble-ghost"
+							style={overPage(drag.ghost.x, drag.ghost.y, drag.ghost.width)}
 						>
-							<span className="loom-bubble-name">{indexer.get(drag.path)?.name ?? ''}</span>
+							<span className="loom-bubble-name">{pickedUp ? recordLabel(pickedUp, project) : ''}</span>
 						</div>,
 						pressRef.current.body
 					)
@@ -936,8 +1213,11 @@ export const TimelineStrip = memo(function TimelineStrip({
 							style={{ left: tooltip.x, top: tooltip.y }}
 						>
 							<div className="loom-tooltip-name">{tooltip.label}</div>
+							{mode === 'told' && storyDateLabel(tooltip.record) !== '' ? (
+								<div className="loom-tooltip-date">{storyDateLabel(tooltip.record)}</div>
+							) : null}
 							{tooltip.record.notes !== '' ? (
-								<div>{truncateWords(notesPreview(tooltip.record.notes), TOOLTIP_MAX_WORDS)}</div>
+								<div>{truncateWords(notesPreview(tooltip.record, plugin), TOOLTIP_MAX_WORDS)}</div>
 							) : null}
 						</div>,
 						tooltip.body

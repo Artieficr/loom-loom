@@ -30,7 +30,8 @@ import { projectPath } from '../naming';
  * Keyed by `scriptFilePath(project)` — the same key `queueWrite` uses, so
  * `flushScriptBufferNow` reuses `editScript`'s serialization.
  *
- * A buffer lives for the rest of the plugin session: its `vault.on('modify'|
+ * A buffer lives for the rest of the plugin session, or until its script is
+ * renamed: its `vault.on('modify'|
  * 'create')` listener is registered with `plugin.registerEvent` (cleaned up
  * on unload), so an external change while no view is open is still
  * reconciled when one opens.
@@ -219,6 +220,12 @@ function ensureBuffer(plugin: LoomLoomPlugin, project: ProjectDef): ScriptBuffer
 	};
 	plugin.registerEvent(plugin.app.vault.on('modify', touched));
 	plugin.registerEvent(plugin.app.vault.on('create', touched));
+	// A script renamed away from this path, or to it, isn't the text held here.
+	plugin.registerEvent(
+		plugin.app.vault.on('rename', (f, oldPath) => {
+			if (oldPath === path || f.path === path) buffers.delete(path);
+		})
+	);
 	return state;
 }
 

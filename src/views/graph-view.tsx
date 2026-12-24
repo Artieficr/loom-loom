@@ -17,6 +17,7 @@ import {
 	Displacement,
 	GraphFilter,
 	HOLD_MS,
+	hasRoom,
 	PanState,
 	RADII,
 	fitCamera,
@@ -24,6 +25,7 @@ import {
 	panMove,
 	runSpring,
 	useCameraAnimation,
+	useCanvasZoom,
 	zoomAt,
 } from './mini-graph';
 import { createPortal } from 'react-dom';
@@ -40,6 +42,7 @@ import {
 	TimelineDef,
 	VIEW_GRAPH,
 	newEntityTitle,
+	entityLabel,
 	entityPlural,
 } from '../types';
 import type { LoomTextSize, SavedGraphView } from '../settings';
@@ -66,7 +69,7 @@ import {
 } from './common';
 import { TutorialStep, advanceTutorial, currentTutorialStep } from '../tutorial';
 import { recordLabel } from '../display';
-import { TimelineStrip } from './timeline-strip';
+import { GhostCursor, TimelineMode, TimelineStrip } from './timeline-strip';
 import { resolveProject, useIndexVersion } from './hooks';
 import { features, projectRoleType, projectTypes, roleOf } from '../project-kind';
 import { t, tn } from '../i18n';
@@ -78,6 +81,7 @@ interface GraphUiState {
 	camera?: Camera;
 	drawerOpen?: boolean;
 	drawerHeight?: number;
+	timelineMode?: TimelineMode;
 	panelWidth?: number;
 }
 
@@ -113,6 +117,7 @@ export class GraphView extends LoomReactView {
 		}
 		if (typeof s?.drawerOpen === 'boolean') this.restored.drawerOpen = s.drawerOpen;
 		if (typeof s?.drawerHeight === 'number') this.restored.drawerHeight = s.drawerHeight;
+		if (s?.timelineMode === 'told' || s?.timelineMode === 'world') this.restored.timelineMode = s.timelineMode;
 		if (typeof s?.panelWidth === 'number') this.restored.panelWidth = s.panelWidth;
 		await super.setState(state, result);
 		this.renderNow();
@@ -160,6 +165,8 @@ interface DragState {
 	 *  (so the release doesn't also toggle selection). */
 	holdTimer: number;
 	held: boolean;
+	/** A finger, which has no right button: resting mid-drag pins the node. */
+	touch: boolean;
 }
 
 /** Creation-order graph animation. Duration scales with node count between a
@@ -520,10 +527,11 @@ const GraphNode = memo(function GraphNode({
 			onPointerDown={(e) => onPointerDown(node, e)}
 			onDoubleClick={() => onOpen(node)}
 			onContextMenu={(e) => {
-				// Right-click toggles a pin (zoom-focus moved to press-and-hold).
+				// Right-click toggles a pin. A finger's hold ends in one too (on
+				// Windows, once it lifts) and has already done its own thing.
 				e.preventDefault();
 				e.stopPropagation();
-				onPin(node);
+				if ((e.nativeEvent as PointerEvent).pointerType !== 'touch') onPin(node);
 			}}
 		>
 			{/* Native SVG tooltip carries the full name when truncated. */}
@@ -793,6 +801,7 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 	const [drawerHeight, setDrawerHeight] = useState(
 		view.restored.drawerHeight ?? plugin.settings.timelineDrawerHeight ?? 240
 	);
+	const [timelineMode, setTimelineMode] = useState<TimelineMode>(view.restored.timelineMode ?? 'told');
 	const [panelWidth, setPanelWidth] = useState(
 		clamp(view.restored.panelWidth ?? PANEL_MIN, PANEL_MIN, PANEL_MAX)
 	);
@@ -849,10 +858,17 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 		[plugin]
 	);
 	useEffect(() => {
-		view.current = { camera, drawerOpen, drawerHeight, panelWidth };
-		if (project) persistCamera(project.root, camera);
+		view.current = { camera, drawerOpen, drawerHeight, timelineMode, panelWidth };
+	}, [view, camera, drawerOpen, drawerHeight, timelineMode, panelWidth]);
+	// By root, not by project: indexing makes a new project object, and that is
+	// no reason to save.
+	const cameraRoot = project?.root;
+	useEffect(() => {
+		if (cameraRoot !== undefined) persistCamera(cameraRoot, camera);
+	}, [cameraRoot, camera, persistCamera]);
+	useEffect(() => {
 		persistDrawerHeight(drawerHeight);
-	}, [view, camera, drawerOpen, drawerHeight, panelWidth, project, persistCamera, persistDrawerHeight]);
+	}, [drawerHeight, persistDrawerHeight]);
 	const dispRef = useRef(new Map<string, Displacement>());
 	const dragRef = useRef<DragState | null>(null);
 	/** Node id the currently dragged node hovers over (drop-to-connect target). */
@@ -875,21 +891,10 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 		return () => resize.disconnect();
 	}, []);
 
-	// Wheel zoom around the cursor. Native listener: React's synthetic wheel
-	// events are passive, so preventDefault would be ignored.
-	useEffect(() => {
-		const el = wrapRef.current;
-		if (!el) return;
-		const onWheel = (e: WheelEvent) => {
-			e.preventDefault();
-			const rect = el.getBoundingClientRect();
-			const px = e.clientX - rect.left;
-			const py = e.clientY - rect.top;
-			setCamera((c) => zoomAt(c, px, py, e.deltaY, MIN_ZOOM, MAX_ZOOM));
-		};
-		el.addEventListener('wheel', onWheel, { passive: false });
-		return () => el.removeEventListener('wheel', onWheel);
-	}, []);
+	useCanvasZoom(wrapRef, (by, from, to) => {
+		cameraAnim.cancel();
+		setCamera((c) => zoomAt(c, by, from, to, MIN_ZOOM, MAX_ZOOM));
+	});
 
 	useEffect(
 		() => () => {
@@ -1082,7 +1087,6 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 			next.delete(node.id);
 			return next;
 		});
-		tutorialDone('graphUnpin');
 	};
 	/** Right-click toggles a node's pin: off if pinned, else locked where it is. */
 	const togglePin = (node: LayoutNode) => {
@@ -1126,10 +1130,17 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 	useEffect(() => {
 		if (!project) return;
 		if (tutorialStep === 'openGraph' || tutorialStep === 'graphBack') advanceTutorial(plugin, project, tutorialStep);
+		// Another graph left open in a background tab takes no part.
+		else if (!wrapRef.current?.isShown()) return;
 		else if (tutorialStep === 'graphSelect' && selected !== null) advanceTutorial(plugin, project, 'graphSelect');
 		else if (tutorialStep === 'graphTimeline' && drawerOpen) advanceTutorial(plugin, project, 'graphTimeline');
+		else if (tutorialStep === 'graphTimelineWorld' && timelineMode === 'world') advanceTutorial(plugin, project, 'graphTimelineWorld');
 		else if (tutorialStep === 'graphTimelineClose' && !drawerOpen) advanceTutorial(plugin, project, 'graphTimelineClose');
-	}, [tutorialStep, selected, drawerOpen, project, plugin]);
+	}, [tutorialStep, selected, drawerOpen, timelineMode, project, plugin]);
+	// The move lesson is about the order the story is told in.
+	useEffect(() => {
+		if (tutorialStep === 'graphTimelineDrag') setTimelineMode('told');
+	}, [tutorialStep]);
 	// Focus: glide out a little first, so the zoom-in that follows shows.
 	useEffect(() => {
 		const el = wrapRef.current;
@@ -1140,9 +1151,15 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 		const cy = el.clientHeight / 2;
 		animateCamera({ k, tx: cx - (cx - c.tx) * (k / c.k), ty: cy - (cy - c.ty) * (k / c.k) });
 	}, [tutorialStep]);
-	// The drag / drag-and-pin hint plays until a node is pressed.
+	// The drag-and-pin hint plays until a node is pressed.
 	const [ghostOff, setGhostOff] = useState(false);
 	useEffect(() => setGhostOff(false), [tutorialStep]);
+	// The timeline's move lesson: done once a scene/chapter really moves. Kept
+	// stable (latest step read through a ref) so the memoized strip doesn't
+	// re-render on every graph frame.
+	const tutorialDoneRef = useRef(tutorialDone);
+	tutorialDoneRef.current = tutorialDone;
+	const onBeatMoved = useCallback(() => tutorialDoneRef.current('graphTimelineDrag'), []);
 
 	const onNodePointerDown = (node: LayoutNode, e: ReactPointerEvent<SVGGElement>) => {
 		// The creation-order animation owns node positions — no dragging/selecting
@@ -1152,7 +1169,7 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 		if (e.button !== 0) {
 			// Keep right/middle presses on a node away from the pan handler.
 			e.stopPropagation();
-			// Middle click opens the node in a new tab (right click zoom-focuses).
+			// Middle click opens the node in a new tab (right click pins).
 			if (e.button === 1) {
 				e.preventDefault();
 				view.openEntity(node.id, true);
@@ -1169,12 +1186,16 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 		// with no jump, and stays compatible with the live-reflow rebase effect.
 		const start = pos(node);
 		const k = cameraRef.current.k;
-		// Press-and-hold with no movement zoom-focuses the node (right-click is now
-		// reserved for pinning). The timer is cleared the moment a drag begins.
+		// Press-and-hold with no movement zooms to the node, or lets a pinned one go
+		// under a finger. The timer is cleared the moment a drag begins.
 		const holdTimer = window.setTimeout(() => {
 			const drag = dragRef.current;
 			if (!drag || drag.id !== node.id || drag.moved) return;
 			drag.held = true;
+			if (drag.touch && pinnedRef.current.has(node.id)) {
+				unpinNode(node);
+				return;
+			}
 			focusNode(node);
 			tutorialDone('graphFocus');
 		}, HOLD_MS);
@@ -1191,6 +1212,7 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 			lastClientY: e.clientY,
 			holdTimer,
 			held: false,
+			touch: e.pointerType === 'touch',
 		};
 		const d = dispRef.current.get(node.id) ?? { dx: 0, dy: 0, vx: 0, vy: 0, dragging: true };
 		d.dragging = true;
@@ -1225,6 +1247,12 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 	const isFreePlacement = (node: LayoutNode) =>
 		(layout.neighbors.get(node.id)?.size ?? 0) === 0;
 
+	/** How far (px) a dragged node is from the trash corner. */
+	const trashDistance = (drag: DragState) => {
+		const c = cameraRef.current;
+		return Math.hypot(size.w - (drag.worldX * c.k + c.tx), size.h - (drag.worldY * c.k + c.ty));
+	};
+
 	const onNodePointerMove = (e: PointerEvent) => {
 		const drag = dragRef.current;
 		if (!drag || drag.pointerId !== e.pointerId) return;
@@ -1236,7 +1264,13 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 		const dx = e.clientX - drag.startX;
 		const dy = e.clientY - drag.startY;
 		if (!drag.moved && Math.hypot(dx, dy) < CLICK_SLOP) return;
-		if (!drag.moved) window.clearTimeout(drag.holdTimer); // a drag cancels the hold-focus
+		window.clearTimeout(drag.holdTimer); // a drag cancels the hold-focus
+		if (drag.touch) {
+			drag.holdTimer = window.setTimeout(() => {
+				// Over another node or the trash it's about to be dropped there.
+				if (dropRef.current === null && trashDistance(drag) > TRASH_R) pinDragged();
+			}, HOLD_MS);
+		}
 		drag.moved = true;
 		drag.lastClientX = e.clientX;
 		drag.lastClientY = e.clientY;
@@ -1287,21 +1321,15 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 		const d = dispRef.current.get(drag.id);
 		if (d) d.dragging = false;
 		if (drag.held) {
-			// A press-and-hold zoom-focus already happened — don't also toggle
-			// selection on release.
-			dispRef.current.delete(drag.id);
+			// The hold already did its thing — don't also toggle selection.
+			startSpring();
 			return;
 		}
 		if (drag.moved) {
 			// Trash sector drop: confirm, then delete the entity the same way the
 			// entity page does — references purged, a Scene/Act/Chapter's script
 			// or book text removed with it.
-			const cam = cameraRef.current;
-			const trashDist = Math.hypot(
-				size.w - (drag.worldX * cam.k + cam.tx),
-				size.h - (drag.worldY * cam.k + cam.ty)
-			);
-			if (trashDist < TRASH_R) {
+			if (trashDistance(drag) < TRASH_R) {
 				startSpring();
 				new ConfirmModal(
 					plugin.app,
@@ -1339,7 +1367,6 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 				setManualVersion((v) => v + 1);
 			} else {
 				startSpring();
-				tutorialDone('graphDrag');
 			}
 		} else {
 			dispRef.current.delete(drag.id);
@@ -1360,16 +1387,11 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 		abort: () => void;
 	}>({ move: () => {}, up: () => {}, abort: () => {} });
 	dragHandlers.current = { move: onNodePointerMove, up: onNodePointerUp, abort: abortDrag };
-	// Right-click MID-DRAG pins the dragged node where it currently sits (and ends
-	// the drag), so you can gather far-apart nodes on screen. Capture phase +
-	// stopPropagation so the node's own contextmenu (which would pin whatever is
-	// under the cursor) never fires.
-	const dragContextMenuRef = useRef<(e: MouseEvent) => void>(() => {});
-	dragContextMenuRef.current = (e: MouseEvent) => {
+	/** Pins the dragged node where it currently sits, ending the drag, so far-apart
+	 *  nodes can be gathered on screen. */
+	const pinDragged = () => {
 		const drag = dragRef.current;
 		if (!drag) return;
-		e.preventDefault();
-		e.stopPropagation();
 		window.clearTimeout(drag.holdTimer);
 		pinNodeAt(drag.id, drag.worldX, drag.worldY);
 		tutorialDone('graphPin');
@@ -1378,6 +1400,17 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 		dragRef.current = null;
 		dropRef.current = null;
 		setDragActive(false);
+	};
+	// A right-click mid-drag. Capture phase + stopPropagation so the node's own
+	// contextmenu (which would pin whatever is under the cursor) never fires.
+	const dragContextMenuRef = useRef<(e: MouseEvent) => void>(() => {});
+	dragContextMenuRef.current = (e: MouseEvent) => {
+		const drag = dragRef.current;
+		if (!drag) return;
+		e.preventDefault();
+		e.stopPropagation();
+		// A resting finger sends one too: the hold it is already does its own thing.
+		if (!drag.touch) pinDragged();
 	};
 	useEffect(() => {
 		if (!dragActive) return;
@@ -1900,6 +1933,23 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 		[plugin, project, version, pickedPaths]
 	);
 
+	// Opens on the whole graph when there's no camera to come back to, or the
+	// remembered one looks at empty space (notes added or removed since).
+	const opened = useRef(false);
+	useEffect(() => {
+		const el = wrapRef.current;
+		if (opened.current || !hasRoom(el) || layout.nodes.length === 0) return;
+		opened.current = true;
+		const c = cameraRef.current;
+		const inView = (n: LayoutNode) => {
+			const x = pos(n).x * c.k + c.tx;
+			const y = pos(n).y * c.k + c.ty;
+			return x > 0 && x < el.clientWidth && y > 0 && y < el.clientHeight;
+		};
+		const neverMoved = c.k === 1 && c.tx === 0 && c.ty === 0;
+		if (neverMoved || !layout.nodes.some(inView)) fitAll();
+	}, [layout, size]);
+
 	// When selecting shrinks the viewport (side panel mounts) or the node sits
 	// at the edge, pan so the node stays clear of the panel and the borders.
 	useEffect(() => {
@@ -2051,17 +2101,18 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 				? { text: t('tutorial.graphPanel') }
 				: tutorialStep === 'graphFocus'
 					? { text: t('tutorial.graphFocus') }
-					: tutorialStep === 'graphDrag'
-						? { text: t('tutorial.graphDrag') }
-						: tutorialStep === 'graphPin'
+					: tutorialStep === 'graphPin'
 							? { text: t('tutorial.graphPin') }
-							: tutorialStep === 'graphUnpin'
-								? { text: t('tutorial.graphUnpin') }
-								: tutorialStep === 'graphTimeline' || tutorialStep === 'graphTimelineClose'
+							: tutorialStep === 'graphTimeline' ||
+									  tutorialStep === 'graphTimelineDrag' ||
+									  tutorialStep === 'graphTimelineWorld' ||
+									  tutorialStep === 'graphTimelineClose'
 									? {
-											text: t(tutorialStep === 'graphTimeline' ? 'tutorial.graphTimeline' : 'tutorial.graphTimelineClose', {
+											text: t(tutorialStep === 'graphTimelineDrag' && project.config.kind === 'writer' ? 'tutorial.graphTimelineDragText' : TIMELINE_CUES[tutorialStep], {
 												anchors: entityPlural(anchorType).toLowerCase(),
 												beats: entityPlural(projectRoleType(project.config, 'beat')).toLowerCase(),
+												anchor: entityLabel(anchorType).toLowerCase(),
+												beat: entityLabel(projectRoleType(project.config, 'beat')).toLowerCase(),
 											}),
 											bottom: true,
 										}
@@ -2071,13 +2122,19 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 	// The canvas is lit for the steps done on it (the side-panel step too: its
 	// double-click on a node happens there).
 	const canvasLit = canvasCue !== null && !canvasCue.bottom;
-	// The drag hints play over a node with connections (one that springs back).
-	const ghostKind = !ghostOff && (tutorialStep === 'graphDrag' || tutorialStep === 'graphPin')
-		? (tutorialStep === 'graphDrag' ? 'drag' : 'pin')
-		: null;
-	const ghostNode = ghostKind
-		? layout.nodes.find((n) => (layout.neighbors.get(n.id)?.size ?? 0) > 0 && !pinned.has(n.id))
-		: undefined;
+	// The pin hint plays over a node with connections (one that springs back)
+	// that's on screen, clear of the cue at the top.
+	const onScreen = (n: LayoutNode) => {
+		const c = cameraRef.current;
+		const x = pos(n).x * c.k + c.tx;
+		const y = pos(n).y * c.k + c.ty;
+		const el = wrapRef.current;
+		return !!el && x > 60 && x < el.clientWidth - 120 && y > 100 && y < el.clientHeight - 80;
+	};
+	const ghostNode =
+		!ghostOff && tutorialStep === 'graphPin'
+			? layout.nodes.find((n) => (layout.neighbors.get(n.id)?.size ?? 0) > 0 && !pinned.has(n.id) && onScreen(n))
+			: undefined;
 
 	return (
 		<ViewShell
@@ -2140,16 +2197,11 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 								className="loom-rel-filter"
 								aria-label={t('view.graph.savedViews')}
 								onClick={() => setViewsOpen(!viewsOpen)}
-								data-tutorial-target={tutorialStep === 'graphViews' ? '' : undefined}
 							>
 								<Icon name="bookmark" />
 							</button>
-							{tutorialStep === 'graphViews' && !viewsOpen ? <StartCue text={t('tutorial.graphViews')} /> : null}
 							{viewsOpen ? (
-								<div
-									className="loom-filter-pop loom-views-pop"
-									data-tutorial-target={tutorialStep === 'graphViews' ? '' : undefined}
-								>
+								<div className="loom-filter-pop loom-views-pop">
 									{views.length > 0 ? (
 										<div className="loom-views-list">
 											{views.map((v) => (
@@ -2193,39 +2245,20 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 									)}
 									<button
 										className="loom-filter-clear"
-										onClick={() => {
-											saveCurrentAsView();
-											// Saving one is the saved-views step done, as is →.
-											tutorialDone('graphViews');
-										}}
+										onClick={saveCurrentAsView}
 									>
 										<Icon name="plus" />
 										{t('view.graph.saveCurrentAsViewAction')}
 									</button>
-									{/* Open, the panel joins the spotlight (free to use) and
-									    the cue slides down below it. */}
-									{tutorialStep === 'graphViews' ? (
-										<div className="loom-pop-cue">
-											<StartCue inline text={t('tutorial.graphViews')} onNext={tutNext('graphViews')} />
-										</div>
-									) : null}
 								</div>
 							) : null}
 						</div>
 					<GraphFilter
 						tutorial={
-							tutorialStep === 'graphFilter' || tutorialStep === 'graphFilterInside'
+							tutorialStep === 'graphFilter'
 								? {
 										button: <StartCue text={t('tutorial.graphFilter')} />,
-										pop:
-											tutorialStep === 'graphFilterInside' ? (
-												<StartCue
-													inline
-													text={t('tutorial.graphFilterInside')}
-													onNext={tutNext('graphFilterInside')}
-												/>
-											) : undefined,
-										onOpen: () => tutorialDone('graphFilter'),
+										pop: <StartCue inline text={t('tutorial.graphFilterInside')} onNext={tutNext('graphFilter')} />,
 									}
 								: undefined
 						}
@@ -2345,9 +2378,8 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 			<div className="loom-graph-stack">
 				<div className="loom-graph-wrap">
 					<div className="loom-graph-viewport" ref={wrapRef} data-tutorial-target={canvasLit ? '' : undefined}>
-					{ghostKind && ghostNode ? (
+					{ghostNode ? (
 						<GraphGhost
-							kind={ghostKind}
 							x={pos(ghostNode).x * cameraRef.current.k + cameraRef.current.tx}
 							y={pos(ghostNode).y * cameraRef.current.k + cameraRef.current.ty}
 							r={radiusOf(ghostNode) * cameraRef.current.k}
@@ -2358,11 +2390,7 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 						// Rendered under the svg so nodes pass over it.
 						const drag = dragRef.current;
 						if (!drag || !drag.moved) return null;
-						const c = cameraRef.current;
-						const dist = Math.hypot(
-							size.w - (drag.worldX * c.k + c.tx),
-							size.h - (drag.worldY * c.k + c.ty)
-						);
+						const dist = trashDistance(drag);
 						const opacity = Math.max(0, Math.min(1, (TRASH_REVEAL - dist) / (TRASH_REVEAL - TRASH_R)));
 						if (opacity <= 0) return null;
 						return (
@@ -2380,6 +2408,7 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 						onPointerDown={onSvgPointerDown}
 						onPointerMove={onSvgPointerMove}
 						onPointerUp={onSvgPointerUp}
+						onPointerCancel={() => (panRef.current = null)}
 						onContextMenu={onSvgContextMenu}
 					>
 						<defs>
@@ -2745,7 +2774,7 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 				<div
 					className="loom-drawer"
 					data-tutorial-target={
-						tutorialStep === 'graphTimeline' || tutorialStep === 'graphTimelineClose' ? '' : undefined
+						tutorialStep !== null && tutorialStep in TIMELINE_CUES ? '' : undefined
 					}
 				>
 					<div
@@ -2764,7 +2793,25 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 								}}
 							/>
 						) : null}
-						{drawerOpen && defs.length > 1 ? (
+						{drawerOpen ? (
+							// The order the story is told in, or the one it happened in.
+							<div
+								className="loom-seg"
+								onPointerDown={(e) => e.stopPropagation()}
+								onClick={(e) => e.stopPropagation()}
+							>
+								{(['told', 'world'] as const).map((m) => (
+									<button
+										key={m}
+										className={m === timelineMode ? 'loom-seg-btn loom-seg-on' : 'loom-seg-btn'}
+										onClick={() => setTimelineMode(m)}
+									>
+										{m === 'told' ? entityPlural(projectRoleType(project.config, 'anchor')) : t('timeline.world')}
+									</button>
+								))}
+							</div>
+						) : null}
+						{drawerOpen && timelineMode === 'told' && defs.length > 1 ? (
 							<select className="dropdown" value={activeDef?.path ?? ''} onChange={(e) => setDefPath(e.target.value)}>
 								{defs.map((d) => (
 									<option key={d.path} value={d.path}>
@@ -2844,7 +2891,15 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 						    closing slides the content away instead of squishing it.
 						    The strip manages its own scrolling + No-date side panel. */}
 						<div className="loom-drawer-timeline" style={{ height: drawerHeight }}>
-							<TimelineStrip navigator={view} project={project} def={activeDef} zoom={timelineZoom} />
+							<TimelineStrip
+								navigator={view}
+								project={project}
+								def={activeDef}
+								mode={timelineMode}
+								zoom={timelineZoom}
+								onBeatMoved={onBeatMoved}
+								moveDemo={tutorialStep === 'graphTimelineDrag'}
+							/>
 						</div>
 					</div>
 				</div>
@@ -2869,31 +2924,34 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 	);
 }
 
+/** The tutorial's timeline steps and what each one's cue says. */
+const TIMELINE_CUES = {
+	graphTimeline: 'tutorial.graphTimeline',
+	graphTimelineDrag: 'tutorial.graphTimelineDrag',
+	graphTimelineWorld: 'tutorial.graphTimelineWorld',
+	graphTimelineClose: 'tutorial.graphTimelineClose',
+} as const;
+
 /**
- * The tutorial's looping hint for dragging a node (`drag`: it springs back)
- * and for pinning it mid-drag (`pin`: right-click while holding — it stays),
- * played over a real node at screen position (`x`, `y`, radius `r`). Pure
+ * The tutorial's looping hint for pinning a node: right-click while dragging
+ * it, and it stays. Played over a real node at screen position (`x`, `y`, radius `r`). Pure
  * CSS keyframes; the graph drops it as soon as any node is pressed.
  */
-function GraphGhost({ kind, x, y, r }: { kind: 'drag' | 'pin'; x: number; y: number; r: number }) {
+function GraphGhost({ x, y, r }: { x: number; y: number; r: number }) {
 	return (
 		<div
-			className={`loom-graph-ghost loom-graph-ghost-${kind}`}
+			className="loom-graph-ghost"
 			style={{ '--gx': `${x}px`, '--gy': `${y}px`, '--gr': `${Math.max(r, 8)}px` } as CSSProperties}
 			aria-hidden="true"
 		>
 			<div className="loom-graph-ghost-node" />
 			<div className="loom-graph-ghost-pointer">
-				<svg className="loom-graph-ghost-cursor" viewBox="0 0 24 24">
-					<path d="M5 3 L5 19 L9 15 L12 21 L14.5 20 L11.5 14 L17 14 Z" />
+				<GhostCursor />
+				<svg className="loom-graph-ghost-mouse" viewBox="0 0 16 24">
+					<rect x="1" y="1" width="14" height="22" rx="7" />
+					<path className="loom-graph-ghost-mouse-right" d="M8 1 A7 7 0 0 1 15 8 L15 10 L8 10 Z" />
+					<path d="M8 1 L8 10 M1 10 L15 10" />
 				</svg>
-				{kind === 'pin' ? (
-					<svg className="loom-graph-ghost-mouse" viewBox="0 0 16 24">
-						<rect x="1" y="1" width="14" height="22" rx="7" />
-						<path className="loom-graph-ghost-mouse-right" d="M8 1 A7 7 0 0 1 15 8 L15 10 L8 10 Z" />
-						<path d="M8 1 L8 10 M1 10 L15 10" />
-					</svg>
-				) : null}
 			</div>
 		</div>
 	);

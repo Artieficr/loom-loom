@@ -143,9 +143,11 @@ export const BEAT_TYPES: readonly EntityType[] = ENTITY_TYPES.filter((t) => TYPE
 const KIND_TYPES: Record<ProjectKind, readonly EntityType[]> = {
 	player: ['character', 'location', 'region', 'faction', 'item', 'quest', 'event', 'session'],
 	gm: ['character', 'location', 'region', 'faction', 'item', 'quest', 'event', 'decisionPoint', 'session'],
-	writer: ['character', 'location', 'region', 'faction', 'item', 'quest', 'scene', 'act'],
+	// Writer events are background history: they sit on the World timeline and
+	// never in the script or the book.
+	writer: ['character', 'location', 'region', 'faction', 'item', 'quest', 'event', 'scene', 'act'],
 };
-const WRITER_PROSE_TYPES: readonly EntityType[] = ['character', 'location', 'region', 'faction', 'item', 'quest', 'chapter', 'act'];
+const WRITER_PROSE_TYPES: readonly EntityType[] = ['character', 'location', 'region', 'faction', 'item', 'quest', 'event', 'chapter', 'act'];
 
 export function typesFor(kind: ProjectKind, writerMode: WriterMode = DEFAULT_WRITER_MODE): readonly EntityType[] {
 	if (kind === 'writer' && writerMode === 'prose') return WRITER_PROSE_TYPES;
@@ -180,9 +182,6 @@ export interface KindFeatures {
 	 *  system-only Locked state), the Improvised tick, Decision Points, and
 	 *  Special Conditions. */
 	eventPlanning: boolean;
-	/** GM: preplanned NPC lines / speech-style examples on character pages.
-	 *  Placeholder; the field is read, the UI isn't built. */
-	npcLines: boolean;
 	/** Writer/Script: the project's Fountain script and everything parsed out
 	 *  of it. Writer/Prose has its own separate project-root file (the
 	 *  Book, see `book` below) instead — the two are mutually exclusive, so
@@ -204,7 +203,6 @@ const KIND_FEATURES: Record<ProjectKind, KindFeatures> = {
 		pcLifecycle: true,
 		characterLifecycleScope: 'all',
 		eventPlanning: false,
-		npcLines: false,
 		script: false,
 		book: false,
 		anchorOrder: 'date',
@@ -215,7 +213,6 @@ const KIND_FEATURES: Record<ProjectKind, KindFeatures> = {
 		pcLifecycle: true,
 		characterLifecycleScope: 'all',
 		eventPlanning: true,
-		npcLines: true,
 		script: false,
 		book: false,
 		anchorOrder: 'date',
@@ -226,7 +223,6 @@ const KIND_FEATURES: Record<ProjectKind, KindFeatures> = {
 		pcLifecycle: false,
 		characterLifecycleScope: 'pc',
 		eventPlanning: false,
-		npcLines: false,
 		script: true,
 		book: false,
 		anchorOrder: 'sequence',

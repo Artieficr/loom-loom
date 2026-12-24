@@ -219,7 +219,7 @@ function Home({ view }: { view: HomeView }) {
 				</button>
 				{tutorialSatellite === 'graph' ? (
 					<div className="loom-wheel-cue loom-wheel-cue-center">
-						<StartCue inline text={tutorialCueText(tutorialStep, project.config)} />
+						<StartCue inline text={tutorialCueText(tutorialStep)} />
 					</div>
 				) : null}
 				{satellites.map((s, i) => {
@@ -244,7 +244,7 @@ function Home({ view }: { view: HomeView }) {
 							</button>
 							{lit ? (
 								<div className="loom-wheel-cue" style={style}>
-									<StartCue side="left" text={tutorialCueText(tutorialStep, project.config)} />
+									<StartCue side="left" text={tutorialCueText(tutorialStep)} />
 								</div>
 							) : null}
 						</Fragment>

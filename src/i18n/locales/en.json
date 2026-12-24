@@ -8,12 +8,14 @@
 		"createEntity": "Create entity in current project",
 		"toggleQuickNotes": "Toggle Quick Notes panel",
 		"openProjects": "Open project manager",
-		"manageSnapshots": "Manage project snapshots"
+		"manageSnapshots": "Manage project snapshots",
+		"startTutorial": "Start tutorial"
 	},
 	"notice": {
 		"applyingManagedFileNames": "Loom Loom: applying managed file names…",
 		"noProjectYet": "No project yet — set one up first.",
-		"bulkRenameSkipped": "Loom Loom: {count} notes don't match the managed file names. This is unusual — if the vault is mid-sync, wait for it to finish. Run the \"Apply managed file names\" command to rename them."
+		"bulkRenameSkipped": "Loom Loom: {count} notes don't match the managed file names. This is unusual — if the vault is mid-sync, wait for it to finish. Run the \"Apply managed file names\" command to rename them.",
+		"projectRenameKept": "These files kept their old names: {list}"
 	},
 	"project": {
 		"common": {
@@ -114,9 +116,6 @@
 			"titleRequired": "Title is required.",
 			"actWriteFailed": "Could not write the act into the script.",
 			"locationEllipsis": "Location…",
-			"dateFormatDesc": "Year-month-day format.",
-			"dateFormatPlaceholder": "Year-month-day",
-			"setToToday": "Set to today",
 			"memberPlaceholder": "Member",
 			"memberDefault": "Member",
 			"ofLabel": "of",
@@ -138,7 +137,7 @@
 		"setup": {
 			"title": "Set up project",
 			"tutorial": "Tutorial",
-			"tutorialDesc": "Guides you through the first steps of this project. You can pause it any time.",
+			"tutorialDesc": "Opens a ready-made tutorial project and guides you through it first. Your new project is created as usual and waits for you.",
 			"pillScript": "Fountain script",
 			"pillProse": "Prose",
 			"projectName": "Project name",
@@ -211,7 +210,6 @@
 			"pickBeat": "Pick the {beat}…",
 			"pickAnchor": "Pick the {anchor}…",
 			"changeDate": "Change the date",
-			"addDate": "Add a date",
 			"addItem": "Add an item",
 			"pickItem": "Pick the item…",
 			"deleteMessageAct": "The note is moved to the trash, this act is removed from the script, and its scenes' notes are trashed too. Links to them turn into plain text.",
@@ -311,7 +309,6 @@
 				"aliasTaken": "That name is already used by this entity.",
 				"sessionNumber": "Session {n}",
 				"actNumber": "Act {n}",
-				"todayLink": "@today",
 				"attendance": "Attendance",
 				"noPcCharacters": "No PC characters in this project yet.",
 				"alive": "Alive",
@@ -662,6 +659,10 @@
 				"label": "label"
 			},
 			"fitAllAria": "Fit everything in view",
+			"stopDrawing": "Stop drawing",
+			"selectCorners": "Select several corners",
+			"snapping": "Snap to borders and locations",
+			"deleteCorner": "Delete corner",
 			"showAsNodeAria": "Show as node in the zone",
 			"showDoorAria": "Show a door in the zone",
 			"columnLocation": "Location",
@@ -777,6 +778,7 @@
 			"editWriteFailed": "Could not write to the script.",
 			"openInDefaultApp": "Open in the default app",
 			"exportAsPdf": "Export as PDF…",
+			"pdfLettersMissing": "This device can only print Latin letters in a PDF, so the others show as \"?\". Export from Obsidian on a computer to get them all.",
 			"exportAsFountain": "Export as .fountain (no Loom ids)…",
 			"importScriptAction": "Import a script…",
 			"replaceScriptTitle": "Replace the script?",
@@ -837,7 +839,11 @@
 				"optionsAria": "Comment options",
 				"leaveCommentPlaceholder": "Leave a comment…",
 				"addReply": "+ Add"
-			}
+			},
+			"actCount_one": "{count} act",
+			"actCount_other": "{count} acts",
+			"chapterCount_one": "{count} chapter",
+			"chapterCount_other": "{count} chapters"
 		},
 		"projects": {
 			"title": "Loom Loom",
@@ -848,37 +854,74 @@
 			"deleteDetail": "\"{name}\" and everything in its folder — notes, script or book, maps, snapshots — will be moved to the trash.",
 			"deleteFailed": "Could not delete the project.",
 			"snapshots": "Snapshots…",
-			"scriptLanguage": "Script language: {language}"
+			"scriptLanguage": "Script language: {language}",
+			"tutorials": "Tutorials"
+		},
+		"ideas": {
+			"title": "Ideas",
+			"unsorted": "Unsorted",
+			"addCard": "+ Add a card",
+			"turnIntoScene": "Turn into a scene",
+			"turnIntoChapter": "Turn into a chapter"
 		}
 	},
 	"timeline": {
-		"projectNotFound": "Project file not found.",
-		"saveFailed": "Could not save timeline settings.",
 		"saveChangeFailed": "Could not save the change.",
 		"sessionLinkedInNote": "\"{name}\" is linked to its session inside note text — edit the note to detach it.",
 		"noDate": "No date",
-		"noDateEmpty": "No event with unspecified date or session",
-		"moveEventTitle": "Move event?",
+		"noDateEmpty": "Every {beat} has its {anchor}",
+		"moveEventTitle": "Move this {beat}?",
 		"moveEventMessage": "Moves \"{name}\" from {from} to {to}.",
 		"moveButton": "Move",
 		"moveToMenuItem": "Move to…",
 		"moveToPickerTitle": "Move {beat} to {anchor}…",
 		"newBeatInAnchor": "New {beat} in {anchor}",
-		"dateFormat": {
-			"name": "Date format",
-			"desc": "How dates are displayed in the timeline and graph."
+		"notPlaced": "Not placed",
+		"worldEmpty": "Every event has its place",
+		"earlier": "Earlier",
+		"later": "Later",
+		"world": "World",
+		"newEventOnDate": "New event on this date",
+		"loseDateMessage": "\"{name}\" won't be dated {date} any more. It stays where you drop it."
+	},
+	"storyDate": {
+		"add": "Add date",
+		"addInWorld": "Add in-world date",
+		"placeholder": "100 years ago, 1204, the long winter…",
+		"remove": "Remove date",
+		"now": "Now",
+		"placedByHand": "Placed by hand",
+		"unplaced": "Loom can't tell when this is. Drag it into place on the World timeline.",
+		"hint": {
+			"past": "before the story",
+			"future": "after the story",
+			"calendar": "your calendar"
 		},
-		"useCalendar": {
-			"name": "Use custom calendar",
-			"desc": "Events use a custom fictional calendar. Sessions always track real-world dates."
-		},
-		"monthsInYear": "Months in a year",
-		"shortNames": {
-			"name": "Short names",
-			"desc": "Define abbreviated month names to unlock the short date formats."
-		},
-		"monthLabel": "Month {n}",
-		"shortPlaceholder": "Short"
+		"used_one": "used once",
+		"used_other": "used {count} times",
+		"setUpCalendar": "Set up a calendar…",
+		"menuAdd": "Add date…",
+		"menuChange": "Change date…",
+		"menuAddInWorld": "Add in-world date…",
+		"menuChangeInWorld": "Change in-world date…",
+		"modalTitle": "When does \"{name}\" happen?",
+		"saveFailed": "Could not save the date.",
+		"modalTitleMany": "When do these {count} happen?"
+	},
+	"calendar": {
+		"title": "Calendar",
+		"intro": "All optional. It sorts your dates and suggests names while you type. A date never has to follow it.",
+		"present": "The story's present",
+		"presentDesc": "The date it is now in your story. Whatever has no date happens now.",
+		"presentPlaceholder": "12 Frostfall 1204",
+		"months": "Months",
+		"monthsDesc": "In order, one per line. Leave empty for January to December.",
+		"eras": "Eras",
+		"erasDesc": "Oldest first, one per line.",
+		"sessionDates": "Session dates",
+		"sessionDatesDesc": "How the days you play on are written.",
+		"saveFailed": "Could not save the calendar.",
+		"menu": "Calendar…"
 	},
 	"entityType": {
 		"character": {
@@ -972,7 +1015,6 @@
 			"graph": "Graph"
 		},
 		"common": {
-			"noProjects": "No Loom projects in this vault yet.",
 			"restoreButton": "Restore defaults",
 			"confirmRestoreTitle": "{name}?",
 			"confirmRestoreBody": "{desc} This cannot be undone."
@@ -1046,7 +1088,6 @@
 			"projectsLabel": "Projects:"
 		},
 		"projects": {
-			"heading": "Projects",
 			"root": {
 				"name": "Loom Loom folder",
 				"desc": "The vault folder every project lives in, sorted into one subfolder per project type. Changing it moves all projects there.",
@@ -1174,13 +1215,9 @@
 				"name": "Panel collapse threshold",
 				"desc": "Connection sections in the graph side panel start collapsed when they have more entries than this."
 			},
-			"timelineHeading": "Timeline",
-			"timelineDescPre": "Date display and custom calendar for the timeline.",
-			"timelineDescPost": "These are per project and saved in its .loom file.",
-			"timelineProjectLabel": "Project",
 			"restore": {
 				"name": "Restore defaults",
-				"desc": "Reset all settings on this tab to their defaults. Timeline settings belong to their project and are not affected."
+				"desc": "Reset all settings on this tab to their defaults."
 			}
 		}
 	},
@@ -1251,47 +1288,61 @@
 		"continue": "Continue tutorial",
 		"startHere": "Start here",
 		"continueHere": "Continue here",
-		"startByFilling": "Start by filling it",
-		"goHereAfterTitle": "Once finished with the title, go here",
-		"goHere": "Go here",
-		"createFirstAct": "Create your first act",
-		"createFirstActAfterTitle": "Once title page is sorted — create your first act",
-		"createOrOpenAct": "Create an act or open an existing one",
-		"openAct": "Open an act",
-		"createFirstScene": "Create your first scene",
-		"createOrOpenScene": "Create a scene or open an existing one",
-		"createFirstChapter": "Create your first chapter",
-		"openChapter": "Open a chapter",
-		"openScene": "Open a scene",
+		"openChapter": "Open a chapter, or add one with + New chapter",
+		"openScene": "Open a scene, or add one with + New scene",
 		"next": "Continue",
-		"sceneIntExt": "Location type completes as you type:\n{keys}",
-		"sceneLocation": "Locations and Sublocations are entities of their own, created automatically when you write their name during scene creation. We will check them later.",
-		"sceneTime": "Enter the time, like MORNING",
-		"createScene": "Create the scene",
+		"sceneIntExt": "Where the scene is set: inside or outside.\nWith the list focused, one key picks: {keys}",
+		"sceneLocation": "The location, and a sublocation if you need one. A new name gets its own page.",
+		"sceneTime": "The time of day, like MORNING",
+		"createScene": "Pick its act, then create the scene",
 		"checkLocations": "Let's check Locations",
 		"openLocation": "Open a location",
-		"locationRegion": "Locations can be gathered under regions.\nRegions are optional but help organise your world.",
-		"locationNotes": "Each page has its own Notes field. It doesn't go into the script and lives only in your vault.",
-		"locationItems": "You might want to associate specific items with specific locations or characters. You can do it here.",
-		"locationSublocations": "Your locations might have sublocations, for example HOUSE, KITCHEN and HOUSE, BATHROOM.",
-		"locationRelationships": "Entities have this section so you can build custom connections.\nFor example, open DEMETER's character page and add a relationship:\n[Identifier = Daughter] [Target note = PERSEPHONE]\nThen go to PERSEPHONE's page and add:\n[Identifier = Mother] [Target note = DEMETER]",
-		"graphDetour": "Before the graph, let's make sure there's something connected: add a scene to an act",
-		"graphDetourNoAct": "Before the graph, let's make sure there's something connected: create an act, then a scene in it",
+		"locationNotes": "Every page has Notes, for anything you want to remember. Type [[ to link another page.",
+		"locationSublocations": "Places inside this one, like a kitchen in a house. To group places under a territory instead, use Part of region at the top of the page.",
+		"locationRelationships": "Connections of your own between any two pages: a rival, a debt, a secret tunnel.",
 		"openGraph": "Let's see how it all connects",
 		"graphSelect": "Click any node to see what it's connected to.",
 		"graphPanel": "Its connections are listed here. Double-click a node to open its page.",
 		"graphBack": "Now go back to the graph",
 		"graphFocus": "Press and hold a node to zoom in on it.",
-		"graphDrag": "Drag a node somewhere else and let go: it springs back to where its connections pull it.",
-		"graphPin": "Now drag it again, and while still holding, right-click. It stays where you put it.",
-		"graphUnpin": "Right-click a pinned node to let it go.",
-		"graphFilter": "Hide or dim whole entity types, or focus on a few entities.",
-		"graphFilterInside": "Focus on entities shows only what's connected to the ones you pick.",
-		"graphViews": "Save the current filter, focus and pins as a view to come back to.",
+		"graphPin": "Drag a node and it springs back. To keep it where you put it, right-click while still holding it; right-click it again to let it go.",
+		"graphFilter": "Too much at once? Filter it.",
+		"graphFilterInside": "Dim or hide whole types, or focus on a few entities to see only what's connected to them.",
 		"graphTimeline": "Open the timeline: your {anchors} and {beats} in order.",
-		"graphTimelineClose": "Explore your timeline: {anchors} in order, their {beats} beneath. Close it when you're done.",
+		"graphTimelineDrag": "Drag one of the {beats} up or down to reorder it, or into another {anchor} to move it there.",
+		"graphTimelineWorld": "Now switch to World, to see what happened before your story.",
+		"graphTimelineClose": "Give an event a date on its own page, as loose as “100 years ago”, or drag it to its place here. Close the timeline when you're done looking around.",
 		"graphAnimate": "Replay how your world grew, in the order things were created.",
-		"graphCreate": "Right-click empty space to create a new entity right here."
+		"graphCreate": "Right-click empty space to create a new entity right here.",
+		"openMaps": "Your world, on a map",
+		"mapsZoom": "Scroll to zoom. Zoomed out, small places fold away; zoomed in, a place opens up to show what's inside it.",
+		"mapsFocus": "Click a location's marker to see what it's connected to, right here on the map.",
+		"mapsDraw": "Right-click empty space and pick Rectangle, then drag. Or pick Polygon and click its corners.",
+		"mapsLink": "Pick a location in the bar over your zone. Closed it? Right-click the zone. A zone without one is just terrain: a lake, a forest, a marsh.",
+		"mapsSnap": "Drag a corner of your zone onto another zone's corner or edge: it snaps, and the two share that border. Hold Alt to place a corner freely.",
+		"mapsElements": "Everything on this page is listed in the Elements drawer on the right. Click a row to fly to it.",
+		"openSession": "Start with a session",
+		"openSessionRow": "Open a session",
+		"sessionAttendance": "Tick who was at the table.",
+		"sessionEvents": "What happened in this session. + Add an event adds one right here: type its name and it's saved. Drag to reorder.",
+		"openEvent": "Now let's plan: open an event",
+		"openEventRow": "Open an event",
+		"eventStatus": "Mark an event Happened once it plays out. Lore is background that needs no session. An event that can't happen any more turns Locked and says why.",
+		"eventDecisionPoint": "A Decision Point holds the alternatives of one choice: once one of them happens, the others lock.",
+		"eventConditions": "What must be true for this event to stay possible. Conditions in one box must all hold; with several boxes, any one will do.",
+		"openGroup": "Meet the party",
+		"groupMembers": "The Group is every character tagged PC. Add it to an event and the whole party comes along, except anyone marked not Active. What they did together is listed below.",
+		"openOutline": "Open the Outline",
+		"openSceneRow": "Open a scene",
+		"openChapterRow": "Open a chapter",
+		"sceneHeading": "The scene's heading. Name a location that doesn't exist yet and it gets its own page.",
+		"sceneWrite": "Write the scene here. A name in CAPITALS on a line of its own starts dialogue, and @[ links any character, place or item.\nSelect some text and right-click it to leave a comment or keep an alternative wording.",
+		"chapterWrite": "Write the chapter here. [[ links any character, place or item.\nSelect some text and right-click it to leave a comment or keep an alternative wording.",
+		"graphTimelineDragText": "Drag one of the {beats} up or down to reorder it, or into another {anchor} to move it there. Its text moves with it.",
+		"mapsFocusClose": "Click empty space to go back to the map.",
+		"openIdeas": "Open Ideas",
+		"ideasScene": "Room for loose ideas. Drag a card anywhere, or right-click it to turn it into a scene.",
+		"ideasChapter": "Room for loose ideas. Drag a card anywhere, or right-click it to turn it into a chapter."
 	},
 	"iconSearch": {
 		"lucide-house": "house home cottage hut building dwelling",
@@ -1648,5 +1699,29 @@
 		"lucide-heart-handshake": "love marriage wedding",
 		"lucide-house-heart": "love home",
 		"lucide-matches": "matches fire match box"
+	},
+	"tutorialProject": {
+		"kind": {
+			"player": "Player",
+			"gm": "Game Master",
+			"writerScript": "Writer — Fountain script",
+			"writerProse": "Writer — Prose"
+		},
+		"pickPlaceholder": "Which tutorial?",
+		"continueTitle": "Continue the tutorial?",
+		"continueBody": "The tutorial project “{name}” is already in your vault.",
+		"continue": "Continue",
+		"startOver": "Start over with a fresh copy (replaces the tutorial project)",
+		"installing": "Setting up the tutorial project…",
+		"installFailed": "Couldn't set up the tutorial project. See the developer console for details.",
+		"introTitle": "Welcome to the tutorial",
+		"introBody": "This is a tutorial project: a small, ready-made example to explore and play with. Whatever you change here stays here.",
+		"introOwn": "Your project “{name}” has been created separately and is waiting for you. You can open it from the project manager any time.",
+		"introStart": "Start",
+		"finishTitle": "Tutorial complete",
+		"finishBody": "That's the tour: the pages, the graph, the timeline and the map.",
+		"finishDelete": "The tutorial project stays in the project manager under Tutorials. Keep it to look things up, or delete it when you no longer need it (right-click it, then Delete project). The Start tutorial command brings it back any time.",
+		"finishClose": "Close",
+		"finishOpen": "Open {name}"
 	}
 }

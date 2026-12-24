@@ -18,7 +18,6 @@ import {
 	typesFor,
 } from './project-kind';
 import { ConfirmModal, FolderSuggest } from './project';
-import { TimelineSettingsEditor } from './timeline-settings';
 import {
 	SNAPSHOT_INTERVALS,
 	SNAPSHOT_KEEP_DAILY_MAX,
@@ -190,8 +189,8 @@ export interface LoomLoomSettings {
 	 *  one flat list, each kind group shows its own members in this order;
 	 *  projects missing from it sort after, by name. */
 	projectOrder: string[];
-	/** Project-manager kind groups the user has collapsed. */
-	collapsedProjectKinds: ProjectKind[];
+	/** Project-manager groups the user has collapsed (a kind, or 'tutorial'). */
+	collapsedProjectKinds: (ProjectKind | 'tutorial')[];
 	/** Project snapshots (`src/snapshots.ts`): on/off, minutes between interval
 	 *  snapshots (one of `SNAPSHOT_INTERVALS`), how many interval snapshots to
 	 *  keep, and how many days' last snapshot to keep on top of those. */
@@ -386,7 +385,9 @@ export function mergeSettings(loaded: unknown): LoomLoomSettings {
 		base.projectOrder = data.projectOrder.filter((r): r is string => typeof r === 'string');
 	}
 	if (Array.isArray(data.collapsedProjectKinds)) {
-		base.collapsedProjectKinds = (data.collapsedProjectKinds as unknown[]).filter(isProjectKind);
+		base.collapsedProjectKinds = (data.collapsedProjectKinds as unknown[]).filter(
+			(k): k is ProjectKind | 'tutorial' => k === 'tutorial' || isProjectKind(k)
+		);
 	}
 	takeBool('snapshotsEnabled');
 	if ((SNAPSHOT_INTERVALS as readonly unknown[]).includes(data.snapshotIntervalMin)) {
@@ -607,13 +608,10 @@ const REFRESH_VIEWS_KEYS = new Set<string>([
 ]);
 
 export class LoomLoomSettingTab extends PluginSettingTab {
-	/** Project whose timeline settings the Graph page currently shows. */
-	private timelineProjectRoot: string | null = null;
 	/** Set right under "Deactivate this device" when the last attempt failed
 	 *  specifically because the server couldn't be reached — a `render`
 	 *  callback has nowhere else to keep UI-only state across the re-render
-	 *  `this.update()` triggers (same reasoning as `timelineProjectRoot`
-	 *  above). Cleared at the start of every new attempt. */
+	 *  `this.update()` triggers. Cleared at the start of every new attempt. */
 	private licenseDeactivateUnreachable = false;
 	/** Set when the Language row's `render:` block runs, so both that row's
 	 *  own dropdown AND the General page's "Restore defaults" button (a
@@ -697,8 +695,8 @@ export class LoomLoomSettingTab extends PluginSettingTab {
 	 *  `visible` re-evaluation, so it calls `refreshDomState()` (not
 	 *  `update()`, which rebuilds the page and blanks it while a language
 	 *  switch re-translates every string). Hand-built dropdowns elsewhere
-	 *  (project.ts kind, timeline-settings.ts date format, `renderTimeline`'s
-	 *  Project) apply the same two lines directly. */
+	 *  (project.ts kind, the calendar dialog's session dates) apply the same
+	 *  two lines directly. */
 	private renderFixedWidthDropdown(
 		setting: Setting,
 		key: string,
@@ -1494,64 +1492,8 @@ export class LoomLoomSettingTab extends PluginSettingTab {
 					},
 				],
 			},
-			{
-				type: 'group',
-				heading: t('settings.graph.timelineHeading'),
-				items: [
-					{ name: t('settings.graph.timelineHeading'), render: (setting) => this.renderTimeline(setting) },
-				],
-			},
 			this.restoreDefaultsRow('graph', t('settings.graph.restore.name'), t('settings.graph.restore.desc')),
 		];
-	}
-
-	/** Per-project timeline settings (date format, custom calendar), stored in the project's .loom file. */
-	private renderTimeline(setting: Setting): void {
-		const containerEl = setting.settingEl;
-		containerEl.empty();
-		// `settingEl` keeps Obsidian's own `.setting-item` flex-ROW layout (name
-		// column + control column, meant for exactly one setting) even after
-		// `.empty()` — without overriding it to block layout, everything built
-		// here (heading, description paragraph, the Project picker, the date-
-		// format row, the toggle) gets squeezed into flex ITEMS of that one row
-		// instead of stacking normally: the description wraps one word per
-		// line in a tiny column, and "Project"/"Date format" land side by side
-		// instead of as their own stacked rows.
-		containerEl.addClass('loom-settings-block');
-		// A `desc` string can't carry a line break (`\n` collapses under
-		// `white-space: normal`), so the paragraph is built in two translated
-		// halves around a real `<br>`, like `noBranchStructurePre`/`Post`.
-		const timelineDescEl = containerEl.createEl('p', { cls: 'setting-item-description' });
-		timelineDescEl.appendText(t('settings.graph.timelineDescPre'));
-		timelineDescEl.createEl('br');
-		timelineDescEl.appendText(t('settings.graph.timelineDescPost'));
-
-		const projects = this.plugin.indexer.getProjects();
-		if (projects.length === 0) {
-			containerEl.createEl('p', {
-				text: t('settings.common.noProjects'),
-				cls: 'setting-item-description',
-			});
-			return;
-		}
-
-		const project = projects.find((p) => p.root === this.timelineProjectRoot) ?? projects[0];
-		if (projects.length > 1) {
-			new Setting(containerEl).setName(t('settings.graph.timelineProjectLabel')).addDropdown((dd) => {
-				for (const p of projects) dd.addOption(p.root, p.name);
-				dd.setValue(project.root).onChange((root) => {
-					this.timelineProjectRoot = root;
-					const next = projects.find((p) => p.root === root);
-					if (next) new TimelineSettingsEditor(this.plugin, next, editorEl).render();
-				});
-				// Fixed width covering the longest project name (see
-				// `renderFixedWidthDropdown` for why it's an inline style).
-				const longest = Math.max(...projects.map((p) => p.name.length));
-				dd.selectEl.setCssProps({ width: `${longest + 3}ch` });
-			});
-		}
-		const editorEl = containerEl.createDiv();
-		new TimelineSettingsEditor(this.plugin, project, editorEl).render();
 	}
 
 	// --- Shared ---------------------------------------------------------

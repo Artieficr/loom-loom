@@ -24,6 +24,7 @@ import {
 	PC_GROUP_VALUE,
 	PC_TAG,
 	QUEST_OUTCOMES,
+	eventStatusLabel,
 	questOutcomeLabel,
 	SPECIAL_CONDITION_TYPES,
 	SpecialCondition,
@@ -46,9 +47,9 @@ import {
 	createEntity,
 	createItemCopy,
 	entityNameTaken,
-	sceneIntExtHint,
 	dailyNoteLink,
 	deleteEntityNote,
+	followRenameInScript,
 	linkPointsAt,
 	linkText,
 	rewriteLinks,
@@ -70,6 +71,7 @@ import {
 	Truncated,
 	buildEntityLinkNames,
 	buildLinkTargetLabels,
+	dealOrder,
 	moveItem,
 	openCreateLinkEntity,
 	openEntityLink,
@@ -86,6 +88,7 @@ import {
 } from './common';
 import { locationLabel, mainLocationFirst, recordLabel } from '../display';
 import { ConnectedEntities } from './connected-entities';
+import { StoryDateChip } from './story-date-field';
 import type { LinkOption } from './markdown-field';
 import { MarkdownField, type MarkdownFieldHandle } from './markdown-field';
 import { FountainField, FountainFieldHandle } from './fountain-field';
@@ -146,7 +149,6 @@ import {
 import { AlternativesBrowserPanel, CommentPopover, CommentsBrowserPanel } from './annotation-popover';
 import {
 	moveSceneToSection,
-	moveSceneBefore,
 	reorderScenesInSection,
 	renameSectionTitle,
 	replaceSceneBody,
@@ -179,7 +181,7 @@ import {
 import { getBranchClipboard, setBranchClipboard } from './branch-clipboard';
 import { pageOfLine, pageRange, pdfPages } from '../pdf';
 import { features, projectRoleType, projectTypes, roleOf, isInvolvableType } from '../project-kind';
-import { TutorialPage, TutorialStep, advanceTutorial, currentTutorialStep } from '../tutorial';
+import { TutorialPage, TutorialStep, advanceTutorial, currentTutorialStep, tutorialPageOf } from '../tutorial';
 import type LoomLoomPlugin from '../main';
 import { LocaleKey, article, t, tn } from '../i18n';
 import { entityLabel, entityPlural } from '../types';
@@ -395,19 +397,15 @@ interface LocNoteEntry {
 }
 
 /** Rewrites every `[[…|oldAlias]]` link that points at `target` to show
- *  `newAlias` — note text, properties and the project's Book. */
+ *  `newAlias` — note text, properties and Books. */
 async function renameAliasInLinks(
 	plugin: LoomLoomPlugin,
-	project: ProjectDef | null,
 	target: TFile,
 	oldAlias: string,
 	newAlias: string
 ): Promise<void> {
-	await rewriteLinks(
-		plugin,
-		project,
-		(m, from) => m.alias === oldAlias && linkPointsAt(plugin, m.path, from, target.path),
-		(m) => linkText(m, m.path, newAlias)
+	await rewriteLinks(plugin, (m, from) =>
+		m.alias === oldAlias && linkPointsAt(plugin, m.path, from, target.path) ? linkText(m, m.path, newAlias) : null
 	);
 }
 
@@ -655,9 +653,22 @@ function EntityPage({ view }: { view: EntityView }) {
 	 *  Script section — never auto-created, so only what already exists. */
 	const entityOptions = project
 		? (['character', 'faction', 'location', 'item'] as const).flatMap((t) =>
-				plugin.indexer.getAll(t, project.root).map((r) => ({ name: r.name, type: r.type, path: r.path }))
+				plugin.indexer.getAll(t, project.root).flatMap((r) => [
+					{ name: r.name, type: r.type, path: r.path },
+					...r.aliases.map((name) => ({ name, type: r.type, path: r.path, aliasOf: r.name })),
+				])
 			)
 		: [];
+	/** What a cue line offers: whoever speaks in the script already, then every
+	 *  other character, by name and by alias. */
+	const cueNames = [
+		...new Set(
+			[
+				...(scriptParsed?.characters ?? []),
+				...entityOptions.filter((e) => e.type === 'character').map((e) => e.name),
+			].map((name) => name.toUpperCase())
+		),
+	];
 	/** Writes a keystroke straight into the project's shared in-memory script
 	 *  buffer (`script-buffer.ts`) — synchronous, so `sceneDraft` reads it back
 	 *  immediately — then schedules the background flush: debounced while
@@ -1292,22 +1303,10 @@ function EntityPage({ view }: { view: EntityView }) {
 		openCreateLinkEntity(plugin, project, entered, insert);
 	};
 
-	// Tutorial: an act's page completes "create/open an act" and its Outline;
-	// a scene or chapter page completes the last step.
+	// Tutorial: the steps done just by arriving on this page.
 	const tutorialStep = currentTutorialStep(project?.config);
-	const tutorialPage: TutorialPage =
-		project?.config.kind !== 'writer'
-			? 'other'
-			: record?.type === 'act'
-				? 'act'
-				: record?.type === 'scene'
-					? 'scene'
-					: record?.type === 'chapter'
-						? 'beat'
-						: record?.type === 'location'
-							? 'location'
-							: 'other';
-	const actOutlineOpen = (project?.config.writerMode === 'prose' ? actBookMode : actScriptMode) === 'outline';
+	const tutorialPage = tutorialPageOf(record?.type);
+	const eventKind = record?.eventKind;
 	// Back to the graph: any entity page is where that step happens.
 	const tutorialPageNow: TutorialPage = tutorialStep === 'graphBack' ? 'entity' : tutorialPage;
 	useEffect(() => {
@@ -1318,15 +1317,23 @@ function EntityPage({ view }: { view: EntityView }) {
 			advanceTutorial(plugin, project, 'graphPanel');
 			return;
 		}
-		if (tutorialPage === 'act') {
-			if (tutorialStep === 'createAct') advanceTutorial(plugin, project, 'createAct');
-			else if (tutorialStep === 'openActOutline' && actOutlineOpen) advanceTutorial(plugin, project, 'openActOutline');
-		} else if ((tutorialPage === 'scene' || tutorialPage === 'beat') && tutorialStep === 'createBeat') {
-			advanceTutorial(plugin, project, 'createBeat');
+		if (tutorialPage === 'scene' && tutorialStep === 'openBeat') {
+			advanceTutorial(plugin, project, 'openBeat');
 		} else if (tutorialPage === 'location' && tutorialStep === 'openLocations') {
 			advanceTutorial(plugin, project, 'openLocations');
+		} else if (tutorialPage === 'session' && tutorialStep === 'openSession') {
+			advanceTutorial(plugin, project, 'openSession');
+		} else if (tutorialPage === 'event' && tutorialStep === 'openEvent') {
+			advanceTutorial(plugin, project, 'openEvent');
+		} else if (
+			tutorialPage === 'event' &&
+			eventKind === 'lore' &&
+			(tutorialStep === 'eventDecisionPoint' || tutorialStep === 'eventConditions')
+		) {
+			// A lore event has neither section: nothing to show, move on.
+			advanceTutorial(plugin, project, tutorialStep);
 		}
-	}, [tutorialStep, tutorialPage, actOutlineOpen, project, plugin]);
+	}, [tutorialStep, tutorialPage, eventKind, project, plugin]);
 
 	if (!file || !record) {
 		return (
@@ -1350,23 +1357,13 @@ function EntityPage({ view }: { view: EntityView }) {
 	const scriptMode = kindFeatures.script;
 	/** Writer/Prose: the writing lives in the Book, not in note fields. */
 	const bookMode = kindFeatures.book;
-	// What the tutorial lights on an act's page: the Outline button (to get
-	// there), then "+ New scene" or the chapters' "Create" and the list.
-	const tutActOutlineCue =
-		tutorialPage === 'act' &&
-		!actOutlineOpen &&
-		(tutorialStep === 'openActOutline' || tutorialStep === 'createBeat');
-	const tutCreateBeat = tutorialPage === 'act' && actOutlineOpen && tutorialStep === 'createBeat';
-	// A scene's page: its heading's fields, one at a time.
-	const tutSceneIntExt = tutorialPage === 'scene' && tutorialStep === 'sceneIntExt';
-	const tutSceneLocation = tutorialPage === 'scene' && tutorialStep === 'sceneLocation';
-	// A location's page: one section at a time, each with a cue to read and
-	// move on from.
-	const tutLocationStep = tutorialPage === 'location' ? tutorialStep : null;
-	const tutLit = (step: TutorialStep) => (tutLocationStep === step ? '' : undefined);
-	const tutCue = (step: TutorialStep, text: string) =>
-		tutLocationStep === step && project ? (
-			<StartCue key={step} inline text={text} onNext={() => advanceTutorial(plugin, project, step)} />
+	// The tutorial takes this page one section at a time, each with a cue to
+	// read and move on from.
+	const tutSectionStep = tutorialPage === 'other' ? null : tutorialStep;
+	const tutLit = (step: TutorialStep) => (tutSectionStep === step ? '' : undefined);
+	const tutCue = (step: TutorialStep, text: string, matchLit = false) =>
+		tutSectionStep === step && project ? (
+			<StartCue key={step} inline matchLit={matchLit} text={text} onNext={() => advanceTutorial(plugin, project, step)} />
 		) : null;
 	/** Writer, either sub-mode — both resolve quests against their beat type
 	 *  (Scene/Chapter) rather than directly against the anchor (Act), unlike
@@ -1719,16 +1716,11 @@ function EntityPage({ view }: { view: EntityView }) {
 	// Aliases live in Obsidian's native `aliases` frontmatter — that's what
 	// link suggestions read — so edits here go straight to that key. The alias
 	// equal to the display name is plugin-managed (kept in sync by renames)
-	// and hidden from the chip list.
-	const fileAliases = (() => {
-		const raw = plugin.app.metadataCache.getFileCache(file)?.frontmatter?.aliases as unknown;
-		return Array.isArray(raw) ? raw.filter((a): a is string => typeof a === 'string') : [];
-	})();
-	const extraAliases = fileAliases.filter((a) => a !== record.name);
+	// and left out of `record.aliases`.
 	const addAlias = () => {
 		const alias = aliasDraft.trim();
 		setAliasDraft('');
-		if (alias === '' || fileAliases.includes(alias)) return;
+		if (alias === '' || alias === record.name || record.aliases.includes(alias)) return;
 		writeFm((fm) => {
 			const cur: unknown[] = Array.isArray(fm.aliases) ? (fm.aliases as unknown[]) : [];
 			fm.aliases = [...cur, alias];
@@ -1751,7 +1743,7 @@ function EntityPage({ view }: { view: EntityView }) {
 			onSubmit: (value) => {
 				const next = value.trim();
 				if (next === '' || next === alias) return;
-				if (fileAliases.includes(next) || next === record.name) {
+				if (record.aliases.includes(next) || next === record.name) {
 					new Notice(t('view.entity.common.aliasTaken'));
 					return;
 				}
@@ -1759,14 +1751,16 @@ function EntityPage({ view }: { view: EntityView }) {
 					const cur: unknown[] = Array.isArray(fm.aliases) ? (fm.aliases as unknown[]) : [];
 					fm.aliases = cur.map((a) => (a === alias ? next : a));
 				});
-				void renameAliasInLinks(plugin, project, file, alias, next);
+				void renameAliasInLinks(plugin, file, alias, next);
+				if (project) void followRenameInScript(plugin, project, record, alias, next);
 			},
 		}).open();
 	};
 
-	const commitDate = async (raw: string = date) => {
+	/** Saves the day this session was played and names its file after it. */
+	const commitDate = async (raw: string) => {
 		const value = raw.trim();
-		if (project && !isValidDateInput(value, record.type, project.config)) {
+		if (!isValidDateInput(value)) {
 			new Notice(t('common.invalidDate', { example: todayRaw() }));
 			setDate(record.date?.raw ?? '');
 			return;
@@ -1776,12 +1770,10 @@ function EntityPage({ view }: { view: EntityView }) {
 			// Native-graph link to the day's daily note — see `FM.dailyNote`'s
 			// own doc comment; re-derived on every date edit, not just at
 			// creation, so it never points at the wrong day after a change.
-			if (record.type === 'session') {
-				const link = value !== '' ? dailyNoteLink(plugin.app, value) : null;
-				setLoomKey(fm, FM.dailyNote, link ?? '');
-			}
+			const link = value !== '' ? dailyNoteLink(plugin.app, value) : null;
+			setLoomKey(fm, FM.dailyNote, link ?? '');
 		});
-		if (record.type === 'session' && project && value !== '') {
+		if (project && value !== '') {
 			const base = managedSessionFileName(project.name, value);
 			const parent = file.parent?.path ?? '';
 			const newPath = normalizePath(parent === '' ? `${base}.md` : `${parent}/${base}.md`);
@@ -3281,12 +3273,6 @@ function EntityPage({ view }: { view: EntityView }) {
 				next.forEach((r, j) => writeRecordSeq(r.path, base + j));
 			}
 		});
-	/** Shows a script/book-backed reorder at once: the list's own sort keys,
-	 *  dealt out in the new order, until the sync writes the real ones. */
-	const previewSeqOrder = (reordered: EntityRecord[]) => {
-		const keys = reordered.map(seqKey).sort((a, b) => a - b);
-		reordered.forEach((r, j) => plugin.indexer.patchRecord(r.path, { seq: keys[j] }));
-	};
 	/** Like `seqGrip`, but over a plain item count — the Scene page's Outline
 	 *  drags branch SECTIONS, which have no backing entity. */
 	const branchGrip = (group: string, i: number, length: number, onCommit: (from: number, over: number) => void) =>
@@ -4026,7 +4012,7 @@ function EntityPage({ view }: { view: EntityView }) {
 	// what connects the entity to it; the text commits on blur like other fields.
 	// The picker column is narrow, so dates always use the compact form here.
 	const shortSessionLabel = (s: EntityRecord) =>
-		s.date && project ? formatLoomDateShort(s.date, project.config) : s.name;
+		s.date ? formatLoomDateShort(s.date) : s.name;
 	const sessionNoteRow = (note: SessionNoteDraft, i: number) => {
 		const picked =
 			note.session.trim() !== '' ? plugin.indexer.resolve(note.session.trim(), record.path) : null;
@@ -4534,7 +4520,7 @@ function EntityPage({ view }: { view: EntityView }) {
 	// on a location page it stays in the Factions → Items → Sublocations chain.
 	const itemsSection =
 		showsItems && project ? (
-			<div className="loom-field loom-field-sep" data-tutorial-target={tutLit('locationItems')}>
+			<div className="loom-field loom-field-sep">
 				<span className="loom-field-label">{entityPlural('item')}</span>
 				<div className="loom-hub-add-row">
 					<SearchableSelect
@@ -4611,6 +4597,9 @@ function EntityPage({ view }: { view: EntityView }) {
 				>
 					{entityLabel(record.type)}
 				</span>
+				{project && (isSession || isBeat) ? (
+					<StoryDateChip key={record.path} plugin={plugin} project={project} record={record} />
+				) : null}
 				<div className="loom-shell-spacer" />
 			<button
 					className="loom-rel-filter"
@@ -4726,9 +4715,9 @@ function EntityPage({ view }: { view: EntityView }) {
 							</div>
 						</div>
 					</div>
-					{extraAliases.length > 0 ? (
+					{record.aliases.length > 0 ? (
 						<div className="loom-tag-row">
-							{extraAliases.map((alias) => (
+							{record.aliases.map((alias) => (
 								<EntityChip
 									key={alias}
 									plugin={plugin}
@@ -4773,7 +4762,7 @@ function EntityPage({ view }: { view: EntityView }) {
 								e.preventDefault();
 								commitSceneIntExt(prefix);
 							}}
-							data-tutorial-target={tutSceneIntExt ? '' : undefined}
+							data-tutorial-target={tutLit('sceneHeading')}
 						>
 							{headingPrefixes(scriptLanguage).includes(sceneIntExt) ? null : (
 								<option value={sceneIntExt}>{sceneIntExt || '—'}</option>
@@ -4790,7 +4779,7 @@ function EntityPage({ view }: { view: EntityView }) {
 							value={sceneMain}
 							freeText
 							upperCase
-							tutorialTarget={tutSceneLocation}
+							tutorialTarget={tutSectionStep === 'sceneHeading'}
 							options={plugin.indexer
 								.getAll('location', record.project)
 								.filter((r) => r.parentLocation === null)
@@ -4808,7 +4797,7 @@ function EntityPage({ view }: { view: EntityView }) {
 							value={sceneSub}
 							freeText
 							upperCase
-							tutorialTarget={tutSceneLocation}
+							tutorialTarget={tutSectionStep === 'sceneHeading'}
 							options={(() => {
 								const mainRecord = plugin.indexer
 									.getAll('location', record.project)
@@ -4833,6 +4822,7 @@ function EntityPage({ view }: { view: EntityView }) {
 						<input
 							type="text"
 							className="loom-scene-heading-time"
+							data-tutorial-target={tutLit('sceneHeading')}
 							placeholder={t('project.createEntity.timePlaceholder')}
 							value={sceneTime.toUpperCase()}
 							onChange={(e) => setSceneTime(e.target.value.toUpperCase())}
@@ -4842,15 +4832,7 @@ function EntityPage({ view }: { view: EntityView }) {
 							}}
 						/>
 					</div>
-					{(tutSceneIntExt || tutSceneLocation) && project ? (
-						<StartCue
-							key={tutorialStep}
-							inline
-							matchLit
-							text={tutSceneIntExt ? sceneIntExtHint(scriptLanguage) : t('tutorial.sceneLocation')}
-							onNext={() => advanceTutorial(plugin, project, tutSceneIntExt ? 'sceneIntExt' : 'sceneLocation')}
-						/>
-					) : null}
+					{tutCue('sceneHeading', t('tutorial.sceneHeading'), true)}
 					<span className="loom-field-hint">
 						{(sceneIntExt.trim() !== '' ? `${sceneIntExt.trim()} ` : '') +
 							joinLocationSub(sceneMain || '…', sceneSub) +
@@ -4881,7 +4863,7 @@ function EntityPage({ view }: { view: EntityView }) {
 			    from whichever main location it ultimately sits under — it never
 			    picks its own (see `currentRegion`'s own doc comment for why). */}
 			{isSublocationPage ? (
-				<div className="loom-field" data-tutorial-target={tutLit('locationRegion')}>
+				<div className="loom-field">
 					<span className="loom-field-label">{t('project.createEntity.partOfRegion')}</span>
 					{/* `.loom-field` is a column flex container (`align-items: stretch`
 					    by default), which is what was stretching a bare chip to the
@@ -4901,7 +4883,7 @@ function EntityPage({ view }: { view: EntityView }) {
 					</div>
 				</div>
 			) : isLocation ? (
-				<div className="loom-field" data-tutorial-target={tutLit('locationRegion')}>
+				<div className="loom-field">
 					<span className="loom-field-label">{t('project.createEntity.partOfRegion')}</span>
 					{!record.region || editingRegion ? (
 						<div className="loom-region-pick">
@@ -4957,7 +4939,6 @@ function EntityPage({ view }: { view: EntityView }) {
 					)}
 				</div>
 			) : null}
-			{tutCue('locationRegion', t('tutorial.locationRegion'))}
 
 			{record.type === 'session' ? (
 				<label className="loom-field">
@@ -4975,44 +4956,6 @@ function EntityPage({ view }: { view: EntityView }) {
 							void commitDate(e.target.value);
 						}}
 					/>
-				</label>
-			) : null}
-
-			{/* A writer project's Scene/Chapter has no date of its own — its
-			    position in the story is the script/book order (`seq`), same as
-			    an Act's. */}
-			{isBeat && record.type !== 'scene' && record.type !== 'chapter' ? (
-				<label className="loom-field">
-					<span className="loom-field-label">{t('project.createEntity.date')}</span>
-					<input
-						type="text"
-						placeholder={t('common.notSpecified')}
-						value={date}
-						onChange={(e) => setDate(e.target.value)}
-						onBlur={() => void commitDate()}
-						onKeyDown={(e) => {
-							if (e.key === 'Enter') void commitDate();
-						}}
-					/>
-					<span
-						className="loom-today-link"
-						role="button"
-						tabIndex={0}
-						onClick={() => {
-							const today = todayRaw();
-							setDate(today);
-							void commitDate(today);
-						}}
-						onKeyDown={(e) => {
-							if (e.key !== 'Enter' && e.key !== ' ') return;
-							e.preventDefault();
-							const today = todayRaw();
-							setDate(today);
-							void commitDate(today);
-						}}
-					>
-						{t('view.entity.common.todayLink')}
-					</span>
 				</label>
 			) : null}
 
@@ -5062,8 +5005,9 @@ function EntityPage({ view }: { view: EntityView }) {
 			) : null}
 
 			{isSession && kindFeatures.attendance ? (
-				<div className="loom-field">
+				<div className="loom-field" data-tutorial-target={tutLit('sessionAttendance')}>
 					<span className="loom-field-label">{t('view.entity.common.attendance')}</span>
+					{tutCue('sessionAttendance', t('tutorial.sessionAttendance'))}
 					{attendancePcs.length > 0 ? (
 						<div className="loom-tag-row">
 							{attendancePcs.map((c) => (
@@ -5214,7 +5158,7 @@ function EntityPage({ view }: { view: EntityView }) {
 																	className="loom-subloc-link"
 																	onClick={() => view.openEntity(received.path)}
 																>
-																	{shortSessionLabel(received)}
+																	<Truncated className="loom-clip" text={shortSessionLabel(received)} />
 																</button>
 															)
 														) : (
@@ -5246,7 +5190,7 @@ function EntityPage({ view }: { view: EntityView }) {
 																			className="loom-subloc-link"
 																			onClick={() => view.openEntity(outcomeSes.path)}
 																		>
-																			{shortSessionLabel(outcomeSes)}
+																			<Truncated className="loom-clip" text={shortSessionLabel(outcomeSes)} />
 																		</button>
 																	)
 																) : (
@@ -5692,9 +5636,6 @@ function EntityPage({ view }: { view: EntityView }) {
 												<MatchStat query={actScriptQuery} count={actMatches.length} index={actScriptMatchIndex} />
 											) : null}
 											<div className="loom-shell-spacer" />
-											{tutActOutlineCue ? (
-												<StartCue side="right" text={t('tutorial.continueHere')} />
-											) : null}
 											{/* Deliberately NOT part of the pill Script-mode Act's own
 											    Script/Pages toggle used to be — same reasoning as the
 											    main Script view's own standalone Outline button
@@ -5706,33 +5647,19 @@ function EntityPage({ view }: { view: EntityView }) {
 														: 'loom-writer-outline-btn'
 												}
 												onClick={() => clickActTab('outline')}
-												data-tutorial-target={tutActOutlineCue ? '' : undefined}
 											>
 												{t('view.entity.script.outline')}
 											</button>
 											{actScriptMode !== 'pages' ? (
-												<div className="loom-start-anchor">
-													<button
-														className="loom-rel-add"
-														onClick={() => {
-															if (!project) return;
-															new CreateEntityModal(plugin, 'scene', project, { defaultAct: record }).open();
-														}}
-														data-tutorial-target={tutCreateBeat ? '' : undefined}
-													>
-														{t('view.entity.script.newSceneAction')}
-													</button>
-													{tutCreateBeat ? (
-														<StartCue
-															above
-															text={
-																actScenes.length === 0
-																	? t('tutorial.createFirstScene')
-																	: t('tutorial.createOrOpenScene')
-															}
-														/>
-													) : null}
-												</div>
+												<button
+													className="loom-rel-add"
+													onClick={() => {
+														if (!project) return;
+														new CreateEntityModal(plugin, 'scene', project, { defaultAct: record }).open();
+													}}
+												>
+													{t('view.entity.script.newSceneAction')}
+												</button>
 											) : actScenes.length > 0 && actBodyPages.length > 0 ? (
 												<PageNav
 													current={Math.min(actPage, actBodyPages.length)}
@@ -5790,9 +5717,7 @@ function EntityPage({ view }: { view: EntityView }) {
 														? 'loom-subloc-list loom-subloc-dragging loom-writer-outline'
 														: 'loom-subloc-list loom-writer-outline'
 												}
-												data-tutorial-target={tutCreateBeat && actScenes.length > 0 ? '' : undefined}
 											>
-												{/* No scenes: nothing but the cue under "+ New scene". */}
 												{actScenes.length === 0 ? null : (
 													actScenes.map((sc, i) => {
 														const grabbed = seqDrag?.group === 'act-scenes' && seqDrag.from === i;
@@ -5809,7 +5734,7 @@ function EntityPage({ view }: { view: EntityView }) {
 															>
 																{seqGrip('act-scenes', i, actScenes, (reordered) => {
 																	if (!project) return;
-																	previewSeqOrder(reordered);
+																	dealOrder(plugin, reordered);
 																	void mutateScriptBufferAndFlush(plugin, project, (raw) =>
 																		reorderScenesInSection(
 																			raw,
@@ -5869,14 +5794,12 @@ function EntityPage({ view }: { view: EntityView }) {
 							<AnnotationPanelToggles open={actBookSidePanel === 'nav' ? null : actBookSidePanel} onToggle={setActBookSidePanel} />
 						) : null}
 						<div className="loom-shell-spacer" />
-						{tutActOutlineCue ? <StartCue side="right" text={t('tutorial.continueHere')} /> : null}
 						{/* Deliberately NOT part of the pill Book's own Editor/Preview
 						    toggle used to be — same reasoning as Script-mode Act's own
 						    standalone Outline button. */}
 						<button
 							className={actBookMode === 'outline' ? 'loom-writer-outline-btn loom-seg-on' : 'loom-writer-outline-btn'}
 							onClick={() => clickActBookTab('outline')}
-							data-tutorial-target={tutActOutlineCue ? '' : undefined}
 						>
 							{t('view.entity.script.outline')}
 						</button>
@@ -5888,7 +5811,6 @@ function EntityPage({ view }: { view: EntityView }) {
 									? 'loom-subloc-list loom-subloc-dragging loom-writer-outline'
 									: 'loom-subloc-list loom-writer-outline'
 							}
-							data-tutorial-target={tutCreateBeat && actChapters.length > 0 ? '' : undefined}
 						>
 							{actChapters.length === 0 ? (
 								<EmptyActMessage
@@ -5896,7 +5818,6 @@ function EntityPage({ view }: { view: EntityView }) {
 									project={project}
 									act={record}
 									type="chapter"
-									tutorialCue={tutCreateBeat ? t('tutorial.createFirstChapter') : undefined}
 								/>
 							) : (
 								actChapters.map((ch, i) => {
@@ -5913,7 +5834,7 @@ function EntityPage({ view }: { view: EntityView }) {
 											data-seq-row=""
 										>
 											{seqGrip('act-chapters', i, actChapters, (reordered) => {
-												previewSeqOrder(reordered);
+												dealOrder(plugin, reordered);
 												queueActBookEdit((raw) =>
 													reorderBookChaptersInAct(raw, record.actId, reordered.map((r) => r.chapterId))
 												);
@@ -5922,7 +5843,6 @@ function EntityPage({ view }: { view: EntityView }) {
 											<button className="loom-subloc-link" onClick={() => view.openEntity(ch.path)}>
 												{ch.name}
 											</button>
-											{tutCreateBeat && i === 0 ? <StartCue side="left" text={t('tutorial.openChapter')} /> : null}
 											<span className="loom-writer-outline-leader loom-writer-outline-leader-dashed" aria-hidden="true" />
 										</div>
 									);
@@ -5978,9 +5898,10 @@ function EntityPage({ view }: { view: EntityView }) {
 						</button>
 					);
 					return (
-						<div className="loom-field loom-field-sep">
+						<div className="loom-field loom-field-sep" data-tutorial-target={tutLit('sessionEvents')}>
 							<span className="loom-field-label">{entityPlural(beatType)}</span>
 							<div className="loom-hub-add-row">{addEventBtn((el) => (topAddEventBtnRef.current = el))}</div>
+							{tutCue('sessionEvents', t('tutorial.sessionEvents'))}
 							{hubTypes.map((et) => {
 								const entries = hubEntries.filter((e) => e.owner.type === et);
 								// Event and quest notes are drag-reorderable by loomSeq (events
@@ -6344,11 +6265,12 @@ function EntityPage({ view }: { view: EntityView }) {
 			{isEvent && kindFeatures.eventPlanning ? (
 				<div className="loom-field loom-field-sep">
 					<div className="loom-event-planning-row">
-						<div className="loom-event-planning-col">
+						<div className="loom-event-planning-col" data-tutorial-target={tutLit('eventStatus')}>
 							<span className="loom-field-label">{t('view.entity.event.statusLabel')}</span>
+							{tutCue('eventStatus', t('tutorial.eventStatus'))}
 							{record.eventKind === 'locked' ? (
 								<div className="loom-event-status-locked">
-									<span className="loom-chip loom-chip-locked">{t('view.entity.event.statusLocked')}</span>
+									<span className="loom-chip loom-chip-locked">{eventStatusLabel('locked')}</span>
 									{record.eventLockReasons.length > 0 ? (
 										<ul className="loom-event-lock-reasons">
 											{record.eventLockReasons.map((reason, i) => (
@@ -6369,9 +6291,7 @@ function EntityPage({ view }: { view: EntityView }) {
 											}
 											onClick={() => setEventStatus(k)}
 										>
-											{t(
-												`view.entity.event.status${k.charAt(0).toUpperCase()}${k.slice(1)}` as LocaleKey
-											)}
+											{eventStatusLabel(k)}
 										</button>
 									))}
 								</div>
@@ -6388,8 +6308,9 @@ function EntityPage({ view }: { view: EntityView }) {
 								<InfoIcon text={t('view.entity.event.improvisedTooltip')} />
 							</div>
 							{record.eventKind !== 'lore' ? (
-								<div className="loom-event-planning-sub">
+								<div className="loom-event-planning-sub" data-tutorial-target={tutLit('eventDecisionPoint')}>
 									<span className="loom-field-label">{t('view.entity.event.decisionPointLabel')}</span>
+									{tutCue('eventDecisionPoint', t('tutorial.eventDecisionPoint'))}
 									<div className="loom-region-pick">
 										{currentDecisionPoint ? (
 											<EntityChip
@@ -6418,8 +6339,9 @@ function EntityPage({ view }: { view: EntityView }) {
 							) : null}
 						</div>
 						{record.eventKind !== 'lore' ? (
-							<div className="loom-event-planning-col">
+							<div className="loom-event-planning-col" data-tutorial-target={tutLit('eventConditions')}>
 								<span className="loom-field-label">{t('view.entity.event.specialConditionsLabel')}</span>
+								{tutCue('eventConditions', t('tutorial.eventConditions'))}
 								{specialConditions.map((group, gi) => (
 									<div key={gi}>
 										{gi > 0 ? <div className="loom-cond-or-divider">{t('view.entity.event.orDivider')}</div> : null}
@@ -6537,7 +6459,7 @@ function EntityPage({ view }: { view: EntityView }) {
 				</div>
 			) : null}
 
-			{isBeat && scriptMode ? (
+			{record.type === 'scene' && scriptMode ? (
 				<>
 					{/* Mandatory, and re-assignable. Moving is two steps, since a
 					    single dropdown pick can't say WHERE in the target act
@@ -6600,11 +6522,8 @@ function EntityPage({ view }: { view: EntityView }) {
 									// nothing moves in the script until this commits it — a drop
 									// that fired instantly gave no chance to readjust.
 									const finishMove = () => {
-										const nextSibling = siblings[placeAt];
 										void mutateScriptBufferAndFlush(plugin, project, (raw) =>
-											nextSibling
-												? moveSceneBefore(raw, record.sceneId, nextSibling.sceneId)
-												: moveSceneToSection(raw, record.sceneId, moveTargetAct.actId)
+											moveSceneToSection(raw, record.sceneId, moveTargetAct.actId, siblings[placeAt]?.sceneId)
 										).then(() => {
 											setMoveTargetAct(null);
 											setMovePlaceAt(0);
@@ -6929,7 +6848,7 @@ function EntityPage({ view }: { view: EntityView }) {
 												{headingParts.timeOfDay ? ` - ${headingParts.timeOfDay}` : ''}
 											</div>
 											<div className="loom-writer-tabs" ref={sceneScriptTabsRef}>
-												<div className="loom-seg">
+												<div className="loom-seg" data-tutorial-target={tutLit('beatWrite')}>
 													<button
 														className={
 															sceneScriptMode === 'script' ? 'loom-seg-btn loom-seg-on' : 'loom-seg-btn'
@@ -6987,8 +6906,9 @@ function EntityPage({ view }: { view: EntityView }) {
 													{t('view.entity.script.outline')}
 												</button>
 											</div>
+											{tutCue('beatWrite', t('tutorial.sceneWrite'))}
 											{sceneScriptMode === 'script' ? (
-												<div className="loom-scene-script" ref={sceneScriptEditorWrapRef}>
+												<div className="loom-scene-script" ref={sceneScriptEditorWrapRef} data-tutorial-target={tutLit('beatWrite')}>
 													{sceneNavPanel}
 													{sceneCommentsAside}
 													{sceneAltAside}
@@ -7013,14 +6933,12 @@ function EntityPage({ view }: { view: EntityView }) {
 															if (!project) return;
 															scheduleFlush(plugin, project);
 														}}
-														characters={scriptParsed?.characters ?? []}
+														characters={cueNames}
 														entityOptions={entityOptions}
 														ambientSuggestDismissMs={plugin.settings.ambientLinkSuggestDismissMs}
 														onOpenCharacter={(name) => {
 															if (!project) return;
-															const match = plugin.indexer
-																.getAll('character', project.root)
-																.find((c) => c.name.trim().toLowerCase() === name.trim().toLowerCase());
+															const match = plugin.indexer.byName('character', project.root).get(name.trim().toLowerCase());
 															if (match) view.openEntity(match.path);
 														}}
 														onOpenLocation={() => {
@@ -7105,7 +7023,7 @@ function EntityPage({ view }: { view: EntityView }) {
 							)}
 					</div>
 				</>
-			) : isBeat && bookMode && record.type === 'chapter' ? (
+			) : record.type === 'chapter' && bookMode ? (
 				<div className="loom-field loom-field-sep">
 					{/* `.loom-scene-act-left`'s own `flex: 1 1 60%` is meant for a
 					    HORIZONTAL two-column split inside `.loom-scene-act-grid` (the
@@ -7154,7 +7072,7 @@ function EntityPage({ view }: { view: EntityView }) {
 						{entitiesColumn(t('view.entity.scene.entitiesInChapter'), chapterEntityGroups)}
 					</div>
 					<div className="loom-writer-tabs" ref={chapterTabsRef}>
-						<div className="loom-seg">
+						<div className="loom-seg" data-tutorial-target={tutLit('beatWrite')}>
 							<button
 								className={chapterEditorMode === 'editor' ? 'loom-seg-btn loom-seg-on' : 'loom-seg-btn'}
 								onClick={() => clickChapterTab('editor')}
@@ -7184,9 +7102,10 @@ function EntityPage({ view }: { view: EntityView }) {
 						/>
 						<AnnotationPanelToggles open={chapterSidePanel} onToggle={setChapterSidePanel} />
 					</div>
+					{tutCue('beatWrite', t('tutorial.chapterWrite'))}
 					{chapterExcerpt !== null ? (
 						chapterEditorMode === 'editor' ? (
-							<div className="loom-scene-script">
+							<div className="loom-scene-script" data-tutorial-target={tutLit('beatWrite')}>
 								<MarkdownField
 									ref={chapterEditorRef}
 									app={plugin.app}
@@ -7253,7 +7172,7 @@ function EntityPage({ view }: { view: EntityView }) {
 						<div className="loom-attendance-empty">{t('view.entity.script.sceneNotInScript')}</div>
 					)}
 				</div>
-			) : isBeat ? (
+			) : isBeat && !isWriterProject ? (
 				<div className="loom-field loom-field-sep">
 					{sessionNotes.length > 0 ? (
 						<span className="loom-field-label">{t('view.entity.common.anchorNotes', { anchor: entityLabel(anchorType) })}</span>
@@ -7376,7 +7295,6 @@ function EntityPage({ view }: { view: EntityView }) {
 			{/* Location keeps Items in the Factions → Items → Sublocations chain;
 			    a character renders it right after its Faction(s) section instead. */}
 			{isLocation ? itemsSection : null}
-			{tutCue('locationItems', t('tutorial.locationItems'))}
 
 			{/* Sublocations live outside the relationships model: the list of
 			    children, creating one, and demoting this location under another

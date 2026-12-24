@@ -5,6 +5,7 @@
  * markers themselves carry the POSITION (they live in the document, so they
  * can't drift); this file carries everything else — comment text, resolved
  * state, an alt-text's full option list and which one is currently active.
+ * The idea board's cards (ideas.ts) live here too.
  *
  * Not on Scene/Act note frontmatter: `syncScenes` fully recomputes and
  * overwrites its own frontmatter fields on every sync (not safe for
@@ -15,11 +16,12 @@
  * sidecar under `Entities/`, addressed by project name/root, not by note.
  */
 
-import { App } from 'obsidian';
+import { App, Notice } from 'obsidian';
 import { useMemo, useRef, useState } from 'react';
 import { useVaultFileText } from './hooks';
 import { SCRIPT_NOTES_FOLDER } from '../types';
 import { findAnnotationSpans, liveAnnotationIds, type AnnotationSpan } from '../fountain';
+import { type IdeaCard, parseIdeas } from '../ideas';
 import type LoomLoomPlugin from '../main';
 import { projectPath } from '../naming';
 import { AltTextModal, ensureFolder, TextInputModal } from '../project';
@@ -68,9 +70,10 @@ export interface ScriptNotesFile {
 	version: number;
 	comments: Record<string, CommentEntry[]>;
 	altText: Record<string, AltTextEntry>;
+	ideas: IdeaCard[];
 }
 
-const EMPTY: ScriptNotesFile = { version: 1, comments: {}, altText: {} };
+const EMPTY: ScriptNotesFile = { version: 1, comments: {}, altText: {}, ideas: [] };
 
 type ProjectRef = { root: string; name: string };
 
@@ -120,7 +123,7 @@ function parseScriptNotesFile(text: string): ScriptNotesFile {
 				altText[id] = { id: typeof e.id === 'string' ? e.id : id, options, activeIndex, acceptedIndex };
 			}
 		}
-		return { version: 1, comments, altText };
+		return { version: 1, comments, altText, ideas: parseIdeas(raw.ideas) };
 	} catch {
 		return EMPTY;
 	}
@@ -133,7 +136,9 @@ function parseScriptNotesFile(text: string): ScriptNotesFile {
 
 /** Reads the current file (or an empty one), applies `mutate`, writes the
  *  result back. `mutate` should be pure and cheap — it may run against a
- *  freshly re-read copy that's newer than whatever the caller last rendered. */
+ *  freshly re-read copy that's newer than whatever the caller last rendered.
+ *  A failure tells the user and rejects. A file that isn't valid JSON counts as
+ *  one: writing over it would lose everything in it. */
 export async function mutateScriptNotes(
 	app: App,
 	project: ProjectRef,
@@ -142,7 +147,9 @@ export async function mutateScriptNotes(
 	const path = scriptNotesFilePath(project);
 	return queueWrite(path, async () => {
 		const existing = app.vault.getFileByPath(path);
-		const current = existing ? parseScriptNotesFile(await app.vault.read(existing)) : EMPTY;
+		const raw = existing ? await app.vault.read(existing) : '';
+		if (raw.trim() !== '') JSON.parse(raw);
+		const current = parseScriptNotesFile(raw);
 		const next = mutate(current);
 		if (next === current) return next; // no-op mutate — skip the write entirely
 		const text = JSON.stringify(next, null, '\t');
@@ -153,6 +160,10 @@ export async function mutateScriptNotes(
 			await app.vault.create(path, text);
 		}
 		return next;
+	}).catch((e: unknown) => {
+		console.error('Loom Loom: could not save the script notes', e);
+		new Notice(t('view.entity.common.saveFailed'));
+		throw e;
 	});
 }
 

@@ -378,12 +378,11 @@ function placeNodes(
 	const inSet = (r: EntityRecord) => restrictTo === undefined || restrictTo.has(r.path);
 	const allColumns = buildColumns(indexer, null, projectRoot, restrictTo);
 
-	// Dateless, unconnected events don't need a chronological slot or edge
+	// Unconnected events don't need a chronological slot or edge
 	// corridors — pull them out of the column flow and let them float freely
 	// in the events row (drag-reorderable via manualX, like loose globals).
 	const isFreeEvent = (c: TimelineColumn) =>
 		roleOf(c.anchor.type) === 'beat' &&
-		c.anchor.date === null &&
 		c.events.length === 0 &&
 		(neighbors.get(c.anchor.path)?.size ?? 0) === 0;
 	const freeEvents = allColumns.filter(isFreeEvent).map((c) => c.anchor);
@@ -527,8 +526,12 @@ function placeNodes(
 	// Sub-events: DP'd events stack under their own Decision Point's x, at a
 	// row local to that DP; everything else is single-session at their
 	// column's x, multi-session centered between the columns they span, at
-	// the shared grid row (`rowOf`, shifted per `eventRowShift` above).
-	for (const ev of orderedEvents) {
+	// the shared grid row (`rowOf`, shifted per `eventRowShift` above). The DP
+	// stacks go first: the shared grid doesn't know their rows, so a plain
+	// event in a graph with DPs then drops to the first free row under both
+	// what's already there and the events before it.
+	const placedRow = new Map<string, number>();
+	for (const ev of [...orderedEvents].sort((a, b) => Number(dpOf.has(b.path)) - Number(dpOf.has(a.path)))) {
 		const dp = dpOf.get(ev.path);
 		const placedDp = dp ? dpPlaced.get(dp.path) : undefined;
 		let x: number;
@@ -544,6 +547,11 @@ function placeNodes(
 			const xs = cols.map((ci) => colX[ci]);
 			x = cols.length > 1 ? (Math.min(...xs) + Math.max(...xs)) / 2 : xs[0] ?? MARGIN_X;
 			row = (rowOf.get(ev.path) ?? 0) + eventRowShift;
+			if (dpPlaced.size > 0) {
+				for (const p of preds.get(ev.path) ?? []) row = Math.max(row, (placedRow.get(p) ?? -1) + 1);
+				while ((rows[row] ?? []).some((ox) => Math.abs(ox - x) < MULTI_CLEARANCE)) row++;
+				placedRow.set(ev.path, row);
+			}
 			col = cols.length > 1 ? nearestColumn(colX, x) : (cols[0] ?? 0);
 		}
 		nodes.set(ev.path, {

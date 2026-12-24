@@ -33,10 +33,12 @@ import {
 	findAnnotationSpans,
 	findEntityLinks,
 	findOrphanPairs,
+	isCapitals,
 	parseFountain,
 	parseSceneHeading,
 	promoteTypedBranch,
 	readLoomId,
+	scenePrefixOf,
 } from '../fountain';
 import { AltTextEntry, CommentEntry } from './script-notes';
 import { CLICK_TO_OPEN_ATTRS, EntityType, entityLabel } from '../types';
@@ -69,9 +71,6 @@ import { LinkSuggestEntry, buildLinkSuggestExtension } from './link-suggest-cm6'
  */
 
 const LOOM_ID_RE = /\s*\[\[loom:[A-Za-z0-9]+\]\]/;
-/** Mirrors `SCENE_PREFIXES` in fountain.ts (not exported — this only needs
- *  to recognize a heading-shaped START, not fully replicate scene parsing). */
-const SCENE_PREFIX_RE = /^(?:INT\.?\/EXT\.?|INT\/EXT\.?|I\/E\.?|INT\.?|EXT\.?|EST\.?)\s+/i;
 
 /** The two `LinkSuggestConfig` checks specific to `@[Name|Display]` syntax —
  *  module-level, no per-instance state needed (see link-suggest-cm6.ts's own
@@ -98,12 +97,7 @@ function overlapsClosedEntityLink(line: string, from: number, to: number): boole
  *  (worst case: a suggestion shows up somewhere slightly redundant, never a
  *  correctness bug). */
 function looksLikeNonProseLine(lineText: string): boolean {
-	const trimmed = lineText.trim();
-	if (trimmed === '') return false;
-	if (SCENE_PREFIX_RE.test(trimmed)) return true;
-	if (/\bTO:\s*$/.test(trimmed) && trimmed === trimmed.toUpperCase()) return true;
-	const letters = trimmed.replace(/[^A-Za-z]/g, '');
-	return letters.length > 0 && trimmed === trimmed.toUpperCase();
+	return scenePrefixOf(lineText) !== null || isCapitals(lineText);
 }
 
 const ELEMENT_CLASS: Partial<Record<ElementType, string>> = {
@@ -157,6 +151,21 @@ function scanEmphasis(text: string): { from: number; to: number; deco: Decoratio
 	return spans;
 }
 
+/** One name an `@[…]` mention can use: an entity's own, or an alias of it. */
+export interface ScriptEntityOption {
+	name: string;
+	type: EntityType;
+	path: string;
+	/** The entity's own name, when `name` is an alias. */
+	aliasOf?: string;
+}
+
+/** What goes between a mention's brackets — an alias keeps pointing at the
+ *  entity's own name, which a rename rewrites. */
+function mentionText(e: ScriptEntityOption): string {
+	return e.aliasOf === undefined ? e.name : `${e.aliasOf}|${e.name}`;
+}
+
 /**
  * Finds `@[Name|Display]` inline entity links and returns their decorations —
  * deliberately the OPPOSITE of `scanEmphasis` above: raw-at-cursor, like
@@ -171,7 +180,7 @@ function scanEntityLinks(
 	text: string,
 	selection: EditorSelection,
 	hasFocus: boolean,
-	entityOptions: { name: string; type: EntityType; path: string }[]
+	entityOptions: ScriptEntityOption[]
 ): { from: number; to: number; deco: Decoration }[] {
 	const revealRaw = hasFocus;
 	const touches = (from: number, to: number) => revealRaw && selection.ranges.some((r) => r.from <= to && r.to >= from);
@@ -707,7 +716,7 @@ export const FountainField = forwardRef(function FountainField(
 		 *  entity-link autocomplete and resolved for click-to-navigate — unlike
 		 *  `characters` above, an `@[...]` link never auto-creates, so only
 		 *  entities that already exist are ever offered. */
-		entityOptions?: { name: string; type: EntityType; path: string }[];
+		entityOptions?: ScriptEntityOption[];
 		/** A character cue line was clicked. */
 		onOpenCharacter?: (name: string) => void;
 		/** A scene heading was clicked — passed the scene's `[[loom:…]]` id
@@ -1409,15 +1418,16 @@ export const FountainField = forwardRef(function FountainField(
 					label: e.name,
 					detail: entityLabel(e.type),
 					apply: (v: EditorView, _c: unknown, _from: number, applyTo: number) => {
+						const insert = mentionText(e);
 						// Adds the closing `]` when it isn't there yet (`entityBracketPairing`
 						// pairs it, but not every way of typing `@[` goes through it).
 						const closed = v.state.sliceDoc(applyTo, applyTo + 1) === ']';
 						v.dispatch({
-							changes: { from, to: applyTo, insert: closed ? e.name : `${e.name}]` },
+							changes: { from, to: applyTo, insert: closed ? insert : `${insert}]` },
 							// Past the closing `]`, not just past the name — accepting a
 							// suggestion means "done with this link", ready to keep
 							// typing ordinary prose right after it.
-							selection: { anchor: from + e.name.length + 1 },
+							selection: { anchor: from + insert.length + 1 },
 						});
 					},
 				}));
@@ -1454,6 +1464,21 @@ export const FountainField = forwardRef(function FountainField(
 			return line.number <= 1 || state.doc.line(line.number - 1).text.trim() === '';
 		};
 
+		/** Opens the page a click is on the link of, if it's on one. */
+		const linkAt = (event: MouseEvent): (() => void) | null => {
+			for (const [kind, open] of [
+				['char', onOpenCharacterRef.current],
+				['scene', onOpenLocationRef.current],
+				['act', onOpenActRef.current],
+				['entity', onOpenEntityRef.current],
+			] as const) {
+				const attr = `data-loom-fountain-${kind}`;
+				const value = (event.target as Element).closest(`[${attr}]`)?.getAttribute(attr);
+				if (value && open) return () => open(value);
+			}
+			return null;
+		};
+
 		const openLinkOnMousedown = (event: MouseEvent): boolean => {
 			if (event.button !== 0) return false;
 			// Ctrl/Cmd-gated, unlike markdown-field.tsx's plain-click wikilinks —
@@ -1469,32 +1494,11 @@ export const FountainField = forwardRef(function FountainField(
 			// then moved relative to wherever the caret silently still was,
 			// reading as "arrow keys skip this line").
 			if (!(event.ctrlKey || event.metaKey)) return false;
-			const target = event.target instanceof HTMLElement ? event.target : null;
-			const char = target?.closest('[data-loom-fountain-char]');
-			if (char instanceof HTMLElement && char.dataset.loomFountainChar && onOpenCharacterRef.current) {
-				event.preventDefault();
-				onOpenCharacterRef.current(char.dataset.loomFountainChar);
-				return true;
-			}
-			const scene = target?.closest('[data-loom-fountain-scene]');
-			if (scene instanceof HTMLElement && scene.dataset.loomFountainScene && onOpenLocationRef.current) {
-				event.preventDefault();
-				onOpenLocationRef.current(scene.dataset.loomFountainScene);
-				return true;
-			}
-			const act = target?.closest('[data-loom-fountain-act]');
-			if (act instanceof HTMLElement && act.dataset.loomFountainAct && onOpenActRef.current) {
-				event.preventDefault();
-				onOpenActRef.current(act.dataset.loomFountainAct);
-				return true;
-			}
-			const entity = target?.closest('[data-loom-fountain-entity]');
-			if (entity instanceof HTMLElement && entity.dataset.loomFountainEntity && onOpenEntityRef.current) {
-				event.preventDefault();
-				onOpenEntityRef.current(entity.dataset.loomFountainEntity);
-				return true;
-			}
-			return false;
+			const open = linkAt(event);
+			if (!open) return false;
+			event.preventDefault();
+			open();
+			return true;
 		};
 
 		const insertAnnotation = (view: EditorView, kind: 'comment' | 'alt', from: number, to: number) => {
@@ -1549,8 +1553,9 @@ export const FountainField = forwardRef(function FountainField(
 		};
 
 		/** The ONE contextmenu handler for this editor, replacing Electron's
-		 *  native menu — Cut/Copy/Paste, Comment/Alternative text, Create
-		 *  branch/Paste branch group, in that order. Every item is always
+		 *  native menu — Open page (a link's Ctrl/Cmd+click, for a finger),
+		 *  Cut/Copy/Paste, Comment/Alternative text, Create branch/Paste
+		 *  branch group, in that order. Every item is always
 		 *  present, enabled or disabled by context, so the menu never changes
 		 *  shape. The click is resolved with `posAtCoords(…, false)`: a precise
 		 *  lookup returns `null` for a line outside CM6's rendered viewport
@@ -1619,6 +1624,16 @@ export const FountainField = forwardRef(function FountainField(
 			};
 
 			const menu = new Menu();
+
+			const openLink = linkAt(event);
+			addMenuItem(menu, {
+				title: t('view.entity.common.openPage'),
+				icon: 'square-arrow-out-up-right',
+				disabled: !openLink,
+				onClick: () => openLink?.(),
+			});
+
+			menu.addSeparator();
 
 			addMenuItem(menu, {
 				title: branchGroupId ? t('view.script.contextMenu.cutBranchGroup') : t('view.script.contextMenu.cut'),
@@ -1827,7 +1842,7 @@ export const FountainField = forwardRef(function FountainField(
 				for (const opt of entityOptionsRef.current) {
 					if (exclude !== undefined && opt.name === exclude) continue;
 					const key = opt.name.toLowerCase();
-					if (!map.has(key)) map.set(key, { insert: `@[${opt.name}]`, displayLabel: opt.name });
+					if (!map.has(key)) map.set(key, { insert: `@[${mentionText(opt)}]`, displayLabel: opt.name });
 				}
 				return map;
 			},

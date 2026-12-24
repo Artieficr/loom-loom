@@ -263,6 +263,14 @@ export function renameEntityMentions(text: string, oldName: string, newName: str
 	return spliceMentions(text, oldName, (m) => [m.nameFrom, m.nameTo, newName]);
 }
 
+/** Shows `newAlias` in every `@[name|oldAlias]` mention. Null when `name` is
+ *  never mentioned. */
+export function renameMentionAlias(text: string, name: string, oldAlias: string, newAlias: string): string | null {
+	return spliceMentions(text, name, (m) =>
+		m.display === oldAlias ? [m.displayFrom, m.displayTo, newAlias] : [m.from, m.from, '']
+	);
+}
+
 /** Replaces part of every `@[name…]` mention (case-insensitive name match)
  *  with what `edit` returns — `[from, to, insert]`; null when none matched. */
 function spliceMentions(
@@ -599,7 +607,8 @@ const SCENE_PREFIXES = [
  *  written behind a forcing `.` so other Fountain apps still see a heading. */
 const FOUNTAIN_PREFIX_RE = /^(INT|EXT|EST|I\/E)/;
 
-function scenePrefixOf(line: string): string | null {
+/** The scene-heading prefix a line starts with, or null. */
+export function scenePrefixOf(line: string): string | null {
 	const upper = line.trim().toUpperCase();
 	for (const prefix of SCENE_PREFIXES) {
 		if (!upper.startsWith(prefix)) continue;
@@ -670,18 +679,21 @@ export function renderSceneHeading(parts: SceneHeadingParts): string {
 const CHARACTER_EXT_RE = /\(([^)]*)\)\s*\^?\s*$/;
 const SCENE_NUMBER_RE = /#([^#\s][^#]*)#\s*$/;
 
-/** Whether a line reads as a character cue: uppercase, and carrying a letter. */
+/** Whether text is in capitals, in any alphabet that has them. One without
+ *  (Arabic, Japanese) never is: a cue there needs its forcing `@`. */
+export function isCapitals(text: string): boolean {
+	return text === text.toUpperCase() && text !== text.toLowerCase();
+}
+
+/** Whether a line reads as a character cue. */
 function looksLikeCharacter(line: string): boolean {
-	const text = line.replace(CHARACTER_EXT_RE, '').replace(/\^\s*$/, '').trim();
-	if (text === '') return false;
-	if (!/[A-Za-z]/.test(text)) return false;
-	return text === text.toUpperCase();
+	return isCapitals(line.replace(CHARACTER_EXT_RE, '').replace(/\^\s*$/, '').trim());
 }
 
 /** Transitions are uppercase and end in `TO:` (`CUT TO:`, `DISSOLVE TO:`). */
 function looksLikeTransition(line: string): boolean {
 	const text = line.trim();
-	return text === text.toUpperCase() && /[A-Za-z]/.test(text) && /TO:$/.test(text);
+	return isCapitals(text) && /TO:$/.test(text);
 }
 
 /** Strips Fountain's own generic inline `[[note]]` syntax and boneyard
@@ -1188,7 +1200,16 @@ function allLoomIds(parsed: ParsedScript): Set<string> {
 export function freshLoomId(seen: Set<string>): string {
 	let id = newSceneId();
 	while (seen.has(id)) id = newSceneId();
+	idsMadeHere.add(id);
 	return id;
+}
+
+const idsMadeHere = new Set<string>();
+
+/** Whether `id` was made since the plugin loaded: its heading is new, so a
+ *  note missing for it hasn't been made yet, never deleted. */
+export function isNewLoomId(id: string): boolean {
+	return idsMadeHere.has(id);
 }
 
 export function ensureSceneIds(text: string): { text: string; changed: boolean } {
@@ -1387,7 +1408,7 @@ export function elementText(element: FountainElement): string {
 	return element.text;
 }
 
-function escapeHtml(text: string): string {
+export function escapeHtml(text: string): string {
 	return text
 		.replace(/&/g, '&amp;')
 		.replace(/</g, '&lt;')
@@ -1856,18 +1877,30 @@ export function spliceInOrder(
 }
 
 /**
- * Moves a scene under a different act: its whole block is lifted out and
- * re-inserted at the end of the target section, so re-assigning an act on
- * the Scene page actually moves the writing in the script.
+ * Moves a scene into an act: its whole block is lifted out and re-inserted in
+ * front of the act's scene `beforeId`, or at the act's end without one. A
+ * scene belongs to whichever section its text sits under, so this is all there
+ * is to changing its act or its place.
  */
-export function moveSceneToSection(text: string, sceneId: string, sectionId: string): string | null {
+export function moveSceneToSection(
+	text: string,
+	sceneId: string,
+	sectionId: string,
+	beforeId?: string | null
+): string | null {
 	const parsed = parseFountain(text);
 	const scene = parsed.scenes.find((sc) => sc.loomId === sceneId);
 	const target = parsed.sections.find((sec) => sec.loomId === sectionId);
 	if (!scene || !target) return null;
 
 	const lines = text.split(/\r?\n/);
-	return relocateBlock(lines, scene.line, sceneEndLine(parsed, scene), nextTopSectionLine(parsed, target.line) ?? lines.length);
+	const before = beforeId ? parsed.scenes.find((sc) => sc.loomId === beforeId) : undefined;
+	return relocateBlock(
+		lines,
+		scene.line,
+		sceneEndLine(parsed, scene),
+		before?.line ?? nextTopSectionLine(parsed, target.line) ?? lines.length
+	);
 }
 
 /**
@@ -1911,28 +1944,9 @@ export function setSceneHeadingParts(
 }
 
 /**
- * Moves a scene's block to sit immediately before another scene, wherever
- * that scene is.
- *
- * Reordering within one act (drag-and-drop on the Act page) and
- * moving to a specific spot in a DIFFERENT act (the Scene page's two-step
- * "pick an act, then place it" move) are the same operation: relocate the
- * text, and the scene inherits whichever section it now physically sits
- * under — there is no separate "which act" field to also update.
- */
-export function moveSceneBefore(text: string, sceneId: string, beforeSceneId: string): string | null {
-	const parsed = parseFountain(text);
-	const scene = parsed.scenes.find((sc) => sc.loomId === sceneId);
-	const target = parsed.scenes.find((sc) => sc.loomId === beforeSceneId);
-	if (!scene || !target || scene.loomId === target.loomId) return null;
-
-	return relocateBlock(text.split(/\r?\n/), scene.line, sceneEndLine(parsed, scene), target.line);
-}
-
-/**
  * Reorders every scene within one act (top-level section) to match
  * `orderedSceneIds` exactly, in one pass — the Act page's drag-to-reorder
- * uses this (rather than one `moveSceneBefore` call) because a big jump (the
+ * uses this (rather than one `moveSceneToSection` call) because a big jump (the
  * last scene dragged to the front) is one atomic rewrite instead of an
  * "insert before this computed sibling" reasoned from a single moved scene,
  * which is more failure-prone as the distance grows.

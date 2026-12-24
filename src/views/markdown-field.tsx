@@ -55,6 +55,8 @@ export interface LinkOption {
  *   styled with hidden markers.
  * - `# ` … `###### ` headings, `> ` blockquotes, `-`/`*`/`+` bullets, `1.`
  *   ordered lists, and `---` separators render like Obsidian's live preview.
+ * - `- [ ]`/`- [x]` checkboxes: a click or Ctrl/Cmd+L toggles one (display
+ *   only in a read-only field).
  *
  * Optionally also renders comments/alternative-text spans — the same hidden
  * `[[loom-comment:<id>]]`/`[[loom-alt:<id>]]` marker convention
@@ -218,6 +220,34 @@ class BulletWidget extends WidgetType {
 	}
 }
 
+/** A task's `[ ]`/`[x]`, as Obsidian's own checkbox element so themes style
+ *  it. The field's mousedown handler toggles it. */
+class TaskWidget extends WidgetType {
+	constructor(private readonly mark: string) {
+		super();
+	}
+
+	eq(other: TaskWidget): boolean {
+		return other.mark === this.mark;
+	}
+
+	toDOM(view: EditorView): HTMLElement {
+		const el = view.dom.doc.body.createEl('input', {
+			cls: 'task-list-item-checkbox loom-md-task',
+			type: 'checkbox',
+		});
+		el.checked = this.mark !== ' ';
+		el.dataset.task = this.mark;
+		el.tabIndex = -1;
+		el.detach();
+		return el;
+	}
+
+	ignoreEvent(): boolean {
+		return false;
+	}
+}
+
 class HrWidget extends WidgetType {
 	toDOM(view: EditorView): HTMLElement {
 		const el = view.dom.doc.body.createEl('hr', { cls: 'loom-md-hr' });
@@ -356,6 +386,22 @@ function buildDecorations(view: EditorView): DecorationSet {
 			}
 
 			const bullet = /^([ \t]*)([-*+])(\s)/.exec(text);
+			const task = /^([ \t]*(?:[-*+]|\d+[.)])\s)\[(.)\]\s/.exec(text);
+			if (task) {
+				if (task[2].toLowerCase() === 'x') {
+					entries.push({
+						from: line.from,
+						to: line.from,
+						deco: Decoration.line({ class: 'loom-md-task-done' }),
+					});
+				}
+				// The box takes the bullet's place; a number stays in front of it.
+				const from = line.from + (bullet ? bullet[1].length : task[1].length);
+				const to = line.from + task[0].length;
+				if (!(revealRaw && sel.ranges.some((r) => r.from < to && r.to > from))) {
+					entries.push({ from, to, deco: Decoration.replace({ widget: new TaskWidget(task[2]) }) });
+				}
+			}
 			if (bullet && !hr) {
 				const indent = bullet[1];
 				// Depth = indent levels (Tab inserts one indentUnit — 2 columns —
@@ -380,11 +426,13 @@ function buildDecorations(view: EditorView): DecorationSet {
 							deco: Decoration.replace({}),
 						});
 					}
-					entries.push({
-						from: line.from + indent.length,
-						to: line.from + indent.length + 1,
-						deco: Decoration.replace({ widget: new BulletWidget() }),
-					});
+					if (!task) {
+						entries.push({
+							from: line.from + indent.length,
+							to: line.from + indent.length + 1,
+							deco: Decoration.replace({ widget: new BulletWidget() }),
+						});
+					}
 				}
 			}
 
@@ -461,7 +509,8 @@ function buildDecorations(view: EditorView): DecorationSet {
 
 /**
  * The text as the rendered field shows it: wikilinks become their display
- * text, inline markers and heading/quote markers vanish, bullets read "• ".
+ * text, inline markers and heading/quote markers vanish, bullets read "• " and
+ * checkboxes "☐ "/"☑ ".
  * Read-only fields put THIS on the clipboard (plain `copy` DOM event — no
  * clipboard APIs/permissions), so copying matches what's on screen.
  */
@@ -472,6 +521,11 @@ function displayTextOf(text: string): string {
 			let out = line
 				.replace(/^#{1,6}\s/, '')
 				.replace(/^((?:\s*>\s?)+)/, '')
+				.replace(
+					/^(\s*)(?:[-*+]\s|(\d+[.)]\s))\[(.)\]\s/,
+					(_m, indent: string, num: string | undefined, mark: string) =>
+						`${indent}${num ?? ''}${mark === ' ' ? '☐' : '☑'} `
+				)
 				.replace(/^(\s*)([-*+])\s/, '$1• ')
 				.replace(LOOM_ID_RE_G, '');
 			out = out.replace(WIKILINK_RE, (_m, target: string, alias?: string) =>
@@ -559,8 +613,8 @@ const formatContinuation = Prec.high(
 				if (!range.empty) return false;
 				const line = view.state.doc.lineAt(range.head);
 				const quote = /^((?:>\s?)+)/.exec(line.text);
-				const bullet = /^(\s*[-*+]\s)/.exec(line.text);
-				const ordered = /^(\s*)(\d+)([.)]\s)/.exec(line.text);
+				const bullet = /^(\s*[-*+]\s(?:\[.\]\s)?)/.exec(line.text);
+				const ordered = /^(\s*)(\d+)([.)]\s(?:\[.\]\s)?)/.exec(line.text);
 				let markerLen: number;
 				let continuation: string;
 				if (quote) {
@@ -568,10 +622,10 @@ const formatContinuation = Prec.high(
 					continuation = quote[1];
 				} else if (bullet) {
 					markerLen = bullet[1].length;
-					continuation = bullet[1];
+					continuation = bullet[1].replace(/\[.\]/, '[ ]');
 				} else if (ordered) {
 					markerLen = ordered[0].length;
-					continuation = `${ordered[1]}${Number(ordered[2]) + 1}${ordered[3]}`;
+					continuation = `${ordered[1]}${Number(ordered[2]) + 1}${ordered[3].replace(/\[.\]/, '[ ]')}`;
 				} else {
 					return false;
 				}
@@ -632,6 +686,32 @@ function toggleWrap(view: EditorView, open: string, close: string): boolean {
 	return true;
 }
 
+/** What Obsidian's own Ctrl/Cmd+L does to the lines from `from` to `to`: any
+ *  without a checkbox get one; when they all have one, it checks them — or
+ *  unchecks them if they all are. */
+function toggleTasks(view: EditorView, from: number, to: number): void {
+	const { doc, selection } = view.state;
+	const first = doc.lineAt(from).number;
+	const last = doc.lineAt(to).number;
+	const rows: { at: number; end: number; marker: string | undefined; mark: string | undefined }[] = [];
+	for (let n = first; n <= last; n++) {
+		const line = doc.line(n);
+		if (first !== last && line.text.trim() === '') continue;
+		const m = /^([>\s]*)(?:([-*+]|\d+[.)])\s(?:\[(.)\]\s)?)?/.exec(line.text);
+		if (!m) continue;
+		rows.push({ at: line.from + m[1].length, end: line.from + m[0].length, marker: m[2], mark: m[3] });
+	}
+	const bare = rows.filter((r) => r.mark === undefined);
+	const mark = rows.some((r) => r.mark === ' ') ? 'x' : ' ';
+	const changes = view.state.changes(
+		bare.length > 0
+			? bare.map((r) => ({ from: r.at, to: r.end, insert: `${r.marker ?? '-'} [ ] ` }))
+			: rows.map((r) => ({ from: r.end - 3, to: r.end - 2, insert: mark }))
+	);
+	// Mapped forward, so a cursor on an empty line lands after its new box.
+	view.dispatch({ changes, selection: selection.map(changes, 1) });
+}
+
 /** The inline markers Ctrl/Cmd+B/I/U wrap with. */
 function formattingPair(key: string): [string, string] | null {
 	switch (key.toLowerCase()) {
@@ -646,9 +726,9 @@ function formattingPair(key: string): [string, string] | null {
 	}
 }
 
-// A single Ctrl+B/I/U keypress can reach us twice — once through CodeMirror's
+// A single Ctrl+B/I/U/L keypress can reach us twice — once through CodeMirror's
 // own keydown (for keys Obsidian doesn't grab, e.g. Ctrl+U) and once through the
-// focused-field app Scope that outranks Obsidian's global Ctrl+B/I hotkeys. Both
+// focused-field app Scope that outranks Obsidian's global hotkeys. Both
 // call `applyFormatting`; this WeakSet keeps the physical event from toggling
 // twice (which would cancel itself out).
 const formattedEvents = new WeakSet<KeyboardEvent>();
@@ -658,10 +738,12 @@ const formattedEvents = new WeakSet<KeyboardEvent>();
 function applyFormatting(view: EditorView, event: KeyboardEvent): boolean {
 	if (event.altKey || !(event.ctrlKey || event.metaKey)) return false;
 	const pair = formattingPair(event.key);
-	if (!pair) return false;
+	if (!pair && event.key.toLowerCase() !== 'l') return false;
 	if (!formattedEvents.has(event)) {
 		formattedEvents.add(event);
-		toggleWrap(view, pair[0], pair[1]);
+		const { from, to } = view.state.selection.main;
+		if (pair) toggleWrap(view, pair[0], pair[1]);
+		else toggleTasks(view, from, to);
 	}
 	return true;
 }
@@ -919,9 +1001,9 @@ export const MarkdownField = forwardRef<MarkdownFieldHandle, {
 	useEffect(() => {
 		if (!hostRef.current) return;
 		// While the field is focused, this scope outranks Obsidian's global
-		// hotkeys — Ctrl+B/I are bound app-wide (toggle bold/italic) and grabbed
-		// before CodeMirror ever sees them, so this is the ONLY layer that can
-		// intercept them here. Ctrl+U has no global binding, so it also reaches
+		// hotkeys — Ctrl+B/I/L are bound app-wide (bold, italic, checkbox) and
+		// grabbed before CodeMirror ever sees them, so this is the ONLY layer that
+		// can intercept them here. Ctrl+U has no global binding, so it also reaches
 		// CodeMirror's keydown handler below; the shared `applyFormatting` guard
 		// keeps a keypress that hits both paths from toggling twice.
 		const scope = new Scope(app.scope);
@@ -934,6 +1016,7 @@ export const MarkdownField = forwardRef<MarkdownFieldHandle, {
 		wrapKey('b');
 		wrapKey('i');
 		wrapKey('u');
+		wrapKey('l');
 		let scopePushed = false;
 		const pushScope = () => {
 			if (!scopePushed) {
@@ -1014,6 +1097,14 @@ export const MarkdownField = forwardRef<MarkdownFieldHandle, {
 				}
 			}
 			const target = event.target instanceof HTMLElement ? event.target : null;
+			const box = target?.closest('.loom-md-task');
+			if (box && event.button === 0) {
+				// Also keeps the cursor and focus where they are.
+				event.preventDefault();
+				const pos = view.posAtDOM(box);
+				toggleTasks(view, pos, pos);
+				return true;
+			}
 			const link = target?.closest('[data-loom-link]');
 			if (link instanceof HTMLElement && link.dataset.loomLink) {
 				event.preventDefault();
@@ -1273,7 +1364,7 @@ export const MarkdownField = forwardRef<MarkdownFieldHandle, {
 							}),
 							EditorView.domEventHandlers({
 								mousedown: openLinkOnMousedown,
-								// Handles Ctrl/Cmd+B/I/U for keys that reach CodeMirror (e.g.
+								// Handles Ctrl/Cmd+B/I/U/L for keys that reach CodeMirror (e.g.
 								// Ctrl+U, which Obsidian doesn't grab). B/I are usually
 								// intercepted upstream and toggled by the app Scope instead;
 								// the shared guard stops a double toggle when both fire.

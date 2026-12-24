@@ -1,7 +1,9 @@
 import { App, Notice, setIcon, setTooltip } from 'obsidian';
 import {
 	CSSProperties,
+	Fragment,
 	KeyboardEvent as ReactKeyboardEvent,
+	PointerEvent as ReactPointerEvent,
 	ReactNode,
 	RefObject,
 	useEffect,
@@ -13,6 +15,7 @@ import {
 	BOOK_ICON,
 	ENTITY_META,
 	EntityRecord,
+	FM,
 	MAPS_ICON,
 	SCRIPT_ICON,
 	PC_GROUP_ICON,
@@ -25,29 +28,29 @@ import {
 	entityPlural,
 	mapsLabel,
 	scriptLabel,
+	seqKey,
 } from '../types';
 import { groupNameOf } from '../calendar';
-import type { ProjectConfig } from '../calendar';
 import { features, projectRoleType, projectTypes } from '../project-kind';
 import { createScriptFile } from './script-buffer';
 import { createBookFile } from './book-view';
 import { QUICK_NOTES_ICON, QuickNotesPanel, useQuickNotesToggle } from './quick-notes';
 import { ProjectDef, linkTargetOf } from '../indexer';
+import { setLoomKey, writeFmAt } from '../fm';
 import { LoomNavigator } from './react-view';
 import type { LinkOption } from './markdown-field';
 import { CreateEntityModal, EntityTypeSuggestModal } from '../project';
 import { recordLabel } from '../display';
 import { LocaleKey, t } from '../i18n';
 import {
-	GRAPH_STEPS,
 	TutorialPage,
 	TutorialStep,
 	currentTutorialStep,
-	graphDetour,
 	setTutorialPaused,
 	tutorialPaused,
 	tutorialRoute,
 	tutorialRouteKey,
+	tutorialTabCue,
 } from '../tutorial';
 import { CUE_ARROW, startSpotlight } from '../tutorial-spotlight';
 import { preventOrphans } from '../fountain';
@@ -126,6 +129,173 @@ export function moveItem<T>(list: T[], from: number, to: number): T[] {
 	const [moved] = next.splice(from, 1);
 	next.splice(to, 0, moved);
 	return next;
+}
+
+/** Cursor travel (px) that turns a press into a drag instead of a click. */
+const DRAG_THRESHOLD = 5;
+/** How long (ms) a finger rests on something to pick it up. */
+const LIFT_MS = 300;
+
+/**
+ * Tells a drag from a click, and from a finger's scrolling, for everything that
+ * can be picked up inside `area`. Call what it returns on a press: `begin` runs
+ * once that's a drag, which takes a mouse some movement and a finger a short
+ * rest (a finger that moves sooner scrolls). A finger that lifts off without
+ * having moved cancels the press, so nothing is dropped and its tap or menu
+ * counts; the click that follows a real drag is swallowed. The moves and the
+ * release are for `area` to handle.
+ */
+export function usePickUp(area: { current: HTMLElement | null }): (e: ReactPointerEvent, begin: () => void) => void {
+	const held = useRef<{
+		id: number;
+		x: number;
+		y: number;
+		/** What was pressed. */
+		target: EventTarget;
+		pick: () => void;
+		lift: number;
+		begun: boolean;
+		moved: boolean;
+		menu: MouseEvent | null;
+	} | null>(null);
+	useEffect(() => {
+		const el = area.current;
+		if (!el) return;
+		let dropped = false;
+		const cancel = (pointerId: number) =>
+			el.dispatchEvent(new PointerEvent('pointercancel', { bubbles: true, pointerId }));
+		const onMove = (e: PointerEvent) => {
+			const h = held.current;
+			if (!h || h.id !== e.pointerId) return;
+			// Let go where that couldn't be seen.
+			if (e.buttons === 0) {
+				cancel(h.id);
+				return;
+			}
+			if (h.moved || Math.hypot(e.clientX - h.x, e.clientY - h.y) < DRAG_THRESHOLD) return;
+			if (e.pointerType === 'touch' && !h.begun) {
+				window.clearTimeout(h.lift);
+				held.current = null;
+				return;
+			}
+			h.moved = true;
+			dropped = true;
+			if (!h.begun) h.pick();
+		};
+		const onEnd = (e: PointerEvent) => {
+			const h = held.current;
+			if (!h || h.id !== e.pointerId) return;
+			window.clearTimeout(h.lift);
+			held.current = null;
+			if (h.moved) {
+				window.setTimeout(() => (dropped = false));
+				return;
+			}
+			if (!h.begun || e.type !== 'pointerup') return;
+			e.stopPropagation();
+			cancel(h.id);
+			if (!h.menu) return;
+			const { clientX, clientY } = h.menu;
+			window.setTimeout(() =>
+				h.target.dispatchEvent(
+					new MouseEvent('contextmenu', { bubbles: true, cancelable: true, view: el.win, button: 2, clientX, clientY })
+				)
+			);
+		};
+		const off = new AbortController();
+		const { signal } = off;
+		// All ahead of the handlers of what's inside.
+		el.addEventListener('pointermove', onMove, { capture: true, signal });
+		el.addEventListener('pointerup', onEnd, { capture: true, signal });
+		el.addEventListener('pointercancel', onEnd, { capture: true, signal });
+		// Keeps a held finger from scrolling. A browser only asks this of what was
+		// listening before the touch began.
+		el.addEventListener('touchmove', (e) => held.current?.begun && e.preventDefault(), { passive: false, signal });
+		// Some systems open a resting finger's menu while it's still down.
+		el.addEventListener(
+			'contextmenu',
+			(e) => {
+				const h = held.current;
+				if (!h?.begun) return;
+				e.preventDefault();
+				e.stopPropagation();
+				h.menu = e;
+			},
+			{ capture: true, signal }
+		);
+		el.addEventListener(
+			'click',
+			(e) => {
+				if (dropped) e.stopPropagation();
+			},
+			{ capture: true, signal }
+		);
+		return () => off.abort();
+	}, []);
+	return (e, begin) => {
+		const id = e.pointerId;
+		e.currentTarget.setPointerCapture(id);
+		// From here on `area` has the pointer: what was pressed can go away.
+		const pick = () => {
+			area.current?.setPointerCapture(id);
+			h.begun = true;
+			begin();
+		};
+		const h = { id, x: e.clientX, y: e.clientY, target: e.target, pick, lift: 0, begun: false, moved: false, menu: null };
+		window.clearTimeout(held.current?.lift);
+		if (e.pointerType === 'touch') h.lift = window.setTimeout(pick, LIFT_MS);
+		held.current = h;
+	};
+}
+
+/** A drag held this close (px) to an edge scrolls, this fast (px per ms). */
+const EDGE = 40;
+const EDGE_SPEED = 0.7;
+
+/** For as long as a drag is held at or past an edge of something that scrolls,
+ *  scrolls it. `held` gives what may scroll now and where the pointer is on
+ *  the axis it scrolls along; null once the drag is over. */
+export function scrollAtEdges(win: Window, held: () => { el: HTMLElement; x?: number; y?: number }[] | null): void {
+	let last = win.performance.now();
+	const step = (now: number) => {
+		const all = held();
+		if (!all) return;
+		const by = (now - last) * EDGE_SPEED;
+		last = now;
+		// An edge out of the window can't be reached: the window's counts then.
+		const pull = (p: number | undefined, from: number, to: number, end: number) =>
+			p === undefined ? 0 : p > Math.min(to, end) - EDGE ? by : p < Math.max(from, 0) + EDGE ? -by : 0;
+		for (const { el, x, y } of all) {
+			const { left, right, top, bottom } = el.getBoundingClientRect();
+			el.scrollLeft += pull(x, left, right, win.innerWidth);
+			el.scrollTop += pull(y, top, bottom, win.innerHeight);
+		}
+		win.requestAnimationFrame(step);
+	};
+	win.requestAnimationFrame(step);
+}
+
+/**
+ * Saves a list's new order by dealing its own order stamps out again in the new
+ * sequence, so its notes keep their places in any other list they're in. Shown
+ * at once. A list whose order lives in the script or the book needs this too:
+ * the sync that follows skips every note whose stamp already looks right.
+ */
+export function dealOrder(plugin: LoomLoomPlugin, reordered: EntityRecord[]): void {
+	let last = Number.NEGATIVE_INFINITY;
+	const stamps = reordered
+		.map(seqKey)
+		.sort((a, b) => a - b)
+		.map((s) => (last = Math.max(s, last + 1)));
+	reordered.forEach((r, i) => {
+		const seq = stamps[i];
+		if (seqKey(r) === seq) return;
+		plugin.indexer.patchRecord(r.path, { seq });
+		writeFmAt(plugin.app, r.path, (fm) => setLoomKey(fm, FM.seq, seq)).catch((e) => {
+			console.error('Loom Loom: failed to save order', e);
+			new Notice(t('view.entity.common.orderSaveFailed'));
+		});
+	});
 }
 
 /** The writer views' search box (✕ clears) + previous/next match buttons.
@@ -346,22 +516,37 @@ export function SuggestInput({
 	freeText,
 	upperCase,
 	tutorialTarget,
+	hints,
+	completes,
+	autoFocus,
+	onEnter,
 }: {
 	className?: string;
 	placeholder?: string;
 	value: string;
 	options: string[];
+	/** Faint text at the end of a suggestion, one per option. Options that come
+	 *  with hints are already matched to the typed text, so none is filtered out. */
+	hints?: string[];
 	onChange: (value: string) => void;
 	/** A suggestion was chosen — commit it (onChange is not called for picks). */
 	onPick: (value: string) => void;
 	onBlur?: () => void;
 	/** Extra fixed entry pinned at the top of the list (e.g. "+ Create entity…"),
-	 *  shown even when nothing matches the current text. */
-	action?: { label: string; onPick: () => void };
+	 *  shown even when nothing matches the current text; `last` puts it below. */
+	action?: { label: string; onPick: () => void; last?: boolean };
 	/** The typed text is a value in its own right: Enter keeps it — it leaves
 	 *  the field, so `onBlur` commits it once — unless a suggestion was
 	 *  highlighted with the arrow keys. */
 	freeText?: boolean;
+	/** With `freeText`: what's typed is only the beginning of the top
+	 *  suggestion, so it starts out highlighted and Enter takes it. */
+	completes?: boolean;
+	/** With `freeText`: what Enter does with the kept text, in place of
+	 *  leaving the field. */
+	onEnter?: () => void;
+	/** Focus the field, text selected, as soon as it shows. */
+	autoFocus?: boolean;
 	/** Shows, types and picks in capitals. */
 	upperCase?: boolean;
 	/** Lit by the tutorial's spotlight. */
@@ -374,18 +559,35 @@ export function SuggestInput({
 	const [active, setActive] = useState(0);
 	const [navigated, setNavigated] = useState(false);
 	const wrapRef = useRef<HTMLDivElement>(null);
+	const inputRef = useRef<HTMLInputElement>(null);
 	useCloseOnOutsideClick(wrapRef, open, () => setOpen(false));
+	useEffect(() => {
+		if (!autoFocus) return;
+		inputRef.current?.focus();
+		inputRef.current?.select();
+	}, [autoFocus]);
 	const caps = (v: string) => (upperCase ? v.toUpperCase() : v);
 
 	const query = value.trim().toLowerCase();
-	const filtered = options.filter((o) => o.toLowerCase().includes(query));
+	const filtered = hints ? options : options.filter((o) => o.toLowerCase().includes(query));
 	const activeIndex = Math.min(active, Math.max(0, filtered.length - 1));
-	const highlighted = !freeText || navigated;
+	const highlighted = !freeText || navigated || completes === true;
 
 	const pick = (v: string) => {
 		setOpen(false);
 		onPick(caps(v));
 	};
+	const actionRow = action ? (
+		<button
+			className="loom-combo-item loom-combo-action"
+			onClick={() => {
+				setOpen(false);
+				action.onPick();
+			}}
+		>
+			{action.label}
+		</button>
+	) : null;
 
 	return (
 		<div
@@ -394,6 +596,7 @@ export function SuggestInput({
 			data-tutorial-target={tutorialTarget ? '' : undefined}
 		>
 			<input
+				ref={inputRef}
 				type="text"
 				placeholder={placeholder}
 				value={caps(value)}
@@ -431,7 +634,7 @@ export function SuggestInput({
 								e.preventDefault();
 								e.stopPropagation();
 								const input = e.currentTarget;
-								input.win.setTimeout(() => input.blur(), 0);
+								input.win.setTimeout(() => (onEnter ? onEnter() : input.blur()), 0);
 							}
 						}
 					}
@@ -441,17 +644,7 @@ export function SuggestInput({
 				// preventDefault keeps focus in the input, so picking a
 				// suggestion isn't raced by the blur commit.
 				<div className="loom-combo-menu" onMouseDown={(e) => e.preventDefault()}>
-					{action ? (
-						<button
-							className="loom-combo-item loom-combo-action"
-							onClick={() => {
-								setOpen(false);
-								action.onPick();
-							}}
-						>
-							{action.label}
-						</button>
-					) : null}
+					{action?.last ? null : actionRow}
 					{filtered.map((o, i) => (
 						<button
 							key={o}
@@ -462,8 +655,10 @@ export function SuggestInput({
 							onClick={() => pick(o)}
 						>
 							{caps(o)}
+							{hints ? <span className="loom-combo-hint">{hints[i]}</span> : null}
 						</button>
 					))}
+					{action?.last ? actionRow : null}
 				</div>
 			) : null}
 		</div>
@@ -592,17 +787,10 @@ export function buildEntityLinkNames(plugin: LoomLoomPlugin, project: ProjectDef
 			const label = recordLabel(r, project);
 			// Bare link: its shown name comes from `linkLabels` at render time,
 			// so it follows the entity through a rename. Aliases stay explicit.
-			const opts: LinkOption[] = [{ label, insert: target }];
-			const f = plugin.app.vault.getFileByPath(r.path);
-			const aliases = f ? (plugin.app.metadataCache.getFileCache(f)?.frontmatter?.aliases as unknown) : undefined;
-			if (Array.isArray(aliases)) {
-				for (const a of aliases) {
-					if (typeof a === 'string' && a.trim() !== '' && a !== label) {
-						opts.push({ label: a, insert: `${target}|${a}` });
-					}
-				}
-			}
-			return opts;
+			return [
+				{ label, insert: target },
+				...r.aliases.filter((a) => a !== label).map((a) => ({ label: a, insert: `${target}|${a}` })),
+			];
 		})
 		.sort((a, b) => a.label.localeCompare(b.label));
 }
@@ -803,16 +991,20 @@ export function RailButton({
 	);
 }
 
-/** What a tutorial cue that leads on to `step` says — on a detour back for
- *  an act with a scene, why it's going there. */
-export function tutorialCueText(step: TutorialStep | null, config?: ProjectConfig): string {
-	if (config?.tutorial?.returnTo && (step === 'createAct' || step === 'openActOutline' || step === 'createBeat')) {
-		return step === 'createAct' ? t('tutorial.graphDetourNoAct') : t('tutorial.graphDetour');
-	}
-	if (step === 'openDoc') return t('tutorial.startHere');
-	if (step === 'openLocations') return t('tutorial.checkLocations');
-	if (step === 'openGraph') return t('tutorial.openGraph');
-	return t('tutorial.continueHere');
+/** What a tutorial cue that leads on to a step's page says. */
+const ROUTE_CUES: Partial<Record<TutorialStep, LocaleKey>> = {
+	openDoc: 'tutorial.startHere',
+	openLocations: 'tutorial.checkLocations',
+	openGraph: 'tutorial.openGraph',
+	openMaps: 'tutorial.openMaps',
+	openSession: 'tutorial.openSession',
+	openEvent: 'tutorial.openEvent',
+	openGroup: 'tutorial.openGroup',
+};
+
+/** What a tutorial cue that leads on to `step` says. */
+export function tutorialCueText(step: TutorialStep | null): string {
+	return t((step && ROUTE_CUES[step]) || 'tutorial.continueHere');
 }
 
 /**
@@ -871,7 +1063,7 @@ export function NavRail({
 			<nav ref={navRef} className={minimal ? 'loom-rail loom-rail-minimal' : 'loom-rail'}>
 				{routeKey && cueTop !== null ? (
 					<div className="loom-rail-cue" style={{ '--loom-rail-cue-top': `${cueTop}px` } as CSSProperties}>
-						<StartCue side="left" text={tutorialCueText(step, project.config)} />
+						<StartCue side="left" text={tutorialCueText(step)} />
 					</div>
 				) : null}
 				<div className="loom-rail-buttons">
@@ -938,6 +1130,8 @@ export function NavRail({
 							icon={PC_GROUP_ICON}
 							label={groupNameOf(project.config)}
 							active={active === 'group'}
+							railKey="group"
+							tutorialTarget={lit('group')}
 							onClick={() => {
 								// Navigators are views — record where the Group page was
 								// opened from so its Back button can return there.
@@ -981,6 +1175,8 @@ export function NavRail({
 										icon={MAPS_ICON}
 										label={mapsLabel()}
 										active={active === 'map'}
+										railKey="maps"
+										tutorialTarget={lit('maps')}
 										onClick={() => navigator.navigateTo(VIEW_MAP, { project: project.root })}
 									/>,
 								];
@@ -1114,25 +1310,49 @@ export function StartGuide({
 	);
 }
 
+/** The Outline and Ideas buttons of a Script or Book page, with the tutorial's
+ *  cue on the one it leads to. */
+export function WriterTabs({
+	mode,
+	onPick,
+	step,
+}: {
+	mode: string;
+	onPick: (tab: 'outline' | 'ideas') => void;
+	step: TutorialStep | null;
+}): ReactNode {
+	const cue = tutorialTabCue(step, mode);
+	return (['outline', 'ideas'] as const).map((tab) => (
+		<Fragment key={tab}>
+			{cue?.tab === tab ? <StartCue side="right" text={cue.text} /> : null}
+			<button
+				className={mode === tab ? 'loom-writer-outline-btn loom-seg-on' : 'loom-writer-outline-btn'}
+				onClick={() => onPick(tab)}
+				data-tutorial-target={cue?.tab === tab ? '' : undefined}
+			>
+				{tab === 'ideas' ? t('view.ideas.title') : t('view.entity.script.outline')}
+			</button>
+		</Fragment>
+	));
+}
+
 /** A drifting onboarding cue. By default it hangs under the button it
  *  follows, pointing up at it (both inside one `.loom-start-anchor`);
- *  `above` puts it over the button instead, pointing down — for a button
- *  with a table right under it; `inline` sits in the flow right under what
- *  it means, with no arrow, its text keeping its line breaks. `side` makes it inline, drifting sideways, its arrow pointing
- *  `'left'` at what comes before it or `'right'` at what comes after.
+ *  `inline` sits in the flow right beside what it means, with no arrow, its
+ *  text keeping its line breaks. `side` makes it inline, drifting sideways,
+ *  its arrow pointing `'left'` at what comes before it or `'right'` at what
+ *  comes after.
  *  `onNext` adds a round "continue" button, for a step with nothing to do
  *  but read. Every cue fades in. */
 export function StartCue({
 	text,
 	side,
-	above,
 	inline,
 	matchLit,
 	onNext,
 }: {
 	text: string;
 	side?: 'left' | 'right';
-	above?: boolean;
 	inline?: boolean;
 	/** Inline: line up with the lit fields beside it (their left edge and
 	 *  width) instead of fitting the text. */
@@ -1204,9 +1424,7 @@ export function StartCue({
 			</span>
 		);
 	}
-	const cls = ['loom-start-cue', above ? 'loom-start-cue-above' : '', inline ? 'loom-start-cue-inline' : '']
-		.filter(Boolean)
-		.join(' ');
+	const cls = inline ? 'loom-start-cue loom-start-cue-inline' : 'loom-start-cue';
 	return (
 		<div ref={ref as RefObject<HTMLDivElement>} className={cls}>
 			<span className="loom-start-cue-text">{preventOrphans(text)}</span>
@@ -1280,23 +1498,6 @@ export function PageNav({
 export function TutorialSpotlight({ plugin, project }: { plugin: LoomLoomPlugin; project: ProjectDef | null }): ReactNode {
 	const step = currentTutorialStep(project?.config);
 	const markerRef = useRef<HTMLSpanElement>(null);
-	// The graph's steps need an act with a scene (chapter) in it: checked as
-	// they start or resume (once the index is built), detouring if it's gone.
-	useEffect(() => {
-		if (!project || !step || !GRAPH_STEPS.includes(step)) return;
-		let cancelled = false;
-		void plugin.indexReady.then(() => {
-			if (cancelled) return;
-			const beat = project.config.writerMode === 'prose' ? 'chapter' : 'scene';
-			const acts = plugin.indexer.getAll(projectRoleType(project.config, 'anchor'), project.root);
-			if (!acts.some((act) => plugin.indexer.membersOfAct(act, beat).length > 0)) {
-				graphDetour(plugin, project, acts.length > 0);
-			}
-		});
-		return () => {
-			cancelled = true;
-		};
-	}, [step, project, plugin]);
 	useEffect(() => {
 		const root = markerRef.current?.parentElement;
 		if (!step || !root) return;
@@ -1315,29 +1516,22 @@ export function EmptyActMessage({
 	project,
 	act,
 	type,
-	tutorialCue,
 }: {
 	plugin: LoomLoomPlugin;
 	project: ProjectDef | null;
 	act: EntityRecord;
 	type: 'scene' | 'chapter';
-	/** The tutorial's cue under the button, which it then lights. */
-	tutorialCue?: string;
 }): ReactNode {
 	return (
 		<div className="loom-attendance-empty">
 			{type === 'scene' ? t('view.entity.script.noScenesInAct') : t('view.entity.script.noChaptersInAct')}{' '}
 			{project ? (
-				<span className="loom-start-anchor loom-start-anchor-inline">
-					<button
-						className="mod-cta"
-						onClick={() => new CreateEntityModal(plugin, type, project, { defaultAct: act }).open()}
-						data-tutorial-target={tutorialCue ? '' : undefined}
-					>
-						{type === 'scene' ? t('view.entity.script.newSceneAction') : t('view.entity.script.newChapterAction')}
-					</button>
-					{tutorialCue ? <StartCue text={tutorialCue} /> : null}
-				</span>
+				<button
+					className="mod-cta"
+					onClick={() => new CreateEntityModal(plugin, type, project, { defaultAct: act }).open()}
+				>
+					{type === 'scene' ? t('view.entity.script.newSceneAction') : t('view.entity.script.newChapterAction')}
+				</button>
 			) : null}
 		</div>
 	);

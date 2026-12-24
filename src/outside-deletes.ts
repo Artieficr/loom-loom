@@ -17,7 +17,7 @@ import {
 	unlinkDeletedNote,
 } from './project';
 import { features } from './project-kind';
-import { findEntityLinks, liveSceneIds, parseFountain, removeAct, removeScene } from './fountain';
+import { findEntityLinks, isNewLoomId, liveSceneIds, parseFountain, removeAct, removeScene } from './fountain';
 import { liveBookChapterIds, parseBook, removeBookAct, removeBookChapter } from './prose';
 import { editScript, findScriptFile } from './views/script-buffer';
 import { editBook, findBookFile, syncActsChapters } from './views/book-view';
@@ -252,7 +252,7 @@ async function findOrphanedHeadings(plugin: LoomLoomPlugin, project: ProjectDef)
 		for (const ch of parsed.chapters) headings.push({ type: 'chapter', idKey: 'chapterId', id: ch.loomId, name: ch.title });
 	}
 	for (const h of headings) {
-		if (h.id && !known(h.type, h.id)) await add(h.type, h.name, { [h.idKey]: h.id });
+		if (h.id && !isNewLoomId(h.id) && !known(h.type, h.id)) await add(h.type, h.name, { [h.idKey]: h.id });
 	}
 	return rows;
 }
@@ -289,13 +289,13 @@ async function ensureChecked(plugin: LoomLoomPlugin, root: string): Promise<void
  * Whether a script/book sync should hold off re-making the note for heading
  * `id`: while the project's check is still running (opening the Script view
  * syncs on load, which would quietly re-make a deleted scene's note empty
- * before the check could offer it back), and while that heading waits in
- * the window.
+ * before the check could offer it back; a heading Loom has only just given
+ * its id has no note to offer), and while that heading waits in the window.
  */
 export function holdsNoteRecreate(root: string, id: string): boolean {
 	const state = states.get(root);
 	if (!state) return false;
-	if (state.checked && !state.checkDone) return true;
+	if (state.checked && !state.checkDone && !isNewLoomId(id)) return true;
 	return [...state.rows.values()].some(
 		({ row }) => row.record.sceneId === id || row.record.actId === id || row.record.chapterId === id
 	);

@@ -62,7 +62,7 @@ import {
 } from './script-notes';
 import { pageOfLine as pageOfLineIn, pageRange, pdfPages, renderScreenplayPdf } from '../pdf';
 import { ProjectDef, linkTargetOf } from '../indexer';
-import { setLoomKey } from '../fm';
+import { setEntityName, setLoomKey } from '../fm';
 import {
 	editScript,
 	findScriptFile,
@@ -97,7 +97,9 @@ import {
 	systemOpen,
 	PageNav,
 	StartCue,
+	WriterTabs,
 } from './common';
+import { IdeaBoard } from './idea-board';
 import { AlternativesBrowserPanel, CommentPopover, CommentsBrowserPanel } from './annotation-popover';
 import { isUnresolvedComment } from './annotation-cm6';
 import { useIndexVersion, usePersistedChoice, useRememberedScroll } from './hooks';
@@ -151,13 +153,8 @@ export async function syncScenes(
 		if (id !== '') existing.set(id, record);
 	}
 
-	const byName = (type: EntityType) => {
-		const map = new Map<string, EntityRecord>();
-		for (const r of plugin.indexer.getAll(type, project.root)) {
-			map.set(r.name.trim().toLowerCase(), r);
-		}
-		return map;
-	};
+	const byName = (type: EntityType) => plugin.indexer.byName(type, project.root);
+	// A cue or mention may use an alias: `WILLY` is Willy Smallhand.
 	const characters = byName('character');
 	const factions = byName('faction');
 	const items = byName('item');
@@ -256,10 +253,7 @@ export async function syncScenes(
 						actFile,
 						(fm: Record<string, unknown>) => {
 							setLoomKey(fm, FM.seq, section.seq);
-							if (renamed) {
-								setLoomKey(fm, FM.name, section.title);
-								fm.aliases = [section.title];
-							}
+							if (renamed) setEntityName(fm, found.name, section.title);
 						}
 					);
 					// The managed file name embeds the title too — without this the
@@ -402,10 +396,7 @@ export async function syncScenes(
 			if (!file) continue;
 			await plugin.app.fileManager.processFrontMatter(file, (fm: Record<string, unknown>) => {
 				apply(fm);
-				if (record.name !== name) {
-					setLoomKey(fm, FM.name, name);
-					fm.aliases = [name];
-				}
+				if (record.name !== name) setEntityName(fm, record.name, name);
 			});
 			continue;
 		}
@@ -499,15 +490,14 @@ function Script({ view }: { view: ScriptView }) {
 	 *  shared buffer, not a local copy. Every mutation below goes through
 	 *  `mutateScriptBuffer`/`write`. */
 	const text = useScriptBuffer(plugin, project ?? null);
-	/** Which pane the main area shows: the read-only Pages preview, or
-	 *  Outline (a separate button on the far right of the row) which swaps
-	 *  in an act/scene drag-reorder tree instead. Remembered per file in
+	/** Which pane the main area shows: the read-only Pages preview, the
+	 *  Outline (an act/scene drag-reorder tree) or the idea board. Remembered per file in
 	 *  `localStorage` — a UI preference, not vault data — so reopening a
 	 *  script comes back to whichever pane was last open rather than always
 	 *  resetting to Pages. */
 	const [mode, setMode] = usePersistedChoice(
 		file ? `loom-script-mode:${file.path}` : null,
-		['pages', 'outline'] as const,
+		['pages', 'outline', 'ideas'] as const,
 		'pages'
 	);
 	/** Outline drag-reorder — same pointer-drag shape as the Act page's
@@ -593,9 +583,6 @@ function Script({ view }: { view: ScriptView }) {
 	/** Set once the title page has first rendered: an empty script opens it
 	 *  then, as the place to start; afterwards it's left as the user sets it. */
 	const titleInitRef = useRef(false);
-	/** Something has been typed into a title-page field (before it's even
-	 *  committed on blur) — the onboarding chain's cue for the next step. */
-	const [titleTyped, setTitleTyped] = useState(false);
 	const [matchIndex, setMatchIndex] = useState(0);
 	/** A marker id the CURRENT search match points at — highlights an
 	 *  alt-text's icon, or a comment's icon while its popover is being
@@ -772,26 +759,13 @@ function Script({ view }: { view: ScriptView }) {
 
 	// Above the early returns below: a hook after them crashes React (#310).
 	const navScrollRef = useRememberedScroll(file ? `loom-script-nav-scroll:${file.path}` : null);
-	/** A fresh script's title page (`createScriptFile`): anything else is the
-	 *  user's own. */
-	const titleScaffold: Partial<Record<keyof TitlePage, string>> = { title: project?.name ?? '', credit: 'Written by' };
-	const titleFilled =
-		titleTyped ||
-		(!!parsed &&
-			(['title', 'credit', 'author', 'source', 'draftDate', 'contact', 'copyright', 'notes'] as const).some(
-				(k) => parsed.titlePage[k].trim() !== (titleScaffold[k] ?? '')
-			));
-	// Tutorial: the Script is where opening it, the title page and its Outline
-	// complete.
+	// Tutorial: the Script is where opening it and its Outline complete.
 	const tutorialStep = currentTutorialStep(project?.config);
 	useEffect(() => {
 		if (!project || !parsed) return;
 		if (tutorialStep === 'openDoc') advanceTutorial(plugin, project, 'openDoc');
-		else if (tutorialStep === 'fillTitle') {
-			if (titleFilled) advanceTutorial(plugin, project, 'fillTitle');
-			else if (titleDetailsRef.current) titleDetailsRef.current.open = true;
-		} else if (tutorialStep === 'openOutline' && mode === 'outline') advanceTutorial(plugin, project, 'openOutline');
-	}, [tutorialStep, titleFilled, mode, project, parsed, plugin]);
+		else if (tutorialStep === 'openOutline' && mode === 'outline') advanceTutorial(plugin, project, 'openOutline');
+	}, [tutorialStep, mode, project, parsed, plugin]);
 
 	if (!file) return <div className="loom-empty">{t('view.script.loading')}</div>;
 	if (!project) return <>{noProjectMessage()}</>;
@@ -1122,7 +1096,7 @@ function Script({ view }: { view: ScriptView }) {
 	 *  every tab click, independent of whether the mode actually changes
 	 *  (a re-click on the already-active tab still scrolls). */
 	const scrollTabsIntoView = () => tabsRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-	const clickTab = (next: 'pages' | 'outline') => {
+	const clickTab = (next: typeof mode) => {
 		scrollTabsIntoView();
 		setMode(next);
 	};
@@ -1136,9 +1110,12 @@ function Script({ view }: { view: ScriptView }) {
 	 * a real OS file chooser and can write anywhere — including outside the
 	 * vault, which is the point of an export. Falls back to a download, and
 	 * finally to writing beside the script, so the action always completes.
+	 *
+	 * `data` may still be on its way: the dialog has to open right on the click,
+	 * so a slow export is awaited behind it.
 	 */
-	const saveExport = async (name: string, data: Uint8Array | string, mime: string) => {
-		const bytes = typeof data === 'string' ? new TextEncoder().encode(data) : data;
+	const saveExport = async (name: string, data: Promise<Uint8Array> | string, mime: string) => {
+		const getBytes = async () => (typeof data === 'string' ? new TextEncoder().encode(data) : await data);
 		const picker = (
 			window as unknown as {
 				showSaveFilePicker?: (options: unknown) => Promise<{
@@ -1153,6 +1130,7 @@ function Script({ view }: { view: ScriptView }) {
 					suggestedName: name,
 					types: [{ description: ext.toUpperCase().slice(1), accept: { [mime]: [ext] } }],
 				});
+				const bytes = await getBytes();
 				const writable = await handle.createWritable();
 				await writable.write(new Blob([bytes as BlobPart], { type: mime }));
 				await writable.close();
@@ -1165,6 +1143,7 @@ function Script({ view }: { view: ScriptView }) {
 				console.error('Loom Loom: save dialog failed, falling back', err);
 			}
 		}
+		const bytes = await getBytes();
 		try {
 			const url = URL.createObjectURL(new Blob([bytes as BlobPart], { type: mime }));
 			const link = createEl('a');
@@ -1224,10 +1203,8 @@ function Script({ view }: { view: ScriptView }) {
 		const sectionResult = reattachSectionIds(sceneResult.text, knownSections);
 		const result = { ...sceneResult, text: sectionResult.text };
 
-		const known2 = new Set(
-			plugin.indexer.getAll('character', project.root).map((r) => r.name.trim().toLowerCase())
-		);
-		const newCast = incoming.characters.filter((c) => !known2.has(c.trim().toLowerCase()));
+		const cast = plugin.indexer.byName('character', project.root);
+		const newCast = incoming.characters.filter((c) => !cast.has(c.trim().toLowerCase()));
 
 		const lines = [
 			t('view.script.replaceSummary', {
@@ -1326,7 +1303,13 @@ function Script({ view }: { view: ScriptView }) {
 			i
 				.setTitle(t('view.script.exportAsPdf'))
 				.setIcon('file-text')
-				.onClick(() => void saveExport(`${stem}.pdf`, renderScreenplayPdf(parsed), 'application/pdf'))
+				.onClick(() => {
+					const pdf = renderScreenplayPdf(parsed).then(({ bytes, complete }) => {
+						if (!complete) new Notice(t('view.script.pdfLettersMissing'), 10_000);
+						return bytes;
+					});
+					void saveExport(`${stem}.pdf`, pdf, 'application/pdf');
+				})
 		);
 		menu.addItem((i) =>
 			i
@@ -1352,9 +1335,6 @@ function Script({ view }: { view: ScriptView }) {
 				type="text"
 				placeholder={placeholder}
 				defaultValue={parsed.titlePage[field] as string}
-				onChange={(e) => {
-					if (e.target.value.trim() !== (titleScaffold[field] ?? '')) setTitleTyped(true);
-				}}
 				onBlur={(e) => {
 					if (e.target.value !== parsed.titlePage[field]) setTitleField(field, e.target.value);
 				}}
@@ -1367,25 +1347,8 @@ function Script({ view }: { view: ScriptView }) {
 	// fill the title page, then the Outline, then the first act.
 	const scriptEmpty = topSections.length === 0 && parsed.scenes.length === 0;
 
-	// What the tutorial lights on this page for the current step (an act's
-	// steps are reached from Home, through the Acts list).
-	// The title page stays lit until the first act: the user may still be
-	// filling it in when the next cue appears.
-	const tutTitle =
-		tutorialStep === 'fillTitle' ||
-		tutorialStep === 'openOutline' ||
-		(tutorialStep === 'createAct' && topSections.length === 0);
-	/** Outline button: the step itself, or the way on to the Outline. */
-	const tutOutlineCue =
-		mode === 'outline'
-			? null
-			: tutorialStep === 'openOutline'
-				? t('tutorial.goHereAfterTitle')
-				: tutorialStep === 'createAct'
-					? t('tutorial.continueHere')
-					: null;
-	const tutNewAct = tutorialStep === 'createAct' && mode === 'outline';
-	const tutTable = tutNewAct && topSections.length > 0;
+	// The tutorial lights the Outline with "+ New scene".
+	const tutBeat = tutorialStep === 'openBeat' && mode === 'outline';
 
 	// The navigation panel's own tree, built by `buildNavTree` (below) from
 	// the whole script; the Scene page's own mini nav panel calls the same
@@ -1505,7 +1468,6 @@ function Script({ view }: { view: ScriptView }) {
 				<div className="loom-writer-main">
 					<details
 						className="loom-script-section"
-						data-tutorial-target={tutTitle ? '' : undefined}
 						ref={(el) => {
 							titleDetailsRef.current = el;
 							if (el && !titleInitRef.current) {
@@ -1516,7 +1478,6 @@ function Script({ view }: { view: ScriptView }) {
 					>
 						<summary>
 							{t('view.script.titlePage')}
-							{tutorialStep === 'fillTitle' ? <StartCue side="left" text={t('tutorial.startByFilling')} /> : null}
 						</summary>
 						<div className="loom-field-group">
 							{titleField(t('project.createEntity.titleLabel'), 'title', project.name)}
@@ -1535,7 +1496,7 @@ function Script({ view }: { view: ScriptView }) {
 					</details>
 
 					<div className="loom-writer-tabs" ref={tabsRef}>
-						{mode !== 'outline' ? (
+						{mode === 'pages' ? (
 							<>
 								<SearchNav
 									placeholder={t('view.script.searchPlaceholder')}
@@ -1554,68 +1515,51 @@ function Script({ view }: { view: ScriptView }) {
 								/>
 								{/* Comments/Alternatives browser panels — standalone icon
 								    toggles opening the same overlaid side-panel slot the nav
-								    toggle uses; mutually exclusive via `openSidePanel`. Not in
-								    Outline, which has no annotations to browse. */}
+								    toggle uses; mutually exclusive via `openSidePanel`. Pages
+								    only: nothing else shows the annotations they lead to. */}
 								<AnnotationPanelToggles open={commentsPanelOpen ? 'comments' : altPanelOpen ? 'alt' : null} onToggle={openSidePanel} />
 							</>
 						) : (
-							// Outline's way back: Preview on the left, Outline on the right.
+							// The way back to the pages.
 							<button className="loom-writer-outline-btn" onClick={() => clickTab('pages')}>
 								{t('view.entity.script.preview')}
 							</button>
 						)}
-						{mode !== 'outline' ? (
+						{mode === 'pages' ? (
 							// After the icons, not before the search box — so the icons'
 							// position doesn't shift when this text appears/disappears/
 							// changes length.
 							<MatchStat query={query} count={matches.length} index={matchIndex} />
 						) : null}
 						<div className="loom-shell-spacer" />
-						{tutOutlineCue ? <StartCue side="right" text={tutOutlineCue} /> : null}
-						{/* Pages is the sole read-only reading view now — this is the one
-						    remaining toggle, swapping in the act/scene drag-reorder tree
-						    instead. Sits to the LEFT of the page-swiper/creation-button
-						    group below, not on the far right — those own that slot. */}
-						<button
-							className={mode === 'outline' ? 'loom-writer-outline-btn loom-seg-on' : 'loom-writer-outline-btn'}
-							onClick={() => clickTab('outline')}
-							data-tutorial-target={tutOutlineCue ? '' : undefined}
-						>
-							{t('view.entity.script.outline')}
-						</button>
+						{/* To the left of the page-swiper/creation-button group, which owns
+						    the far right. */}
+						<WriterTabs mode={mode} onPick={clickTab} step={tutorialStep} />
 						{mode === 'pages' ? (
 							// An empty script has no pages to step through.
 							scriptEmpty ? null : <PageNav current={currentPage} count={pageCount} onGo={scrollToPage} />
 						) : (
-							// Script and Outline share this spot — Pages uses it for page
-							// navigation instead, so these never coexist with that. Both
-							// buttons share the same creation modal the entity list's own
-							// "New scene"/"New act" use, rather than each view growing
-							// its own bare-name prompt.
+							// The same dialogs the entity list's "New scene"/"New act" open.
+							// A scene starts from a card on the idea board, and an act made
+							// there keeps the writer on it.
 							<>
-								<button
-									className="loom-rel-add"
-									onClick={() => new CreateEntityModal(plugin, 'scene', project, {}).open()}
-								>
-									{t('view.entity.script.newSceneAction')}
-								</button>
-								<div className="loom-start-anchor">
+								{mode === 'outline' ? (
 									<button
 										className="loom-rel-add"
-										onClick={() => new CreateEntityModal(plugin, 'act', project, {}).open()}
-										data-tutorial-target={tutNewAct ? '' : undefined}
+										onClick={() => new CreateEntityModal(plugin, 'scene', project, {}).open()}
+										data-tutorial-target={tutBeat ? '' : undefined}
 									>
-										{t('project.newActStub')}
+										{t('view.entity.script.newSceneAction')}
 									</button>
-									{tutNewAct ? (
-										<StartCue
-											above
-											text={
-												topSections.length === 0 ? t('tutorial.createFirstActAfterTitle') : t('tutorial.createOrOpenAct')
-											}
-										/>
-									) : null}
-								</div>
+								) : null}
+								<button
+									className="loom-rel-add"
+									onClick={() =>
+										new CreateEntityModal(plugin, 'act', project, mode === 'ideas' ? { onCreated: () => {} } : {}).open()
+									}
+								>
+									{t('project.newActStub')}
+								</button>
 								{/* Page breaks are an Outline-only concept — the Script/Pages
 								    editors already write a bare `===` by hand, and this
 								    button exists so a manually-placed one isn't the only way
@@ -1632,8 +1576,34 @@ function Script({ view }: { view: ScriptView }) {
 						)}
 					</div>
 
-					{mode === 'outline' ? (
-						<div className="loom-writer-outline" ref={outlineRef} data-tutorial-target={tutTable ? '' : undefined}>
+					{tutBeat ? <StartCue inline text={t('tutorial.openScene')} /> : null}
+					{mode === 'ideas' ? (
+						<IdeaBoard
+							view={view}
+							project={project}
+							acts={actSections.map((sec) => ({
+								id: sec.loomId,
+								title: sec.text.trim(),
+								note: actNoteByLoomId.get(sec.loomId),
+								beats: actScenes(sec).flatMap((scene) =>
+									scene.loomId === null
+										? []
+										: {
+												id: scene.loomId,
+												title: scene.heading,
+												note: sceneNote(scene),
+												pages: t('view.entity.script.pageAbbrev', { range: scenePages(scene) }),
+											}
+								),
+							}))}
+							saved={scriptNotes.ideas}
+							onMoveBeat={(id, act, before) => {
+								const next = moveSceneToSection(text, id, act, before);
+								if (next !== null) write(next);
+							}}
+						/>
+					) : mode === 'outline' ? (
+						<div className="loom-writer-outline" ref={outlineRef} data-tutorial-target={tutBeat ? '' : undefined}>
 							{/* Column headings — same row shape as the act rows below
 							    (grip/caret placeholders reserve their gutters) so "Title"
 							    and "Scenes" land exactly over their real columns; the

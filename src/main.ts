@@ -16,24 +16,31 @@ import {
 	VIEW_SCRIPT,
 } from './types';
 import { DEFAULT_SETTINGS, LoomLoomSettingTab, LoomLoomSettings, mergeSettings } from './settings';
-import { LoomIndexer, ProjectDef } from './indexer';
+import { LoomIndexer, ProjectDef, managedNotePath } from './indexer';
 import {
 	CreateEntityModal,
 	EntityTypeSuggestModal,
 	ProjectSuggestModal,
 	SetupProjectModal,
 	ensureFolder,
-	followRenameInLinks,
+	followRenamesInLinks,
 } from './project';
 import { projectFolderPath } from './project-kind';
+import { sanitizeFileName } from './naming';
+import { betweenLinkUpdates } from './fm';
+import { TUTORIALS_FOLDER, TutorialFinishModal, TutorialPickModal, startTutorial } from './tutorial-project';
+import type { TutorialKind } from './tutorial';
 import { HomeView } from './views/home-view';
 import { LoomFileReactView, LoomReactView } from './views/react-view';
 import { EntityListView } from './views/list-view';
 import { GraphView } from './views/graph-view';
 import { EntityView } from './views/entity-view';
 import { GroupView } from './views/group-view';
-import { MapView, relinkInMapsFile } from './views/map-view';
+import { MapView, mapsFilePath, relinkInMapsFile } from './views/map-view';
 import { ScriptView } from './views/script-view';
+import { scriptFilePath } from './views/script-buffer';
+import { scriptNotesFilePath } from './views/script-notes';
+import { quickNotesFilePath } from './views/quick-notes';
 import {
 	holdsNoteRecreate,
 	isDeletePending,
@@ -43,7 +50,7 @@ import {
 	syncOverlay,
 	trackNoteCopies,
 } from './outside-deletes';
-import { BookView } from './views/book-view';
+import { BookView, bookFilePath } from './views/book-view';
 import { ProjectsView } from './views/projects-view';
 import { SnapshotsModal, startSnapshots } from './snapshots';
 import { LicenseManager } from './license/manager';
@@ -57,6 +64,11 @@ import { registerIcons } from './icons';
  *  most days re-verifies quietly long before the grace window could matter. */
 const LICENSE_RECHECK_TICK_MS = 6 * 60 * 60 * 1000;
 
+/** Whether a per-root settings key belongs to `root`: the root itself, a
+ *  project in a folder under it, or a map camera (`<root>::<map page id>`). */
+const isUnderRoot = (key: string, root: string): boolean =>
+	key === root || key.startsWith(root + '/') || key.startsWith(root + '::');
+
 export default class LoomLoomPlugin extends Plugin {
 	settings: LoomLoomSettings = DEFAULT_SETTINGS;
 	indexer!: LoomIndexer;
@@ -64,6 +76,18 @@ export default class LoomLoomPlugin extends Plugin {
 	 *  snapshot restore) — those deletes must not open the outside-delete
 	 *  window (`src/outside-deletes.ts`). */
 	deletePromptPause = 0;
+
+	/** Opens a bundled tutorial project (tutorial-project.ts) — reached through
+	 *  the plugin so the setup dialog needn't import it. */
+	startTutorial(kind: TutorialKind, openAfter?: string): Promise<void> {
+		return startTutorial(this, kind, openAfter);
+	}
+
+	/** The tutorial's last step is done (tutorial.ts `advanceTutorial`). */
+	tutorialFinished(openAfter?: string): void {
+		const own = openAfter ? this.indexer.getProjects().find((p) => p.root === openAfter) : undefined;
+		new TutorialFinishModal(this, own).open();
+	}
 	/** Whether a note deleted outside Loom still waits on the user's choice in
 	 *  the outside-delete window — exposed here so views needn't import it. */
 	isDeletePending = isDeletePending;
@@ -113,6 +137,7 @@ export default class LoomLoomPlugin extends Plugin {
 
 		this.indexer = this.addChild(new LoomIndexer(this.app, this));
 		this.indexer.onRecordDeleted = (record) => noteDeletedOutside(this, record);
+		this.indexer.onProjectRenamed = (file, oldPath) => this.followProjectRename(file, oldPath);
 
 		this.registerView(VIEW_HOME, (leaf) => new HomeView(leaf, this));
 		this.registerView(VIEW_LIST, (leaf) => new EntityListView(leaf, this));
@@ -157,6 +182,11 @@ export default class LoomLoomPlugin extends Plugin {
 			id: 'manage-snapshots',
 			name: t('command.manageSnapshots'),
 			callback: () => this.withProject((p) => new SnapshotsModal(this, p).open()),
+		});
+		this.addCommand({
+			id: 'start-tutorial',
+			name: t('command.startTutorial'),
+			callback: () => new TutorialPickModal(this).open(),
 		});
 		this.addCommand({
 			id: 'setup-project',
@@ -209,7 +239,7 @@ export default class LoomLoomPlugin extends Plugin {
 					return;
 				}
 				if (!(file instanceof TFile)) return;
-				void followRenameInLinks(this, file, oldPath);
+				if (file.extension === 'md') this.followInLinks(file, oldPath);
 				const project = this.indexer.projectForPath(file.path);
 				const from = oldPath.slice(oldPath.lastIndexOf('/') + 1).replace(/\.md$/, '');
 				if (project && file.extension === 'md' && from !== file.basename)
@@ -251,7 +281,7 @@ export default class LoomLoomPlugin extends Plugin {
 			this.applyTextSize();
 			this.applyThemeTextColoring();
 			this.applyProjectsSidebarTab();
-			this.registerTimestampPropertyTypes();
+			this.registerPropertyTypes();
 			void (async () => {
 				await this.indexer.rebuildNow();
 				trackNoteCopies(this);
@@ -302,29 +332,93 @@ export default class LoomLoomPlugin extends Plugin {
 		];
 	}
 
+	/** Renamed notes whose links are still to be followed: old path → the note. */
+	private renamed = new Map<string, TFile>();
+
+	/** Points the links Obsidian leaves alone at a renamed note. Notes renamed
+	 *  together are followed in one go. */
+	private followInLinks(file: TFile, oldPath: string): void {
+		if (this.renamed.size === 0) {
+			void betweenLinkUpdates(this.app, async () => {
+				const renamed = new Map(this.renamed);
+				this.renamed.clear();
+				await followRenamesInLinks(this, renamed);
+			});
+		}
+		this.renamed.set(oldPath, file);
+	}
+
+	/** Everything named after a project follows its .loom file's new name: the
+	 *  script or book, Script Notes, maps, Quick Notes and the project's notes.
+	 *  Resolves once the files are in place. */
+	private followProjectRename(loom: TFile, oldPath: string): Promise<void> {
+		const { vault, fileManager } = this.app;
+		const project = this.indexer.getProjects().find((p) => p.loomPath === oldPath);
+		if (!project || project.name === loom.basename) return Promise.resolve();
+		const was = { ...project };
+		// Each note's own rename handler finds its project's Book and maps by name.
+		project.name = loom.basename;
+		const moves: { file: TFile; path: string }[] = [];
+		for (const pathOf of [scriptFilePath, bookFilePath, scriptNotesFilePath, mapsFilePath, quickNotesFilePath]) {
+			const file = vault.getFileByPath(pathOf(was));
+			if (file) moves.push({ file, path: pathOf(project) });
+		}
+		const from = `${sanitizeFileName(was.name)} `;
+		const to = `${sanitizeFileName(project.name)} `;
+		for (const record of this.indexer.getAll(undefined, project.root)) {
+			const file = vault.getFileByPath(record.path);
+			if (!file?.basename.startsWith(from)) continue;
+			moves.push({ file, path: managedNotePath(file, to + file.basename.slice(from.length)) });
+		}
+		return new Promise((placed) => {
+			const run = async (rename: (file: TFile, path: string) => Promise<void>) => {
+				const kept: string[] = [];
+				for (const { file, path } of moves) {
+					try {
+						await rename(file, path);
+					} catch (e) {
+						console.error('Loom Loom: could not rename', file.path, 'to', path, e);
+						kept.push(file.name);
+					}
+				}
+				if (kept.length > 0) new Notice(t('notice.projectRenameKept', { list: kept.join(', ') }), 15000);
+				placed();
+			};
+			// As one batch Obsidian updates the links once, with one notice or
+			// question; renameFile does so for every file.
+			const batch = fileManager as unknown as { runAsyncLinkUpdate?: (run: () => Promise<void>) => Promise<void> };
+			void (batch.runAsyncLinkUpdate
+				? batch.runAsyncLinkUpdate(() => run((file, path) => vault.rename(file, path)))
+				: run((file, path) => fileManager.renameFile(file, path)));
+		});
+	}
+
+	/** Every settings dict keyed by project root. */
+	private perRootMaps(): Record<string, unknown>[] {
+		const s = this.settings;
+		return [s.graphCameras, s.mapCameras, s.graphManualX, s.graphManualY, s.graphPins, s.graphFilters, s.graphViews];
+	}
+
+	/** Drops what's remembered about how a project was shown (cameras,
+	 *  filters, saved views): a tutorial started over starts clean. */
+	async forgetProjectViews(root: string): Promise<void> {
+		for (const map of this.perRootMaps()) {
+			for (const key of Object.keys(map)) if (isUnderRoot(key, root)) delete map[key];
+		}
+		await this.saveSettings();
+	}
+
 	/** Per-project-root settings follow a moved project folder (or a moved
 	 *  folder above it): the root-keyed dicts, `projectOrder`, and any open view
 	 *  whose state still names the old root. A folder rename also fires `rename`
 	 *  for every file inside it, so the per-note maps (`perFileStateMaps`) follow
 	 *  through the file branch of the same handler. */
 	private rekeyProjectRoots(oldPath: string, newPath: string): boolean {
-		// `::` — map cameras key as `<root>::<map page id>`.
 		const moved = (key: string): string | null =>
-			key === oldPath || key.startsWith(oldPath + '/') || key.startsWith(oldPath + '::')
-				? newPath + key.slice(oldPath.length)
-				: null;
+			isUnderRoot(key, oldPath) ? newPath + key.slice(oldPath.length) : null;
 		const s = this.settings;
 		let changed = false;
-		const maps: Record<string, unknown>[] = [
-			s.graphCameras,
-			s.mapCameras,
-			s.graphManualX,
-			s.graphManualY,
-			s.graphPins,
-			s.graphFilters,
-			s.graphViews,
-		];
-		for (const map of maps) {
+		for (const map of this.perRootMaps()) {
 			for (const key of Object.keys(map)) {
 				const next = moved(key);
 				if (next === null) continue;
@@ -358,7 +452,10 @@ export default class LoomLoomPlugin extends Plugin {
 		const skipped: string[] = [];
 		for (const project of this.indexer.getProjects()) {
 			const folder = project.root === '' ? null : this.app.vault.getFolderByPath(project.root);
-			const target = projectFolderPath(next, project.config.kind, project.root.split('/').pop() ?? '');
+			const base = project.root.split('/').pop() ?? '';
+			const target = project.config.tutorialProject
+				? `${next}/${TUTORIALS_FOLDER}/${base}`
+				: projectFolderPath(next, project.config.kind, base);
 			if (target === project.root) continue;
 			if (
 				!folder ||
@@ -473,23 +570,16 @@ export default class LoomLoomPlugin extends Plugin {
 		});
 	}
 
-	/** Registers `loomCreated`/`loomModified` as "Date & time" properties in the
-	 *  vault's type registry so Obsidian renders them in the datetime picker
-	 *  rather than as plain text. `metadataTypeManager.setType` is a stable
-	 *  (pre-1.13) internal API; guarded so a missing/renamed manager is a no-op. */
-	private registerTimestampPropertyTypes(): void {
-		const manager = (
-			this.app as unknown as {
-				metadataTypeManager?: { setType?: (name: string, type: string) => void };
-			}
-		).metadataTypeManager;
-		if (typeof manager?.setType !== 'function') return;
-		try {
-			manager.setType(FM.created, 'datetime');
-			manager.setType(FM.modified, 'datetime');
-		} catch (e) {
-			console.error('Loom Loom: failed to register timestamp property types', e);
-		}
+	/** Registers `loomCreated`/`loomModified` as "Date & time" properties so
+	 *  Obsidian renders them in the datetime picker rather than as plain text,
+	 *  and a story date as text, whatever it looks like ("1204").
+	 *  `registerPropertyType` isn't in the public typings, hence the guard:
+	 *  without it Obsidian picks the type from the value. */
+	private registerPropertyTypes(): void {
+		const plugin = this as unknown as { registerPropertyType?: (name: string, type: string) => void };
+		plugin.registerPropertyType?.(FM.created, 'datetime');
+		plugin.registerPropertyType?.(FM.modified, 'datetime');
+		plugin.registerPropertyType?.(FM.storyDate, 'text');
 	}
 
 	/**

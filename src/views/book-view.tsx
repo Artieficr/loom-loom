@@ -18,6 +18,7 @@ import {
 	findChapterMentions,
 	liveBookActIds,
 	liveBookChapterIds,
+	moveBookChapterToAct,
 	parseBook,
 	removeBookAct,
 	removeBookChapter,
@@ -26,7 +27,7 @@ import {
 	reorderBookTopLevelEntries,
 } from '../prose';
 import { ProjectDef, linkTargetOf } from '../indexer';
-import { setLoomKey } from '../fm';
+import { setEntityName, setLoomKey } from '../fm';
 import { editVaultFile } from '../write-queue';
 import {
 	CreateEntityModal,
@@ -51,9 +52,11 @@ import {
 	scrollIntoContainer,
 	StartCue,
 	useCloseOnOutsideClick,
+	WriterTabs,
 } from './common';
+import { IdeaBoard } from './idea-board';
 import { useIndexVersion, usePersistedChoice, useRememberedScroll, useVaultFileText } from './hooks';
-import { t } from '../i18n';
+import { t, tn } from '../i18n';
 import { advanceTutorial, currentTutorialStep } from '../tutorial';
 import { AnnotationSpan, cleanAnnotationMarkers, findAnnotationSpans } from '../fountain';
 import {
@@ -192,10 +195,7 @@ export async function syncActsChapters(
 					const renamed = found.name !== act.title;
 					await plugin.app.fileManager.processFrontMatter(file, (fm: Record<string, unknown>) => {
 						setLoomKey(fm, FM.seq, seq);
-						if (renamed) {
-							setLoomKey(fm, FM.name, act.title);
-							fm.aliases = [act.title];
-						}
+						if (renamed) setEntityName(fm, found.name, act.title);
 					});
 					if (renamed) {
 						const base = managedEntityFileName(project.name, 'act', act.title);
@@ -294,10 +294,7 @@ export async function syncActsChapters(
 					FM.chapterMentionedLocations,
 					mentionedLocations.map((l) => `[[${linkTargetOf(l)}]]`)
 				);
-				if (renamed) {
-					setLoomKey(fm, FM.name, chapter.title);
-					fm.aliases = [chapter.title];
-				}
+				if (renamed) setEntityName(fm, found.name, chapter.title);
 			});
 			if (renamed) {
 				const base = managedEntityFileName(project.name, 'chapter', chapter.title);
@@ -817,7 +814,7 @@ function Book({ view }: { view: BookView }): ReactElement {
 
 	const [mode, setMode] = usePersistedChoice(
 		file ? `loom-book-mode:${file.path}` : null,
-		['preview', 'outline'] as const,
+		['preview', 'outline', 'ideas'] as const,
 		'preview'
 	);
 	const [query, setQuery] = useState('');
@@ -845,7 +842,7 @@ function Book({ view }: { view: BookView }): ReactElement {
 	 *  happens to be scrolled is one click away. */
 	const tabsRef = useRef<HTMLDivElement | null>(null);
 	const scrollTabsIntoView = () => tabsRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-	const switchMode = (next: 'preview' | 'outline') => {
+	const switchMode = (next: typeof mode) => {
 		if (next !== mode) setMode(next);
 		window.requestAnimationFrame(scrollTabsIntoView);
 	};
@@ -888,23 +885,12 @@ function Book({ view }: { view: BookView }): ReactElement {
 	const acts = plugin.indexer
 		.getAll('act', project.root)
 		.sort(bySeq);
-	// Grouped in ONE pass over every chapter, rather than re-resolving the
-	// whole chapter list per act (the Outline/Preview JSX and the search loop
-	// below both look chapters up per act).
-	const chaptersByAct = new Map<string, EntityRecord[]>();
-	const actlessChapters: EntityRecord[] = [];
-	for (const c of plugin.indexer.getAll('chapter', project.root)) {
-		const actPath = c.chapterAct !== '' ? plugin.indexer.resolve(c.chapterAct, c.path)?.path : undefined;
-		if (!actPath) {
-			actlessChapters.push(c);
-			continue;
-		}
-		const list = chaptersByAct.get(actPath);
-		if (list) list.push(c);
-		else chaptersByAct.set(actPath, [c]);
-	}
-	for (const list of chaptersByAct.values()) list.sort(bySeq);
-	const chaptersOf = (act: EntityRecord): EntityRecord[] => chaptersByAct.get(act.path) ?? [];
+	// In the book's own order: the notes' follows only once a move is written.
+	const chapterNotes = new Map(plugin.indexer.getAll('chapter', project.root).map((c) => [c.chapterId, c]));
+	const chaptersUnder = (actId: string | null): EntityRecord[] =>
+		(parsed?.chapters ?? []).flatMap((c) => (c.actId === actId ? (chapterNotes.get(c.loomId ?? '') ?? []) : []));
+	const chaptersOf = (act: EntityRecord): EntityRecord[] => chaptersUnder(act.actId);
+	const actlessChapters = chaptersUnder(null);
 	const orphans = parsed ? orphanedBookEntities(plugin, project, parsed) : { acts: [], chapters: [] };
 
 	/** The Outline's own top-level list — every Act AND every act-boundary
@@ -914,20 +900,8 @@ function Book({ view }: { view: BookView }): ReactElement {
 	type BookTopLevelRow =
 		| { kind: 'act'; id: string; line: number; act: EntityRecord }
 		| { kind: 'page-break'; id: string; line: number };
-	// What the tutorial lights on this page for the current step (an act's
-	// steps are reached from Home, through the Acts list).
-	/** Outline button: the step itself, or the way on to the Outline. */
-	const tutOutlineCue =
-		mode === 'outline'
-			? null
-			: tutorialStep === 'openOutline'
-				? t('tutorial.goHere')
-				: tutorialStep === 'createAct' && acts.length > 0
-					? t('tutorial.continueHere')
-					: null;
-	/** "+ New act" shows in both modes; with acts to open, only in Outline. */
-	const tutNewAct = tutorialStep === 'createAct' && (acts.length === 0 || mode === 'outline');
-	const tutTable = tutNewAct && acts.length > 0;
+	// The tutorial lights the Outline with "+ New chapter".
+	const tutBeat = tutorialStep === 'openBeat' && mode === 'outline';
 	const topLevelRows: BookTopLevelRow[] = (() => {
 		if (!parsed) return [];
 		const actByLoomId = new Map(acts.map((a) => [a.actId, a]));
@@ -1050,15 +1024,17 @@ function Book({ view }: { view: BookView }): ReactElement {
 			railActive="book"
 			tutorialPage="doc"
 			titleExtra={
-				<span className="loom-writer-stat">
-					{acts.length} · {plugin.indexer.getAll('chapter', project.root).length}
-				</span>
+				parsed ? (
+					<span className="loom-writer-stat">
+						{tn('view.script.actCount', parsed.acts.length)} · {tn('view.script.chapterCount', parsed.chapters.length)}
+					</span>
+				) : null
 			}
 		>
 			<div className="loom-writer-layout">
 				<div className="loom-writer-main" ref={contentRef}>
 					<div className="loom-writer-tabs" ref={tabsRef}>
-						{mode !== 'outline' ? (
+						{mode === 'preview' ? (
 							<>
 								<SearchNav
 									placeholder={t('project.common.searchPlaceholder')}
@@ -1085,46 +1061,36 @@ function Book({ view }: { view: BookView }): ReactElement {
 								<AnnotationPanelToggles open={sidePanel === 'nav' ? null : sidePanel} onToggle={setSidePanel} />
 							</>
 						) : (
-							// Outline's way back: Preview on the left, Outline on the right.
+							// The way back to the pages.
 							<button className="loom-writer-outline-btn" onClick={() => switchMode('preview')}>
 								{t('view.entity.script.preview')}
 							</button>
 						)}
-						{mode !== 'outline' ? (
+						{mode === 'preview' ? (
 							<MatchStat query={query} count={bookMatches.length} index={matchIndex} />
 						) : null}
 						<div className="loom-shell-spacer" />
-						{/* Preview is the sole read-only reading view now — this is the
-						    one remaining toggle, swapping in the act/chapter
-						    drag-reorder tree instead. Sits to the LEFT of the
-						    creation-button group below, not on the far right — those
-						    own that slot. */}
-						{tutOutlineCue ? <StartCue side="right" text={tutOutlineCue} /> : null}
-						<button
-							className={mode === 'outline' ? 'loom-writer-outline-btn loom-seg-on' : 'loom-writer-outline-btn'}
-							onClick={() => switchMode('outline')}
-							data-tutorial-target={tutOutlineCue ? '' : undefined}
-						>
-							{t('view.entity.script.outline')}
-						</button>
-						<button
-							className="loom-rel-add"
-							onClick={() => new CreateEntityModal(plugin, 'chapter', project, {}).open()}
-						>
-							{t('view.entity.script.newChapterAction')}
-						</button>
-						<div className="loom-start-anchor">
+						{/* To the left of the creation buttons, which own the far right. */}
+						<WriterTabs mode={mode} onPick={switchMode} step={tutorialStep} />
+						{/* A chapter starts from a card on the idea board, and an act made
+						    there keeps the writer on it. */}
+						{mode !== 'ideas' ? (
 							<button
 								className="loom-rel-add"
-								onClick={() => new CreateEntityModal(plugin, 'act', project, {}).open()}
-								data-tutorial-target={tutNewAct ? '' : undefined}
+								onClick={() => new CreateEntityModal(plugin, 'chapter', project, {}).open()}
+								data-tutorial-target={tutBeat ? '' : undefined}
 							>
-								{t('project.newActStub')}
+								{t('view.entity.script.newChapterAction')}
 							</button>
-							{tutNewAct ? (
-								<StartCue above text={acts.length === 0 ? t('tutorial.createFirstAct') : t('tutorial.createOrOpenAct')} />
-							) : null}
-						</div>
+						) : null}
+						<button
+							className="loom-rel-add"
+							onClick={() =>
+								new CreateEntityModal(plugin, 'act', project, mode === 'ideas' ? { onCreated: () => {} } : {}).open()
+							}
+						>
+							{t('project.newActStub')}
+						</button>
 						{/* Page breaks are an Outline-only concept — the Editor already
 						    writes a bare `===` by hand, and this button exists so a
 						    manually-placed one isn't the only way onto the drag list.
@@ -1135,12 +1101,35 @@ function Book({ view }: { view: BookView }): ReactElement {
 							</button>
 						) : null}
 					</div>
-					{mode === 'outline' ? (
+					{tutBeat ? <StartCue inline text={t('tutorial.openChapter')} /> : null}
+					{mode === 'ideas' ? (
+						<IdeaBoard
+							view={view}
+							project={project}
+							acts={
+								parsed?.acts.flatMap((a) =>
+									a.loomId === null
+										? []
+										: {
+												id: a.loomId,
+												title: a.title,
+												note: acts.find((r) => r.actId === a.loomId),
+												beats: parsed.chapters.flatMap((c) =>
+													c.actId !== a.loomId || c.loomId === null
+														? []
+														: { id: c.loomId, title: c.title, note: chapterNotes.get(c.loomId), pages: '' }
+												),
+											}
+								) ?? []
+							}
+							saved={annotations.scriptNotes.ideas}
+							onMoveBeat={(id, act, before) => queueBookEdit((raw) => moveBookChapterToAct(raw, id, act, before))}
+						/>
+					) : mode === 'outline' ? (
 						<div
 							className={seqDrag ? 'loom-subloc-list loom-subloc-dragging loom-writer-outline' : 'loom-subloc-list loom-writer-outline'}
-							data-tutorial-target={tutTable ? '' : undefined}
+							data-tutorial-target={tutBeat ? '' : undefined}
 						>
-							{/* No acts: nothing but the cue under "+ New act". */}
 							{topLevelRows.length === 0 ? null : (
 								topLevelRows.map((row, i) => {
 									const grabbed = seqDrag?.group === 'book-top-level' && seqDrag.from === i;

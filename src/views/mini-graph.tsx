@@ -101,11 +101,104 @@ export function fitCamera(pts: { x: number; y: number }[], w: number, h: number,
 	return { k, tx: (w - (minX + maxX) * k) / 2, ty: (h - (minY + maxY) * k) / 2 };
 }
 
-/** Wheel zoom around screen point (`px`,`py`), clamped to [`minK`, `maxK`] —
- *  one rate for both graphs. */
-export function zoomAt(c: Cam, px: number, py: number, deltaY: number, minK: number, maxK: number): Cam {
-	const k = Math.max(minK, Math.min(maxK, c.k * Math.exp(-deltaY * 0.0015)));
-	return { k, tx: px - ((px - c.tx) / c.k) * k, ty: py - ((py - c.ty) / c.k) * k };
+/** Whether `el` is big enough to frame something in: a background tab has no
+ *  size, and a window that is still opening can be a sliver. */
+export function hasRoom(el: HTMLElement | null): el is HTMLElement {
+	return !!el && el.clientWidth >= 100 && el.clientHeight >= 100;
+}
+
+type Pt = { x: number; y: number };
+
+/** Zooms by `by`, moving what's at `from` on screen to `to`. A camera already
+ *  outside [`minK`, `maxK`] (what it shows changed since) isn't pulled back in,
+ *  it just can't go further out. */
+export function zoomAt(c: Cam, by: number, from: Pt, to: Pt, minK: number, maxK: number): Cam {
+	const k = Math.max(Math.min(minK, c.k), Math.min(Math.max(maxK, c.k), c.k * by));
+	return { k, tx: to.x - ((from.x - c.tx) / c.k) * k, ty: to.y - ((from.y - c.ty) / c.k) * k };
+}
+
+/**
+ * Zooms a canvas with the wheel, around the cursor, or with two fingers, around
+ * the middle between them, which also carries the canvas along. `zoom` gets how
+ * much, and that point on the canvas before and after. The second finger takes
+ * over whatever the first one began: that ends as a cancelled press. `skip`
+ * names what lies on top of the canvas and keeps its own wheel and touch.
+ */
+export function useCanvasZoom(
+	ref: { current: (Element & GlobalEventHandlers) | null },
+	zoom: (by: number, from: Pt, to: Pt) => void,
+	skip?: string
+): void {
+	const latest = useRef(zoom);
+	latest.current = zoom;
+	useEffect(() => {
+		const el = ref.current;
+		if (!el) return;
+		const skipped = (e: Event) => skip !== undefined && (e.target as Element).closest(skip) !== null;
+		const onWheel = (e: WheelEvent) => {
+			if (skipped(e)) return;
+			e.preventDefault();
+			e.stopPropagation();
+			const box = el.getBoundingClientRect();
+			const at = { x: e.clientX - box.left, y: e.clientY - box.top };
+			latest.current(Math.exp(-e.deltaY * 0.0015), at, at);
+		};
+
+		const fingers = new Map<number, Pt & { target: Element }>();
+		let pinching = false;
+		/** The middle of the hand on the canvas, and how far apart its fingers are.
+		 *  With one finger left, that finger. */
+		const hand = () => {
+			const box = el.getBoundingClientRect();
+			const [a, b = a] = fingers.values();
+			return { x: (a.x + b.x) / 2 - box.left, y: (a.y + b.y) / 2 - box.top, apart: Math.hypot(a.x - b.x, a.y - b.y) };
+		};
+		const onDown = (e: PointerEvent) => {
+			if (e.pointerType !== 'touch' || skipped(e)) return;
+			// The first finger of a new touch: none can be left from an earlier one.
+			if (e.isPrimary) {
+				fingers.clear();
+				pinching = false;
+			}
+			const [first] = fingers;
+			fingers.set(e.pointerId, { x: e.clientX, y: e.clientY, target: e.target as Element });
+			if (!first) return;
+			e.stopPropagation();
+			if (pinching) return;
+			pinching = true;
+			const [pointerId, { target }] = first;
+			(target.isConnected ? target : el).dispatchEvent(
+				new PointerEvent('pointercancel', { bubbles: true, pointerId, pointerType: 'touch' })
+			);
+		};
+		const onMove = (e: PointerEvent) => {
+			const finger = fingers.get(e.pointerId);
+			if (!finger) return;
+			const before = hand();
+			finger.x = e.clientX;
+			finger.y = e.clientY;
+			if (!pinching) return;
+			e.stopPropagation();
+			const after = hand();
+			latest.current(before.apart > 0 ? after.apart / before.apart : 1, before, after);
+		};
+		const onEnd = (e: PointerEvent) => {
+			// Its own cancel passes here too.
+			if (!e.isTrusted || !fingers.delete(e.pointerId)) return;
+			if (pinching) e.stopPropagation();
+			if (fingers.size === 0) pinching = false;
+		};
+		const off = new AbortController();
+		const { signal } = off;
+		// Native: React's own wheel events can't stop the page from scrolling.
+		el.addEventListener('wheel', onWheel, { passive: false, signal });
+		// Ahead of everything on the canvas.
+		el.addEventListener('pointerdown', onDown, { capture: true, signal });
+		el.addEventListener('pointermove', onMove, { capture: true, signal });
+		el.addEventListener('pointerup', onEnd, { capture: true, signal });
+		el.addEventListener('pointercancel', onEnd, { capture: true, signal });
+		return () => off.abort();
+	}, []);
 }
 
 /** How long a still press-and-hold on a node waits before zoom-focusing it. */
@@ -163,9 +256,8 @@ export function GraphFilter({
 	active: boolean;
 	children?: ReactNode;
 	/** The tutorial (main graph): `button` lights the filter button with this
-	 *  cue under it, `pop` lights the open popover with this cue in it;
-	 *  `onOpen` reports the popover opening. */
-	tutorial?: { button?: ReactNode; pop?: ReactNode; onOpen?: () => void };
+	 *  cue under it, `pop` lights the open popover with this cue in it. */
+	tutorial?: { button: ReactNode; pop: ReactNode };
 }) {
 	const [open, setOpen] = useState(false);
 	const ref = useRef<HTMLDivElement>(null);
@@ -183,10 +275,7 @@ export function GraphFilter({
 			<button
 				className={active ? 'loom-rel-filter loom-filter-active' : 'loom-rel-filter'}
 				aria-label={t('view.graph.filterGraph')}
-				onClick={() => {
-					if (!open) tutorial?.onOpen?.();
-					setOpen(!open);
-				}}
+				onClick={() => setOpen(!open)}
 				data-tutorial-target={tutorial?.button ? '' : undefined}
 			>
 				<Icon name="filter" />
@@ -429,13 +518,21 @@ export function MiniGraph({
 		d.dragging = true;
 		dispRef.current.set(node.id, d);
 	};
+	/** Lets a node go without a release: it was missed, or the press cancelled. */
+	const dropNode = () => {
+		const drag = dragRef.current;
+		if (!drag) return;
+		window.clearTimeout(drag.holdTimer);
+		dragRef.current = null;
+		const d = dispRef.current.get(drag.id);
+		if (d) d.dragging = false;
+		startSpring();
+	};
 	const onNodeMove = (e: ReactPointerEvent<SVGGElement>) => {
 		const drag = dragRef.current;
 		if (!drag || drag.pointerId !== e.pointerId) return;
 		if (e.buttons === 0) {
-			window.clearTimeout(drag.holdTimer);
-			dragRef.current = null;
-			startSpring();
+			dropNode();
 			return;
 		}
 		const dx = e.clientX - drag.startX;
@@ -485,22 +582,10 @@ export function MiniGraph({
 		panRef.current = null;
 		if (!pan.moved) setSelected(null);
 	};
-	// Native non-passive listener: inside the graph the wheel only zooms —
-	// React's onWheel can't reliably preventDefault the page scroll.
-	useEffect(() => {
-		const el = wrapRef.current;
-		if (!el) return;
-		const onWheel = (e: WheelEvent) => {
-			e.preventDefault();
-			e.stopPropagation();
-			const rect = el.getBoundingClientRect();
-			const mx = e.clientX - rect.left;
-			const my = e.clientY - rect.top;
-			setCamera((c) => zoomAt(c, mx, my, e.deltaY, MINI_MIN_ZOOM, 3));
-		};
-		el.addEventListener('wheel', onWheel, { passive: false });
-		return () => el.removeEventListener('wheel', onWheel);
-	}, []);
+	useCanvasZoom(wrapRef, (by, from, to) => {
+		cameraAnim.cancel();
+		setCamera((c) => zoomAt(c, by, from, to, MINI_MIN_ZOOM, 3));
+	});
 
 	const connectedTo = useMemo(() => {
 		if (!selected) return null;
@@ -519,6 +604,7 @@ export function MiniGraph({
 				onPointerDown={onSvgDown}
 				onPointerMove={onSvgMove}
 				onPointerUp={onSvgUp}
+				onPointerCancel={() => (panRef.current = null)}
 				onDoubleClick={() => onCollapse?.()}
 			>
 				<g transform={`translate(${camera.tx},${camera.ty}) scale(${camera.k})`}>
@@ -561,6 +647,7 @@ export function MiniGraph({
 								onPointerDown={(e) => onNodeDown(n, e)}
 								onPointerMove={onNodeMove}
 								onPointerUp={(e) => onNodeUp(n, e)}
+								onPointerCancel={dropNode}
 								onDoubleClick={(e) => {
 									e.stopPropagation();
 									onOpen(n.id);

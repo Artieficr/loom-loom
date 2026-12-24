@@ -11,9 +11,10 @@ import { LicenseTier } from './types';
  */
 export function canCreateProjectOfKind(
 	tier: LicenseTier,
-	existingProjects: readonly { config: { kind: ProjectKind } }[],
+	existingProjects: readonly { config: { kind: ProjectKind; tutorialProject: boolean } }[],
 	kind: ProjectKind
 ): boolean {
 	if (tier === 'paid') return true;
-	return !existingProjects.some((p) => p.config.kind === kind);
+	// Bundled tutorial projects never take up the free slot.
+	return !existingProjects.some((p) => p.config.kind === kind && !p.config.tutorialProject);
 }

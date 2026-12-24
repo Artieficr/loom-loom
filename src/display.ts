@@ -19,12 +19,6 @@ export function recordLabel(record: EntityRecord, project: ProjectDef | null): s
 	return record.name;
 }
 
-/** Formatted date of a record, or empty string. */
-export function recordDate(record: EntityRecord, project: ProjectDef | null): string {
-	if (!record.date || !project) return record.date?.raw ?? '';
-	return formatLoomDate(record.date, project.config);
-}
-
 /** Search/display label for a location: a sublocation reads "Secret room,
  *  Tavern, City" (its full ancestry, so same-named places stay distinct). The
  *  `subChipFullAncestry` setting can trim it to just the sublocation's own name. */
@@ -46,6 +40,9 @@ export function mainLocationFirst(a: EntityRecord, b: EntityRecord): number {
  *  attribute as the floor. */
 export function autoGrowTextarea(el: HTMLTextAreaElement | null): void {
 	if (!el) return;
+	// CSS does it alone where the browser can. The collapse below would jerk
+	// whatever it scrolls in.
+	if (el.win.getComputedStyle(el).getPropertyValue('field-sizing') === 'content') return;
 	// Collapse to the natural (rows-attribute) height to measure the content,
 	// then grow to it; the offset/client difference re-adds the borders.
 	el.setCssProps({ height: 'auto' });
@@ -53,16 +50,19 @@ export function autoGrowTextarea(el: HTMLTextAreaElement | null): void {
 }
 
 /**
- * A one-line preview of a note's Notes (`record.notes`): the first line with
- * any text, its markdown reduced to plain text — `[[target|label]]` to
- * `label`, emphasis marks, a heading's `#`s and a list bullet dropped.
+ * A one-line preview of a record's Notes: the first line with any text, its
+ * markdown reduced to plain text — a link to its label or the linked entity's
+ * name, emphasis marks, a heading's `#`s, a list bullet and a checkbox dropped.
  */
-export function notesPreview(notes: string): string {
-	const line = notes.split('\n').find((l) => l.trim() !== '') ?? '';
+export function notesPreview(record: EntityRecord, plugin: LoomLoomPlugin): string {
+	const line = record.notes.split('\n').find((l) => l.trim() !== '') ?? '';
 	return line
 		.replace(/\[\[([^\]|]*)\|([^\]]*)\]\]/g, '$2')
-		.replace(/\[\[([^\]]*)\]\]/g, '$1')
+		.replace(/\[\[([^\]]*)\]\]/g, (_, target: string) => {
+			const linked = plugin.indexer.resolve(target, record.path);
+			return linked ? recordLabel(linked, plugin.indexer.getProjectByRoot(linked.project) ?? null) : target;
+		})
 		.replace(/[*_~`]+/g, '')
-		.replace(/^\s*(#+|[-+*]|\d+\.|>)\s+/, '')
+		.replace(/^\s*(#+|[-+*]|\d+\.|>)\s+(\[.\]\s+)?/, '')
 		.trim();
 }

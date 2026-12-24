@@ -3,8 +3,10 @@ import { KeyboardEvent, MouseEvent, ReactElement, useState } from 'react';
 import { VIEW_PROJECTS } from '../types';
 import { PROJECT_KINDS, PROJECT_KIND_META, ProjectKind, features, projectKindLabel } from '../project-kind';
 import { ConfirmModal, SetupProjectModal, scriptLanguageName, setScriptLanguage } from '../project';
+import { CalendarModal } from './story-date-field';
 import { SCRIPT_LANGUAGES } from '../fountain';
 import { SnapshotsModal } from '../snapshots';
+import { TutorialPickModal } from '../tutorial-project';
 import type { ProjectDef } from '../indexer';
 import { t } from '../i18n';
 import { LoomReactView } from './react-view';
@@ -59,19 +61,25 @@ function sortedProjects(projects: ProjectDef[], order: string[]): ProjectDef[] {
 	return [...projects].sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name));
 }
 
+/** A project-manager group: one per kind, plus the tutorial projects. */
+type ProjectGroup = ProjectKind | 'tutorial';
+const PROJECT_GROUPS: readonly ProjectGroup[] = [...PROJECT_KINDS, 'tutorial'];
+
 function ProjectManager({ view }: { view: ProjectsView }) {
 	const plugin = view.plugin;
 	useIndexVersion(plugin.indexer);
 	const settings = plugin.settings;
 	// Settings are mutated in place; this just re-renders after a write.
 	const [, setTick] = useState(0);
-	const [drag, setDrag] = useState<{ kind: ProjectKind; from: number; over: number } | null>(null);
+	const [drag, setDrag] = useState<{ kind: ProjectGroup; from: number; over: number } | null>(null);
 
-	const byKind = new Map<ProjectKind, ProjectDef[]>();
+	// Tutorial projects gather in their own group, after the kinds.
+	const byKind = new Map<ProjectGroup, ProjectDef[]>();
 	for (const p of sortedProjects(plugin.indexer.getProjects(), settings.projectOrder)) {
-		const list = byKind.get(p.config.kind) ?? [];
+		const group = p.config.tutorialProject ? 'tutorial' : p.config.kind;
+		const list = byKind.get(group) ?? [];
 		list.push(p);
-		byKind.set(p.config.kind, list);
+		byKind.set(group, list);
 	}
 
 	const save = () => {
@@ -79,7 +87,7 @@ function ProjectManager({ view }: { view: ProjectsView }) {
 		setTick((n) => n + 1);
 	};
 
-	const toggleKind = (kind: ProjectKind) => {
+	const toggleKind = (kind: ProjectGroup) => {
 		const collapsed = settings.collapsedProjectKinds;
 		settings.collapsedProjectKinds = collapsed.includes(kind)
 			? collapsed.filter((k) => k !== kind)
@@ -94,7 +102,7 @@ function ProjectManager({ view }: { view: ProjectsView }) {
 		list.splice(drag.over > drag.from ? drag.over - 1 : drag.over, 0, moved);
 		byKind.set(drag.kind, list);
 		// Rewritten whole from what's live, so roots of deleted projects drop out.
-		settings.projectOrder = PROJECT_KINDS.flatMap((k) => (byKind.get(k) ?? []).map((p) => p.root));
+		settings.projectOrder = PROJECT_GROUPS.flatMap((k) => (byKind.get(k) ?? []).map((p) => p.root));
 		setDrag(null);
 		save();
 	};
@@ -161,15 +169,22 @@ function ProjectManager({ view }: { view: ProjectsView }) {
 					<StartGuide
 						stack
 						label={t('view.projects.emptyCreate')}
-						actions={PROJECT_KINDS.map((kind) => ({
-							icon: PROJECT_KIND_META[kind].icon,
-							label: projectKindLabel(kind),
-							onClick: () => new SetupProjectModal(plugin, kind).open(),
-						}))}
+						actions={[
+							...PROJECT_KINDS.map((kind) => ({
+								icon: PROJECT_KIND_META[kind].icon,
+								label: projectKindLabel(kind),
+								onClick: () => new SetupProjectModal(plugin, kind).open(),
+							})),
+							{
+								icon: 'graduation-cap',
+								label: t('command.startTutorial'),
+								onClick: () => new TutorialPickModal(plugin).open(),
+							},
+						]}
 					/>
 				</div>
 			)}
-			{PROJECT_KINDS.filter((kind) => byKind.has(kind)).map((kind) => {
+			{PROJECT_GROUPS.filter((kind) => byKind.has(kind)).map((kind) => {
 				const list = byKind.get(kind) ?? [];
 				const collapsed = settings.collapsedProjectKinds.includes(kind);
 				return (
@@ -188,8 +203,10 @@ function ProjectManager({ view }: { view: ProjectsView }) {
 							}}
 						>
 							<Icon name={collapsed ? 'chevron-right' : 'chevron-down'} />
-							<Icon name={PROJECT_KIND_META[kind].icon} />
-							<span className="loom-pm-kind-label">{projectKindLabel(kind)}</span>
+							<Icon name={kind === 'tutorial' ? 'graduation-cap' : PROJECT_KIND_META[kind].icon} />
+							<span className="loom-pm-kind-label">
+								{kind === 'tutorial' ? t('view.projects.tutorials') : projectKindLabel(kind)}
+							</span>
 							<span className="loom-pm-count">{list.length}</span>
 						</div>
 						{!collapsed && (
@@ -231,6 +248,12 @@ function ProjectManager({ view }: { view: ProjectsView }) {
 															.setTitle(t('view.projects.snapshots'))
 															.setIcon('history')
 															.onClick(() => new SnapshotsModal(plugin, project).open())
+													)
+													.addItem((item) =>
+														item
+															.setTitle(t('calendar.menu'))
+															.setIcon('calendar')
+															.onClick(() => new CalendarModal(plugin, project).open())
 													)
 													.addItem((item) =>
 														item
