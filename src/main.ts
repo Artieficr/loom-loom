@@ -25,6 +25,7 @@ import {
 	SetupProjectModal,
 	ensureFolder,
 	followRenamesInLinks,
+	trash,
 } from './project';
 import { ProjectForm, projectFolderPath } from './project-kind';
 import { projectPath, sanitizeFileName } from './naming';
@@ -510,7 +511,7 @@ export default class LoomLoomPlugin extends Plugin {
 		// The old root, left holding only empty kind folders, goes too.
 		const old = this.app.vault.getFolderByPath(previous);
 		const holdsFiles = (f: TFolder): boolean => f.children.some((c) => !(c instanceof TFolder) || holdsFiles(c));
-		if (old && !holdsFiles(old)) await this.app.fileManager.trashFile(old);
+		if (old && !holdsFiles(old)) await trash(this.app, old);
 		this.indexer.rebuild();
 		new Notice(
 			skipped.length > 0

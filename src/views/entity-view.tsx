@@ -99,7 +99,6 @@ import { locationLabel, mainLocationFirst, recordLabel, autoGrowTextarea } from 
 import { StoryDateChip } from './story-date-field';
 import { MarkdownField, type MarkdownFieldHandle } from './markdown-field';
 import { FountainField, FountainFieldHandle } from './fountain-field';
-import { BranchDraft, BranchOverlay } from './branch-overlay';
 import { extractLinkpath, linkTargetOf, memberEntryLinkpath, parseLinkList, type ProjectDef } from '../indexer';
 import { evaluateEvent, recomputeEventLocks, resolveFresh, waitForMetadataSync } from '../gm-lock';
 import { cascadeDecisionPointSession, decisionPointEventsOf, reconcileSessionBeforeLink } from '../gm-decision-point';
@@ -163,7 +162,6 @@ import { WriterPanel, WriterPanelKind, WriterPanelToggles } from './writer-panel
 import {
 	moveSceneToSection,
 	reorderScenesInSection,
-	renameSectionTitle,
 	replaceSceneBody,
 	joinLocationSub,
 	setSceneHeadingParts,
@@ -178,17 +176,11 @@ import {
 	sceneBodyLineOffset as computeSceneBodyLineOffset,
 	sceneEndLine,
 	type ParsedScript,
-	branchComboKey,
 	branchGroupBounds,
-	collectLoomIds,
 	copyBranchGroup,
 	cutBranchGroup,
-	freshLoomId,
-	insertBranch,
-	nextComboNumber,
 	pasteBranchGroup,
 	removeBranchFromGroup,
-	setBranchTagValue,
 } from '../fountain';
 import { getBranchClipboard, setBranchClipboard } from './branch-clipboard';
 import { pageOfLine, pageRange, pdfPages } from '../pdf';
@@ -198,7 +190,7 @@ import type LoomLoomPlugin from '../main';
 import { LocaleKey, article, t, tn } from '../i18n';
 import { entityLabel, entityPlural } from '../types';
 import { Connections, type Linking, NoteText } from './connections';
-import { attendancePcs, entityMenu, setSessionDate, toggleAttendance } from './entity-menu';
+import { EVENT_KIND_ICONS, attendancePcs, entityMenu, setSessionDate, toggleAttendance } from './entity-menu';
 
 /**
  * Entity page: a structured form over an entity's .md file, opened by every
@@ -494,6 +486,7 @@ function EntityPage({ view }: { view: EntityView }) {
 	useEffect(() => setDraftNote(null), [record?.path]);
 	const [chapterEditorMode, setChapterEditorMode] = useState<BeatTab>('write');
 	const [chapterSearchQuery, setChapterSearchQuery] = useState('');
+	const [chapterMatchIndex, setChapterMatchIndex] = useState(0);
 	/** Scrolls the tabs row into view on every click — mirrors Script-mode's
 	 *  own `clickActTab`/`scrollTabsIntoView`, even a re-click of the pane
 	 *  already active. */
@@ -705,117 +698,6 @@ function EntityPage({ view }: { view: EntityView }) {
 	 *  editor happens to be mounted at once across different open panes. */
 	const sceneScriptEditorWrapRef = useRef<HTMLDivElement | null>(null);
 	const sceneScriptPagesRef = useRef<HTMLDivElement | null>(null);
-	/** Bumped on every CM6 update where the field's own viewport/geometry
-	 *  actually changed (`FountainField`'s `onGeometryChange`) — the one
-	 *  signal `BranchOverlay` has no other way to see, since it's a plain
-	 *  React component with no access to CM6's own update stream. Passed
-	 *  down as a prop so a change re-triggers its positioning effect, same
-	 *  as `text` changing. */
-	const [sceneScriptGeometryVersion, setSceneScriptGeometryVersion] = useState(0);
-	/** The modular branch editor's still-open drafts (`BranchOverlay.tsx`) —
-	 *  co-located with the Script section's own refs above, same reasoning:
-	 *  a page is only ever showing one Scene at a time, so there's no
-	 *  cross-component coordination to do. Cleared to `[]` on record change
-	 *  via the same reset the Scene page's other per-record state already
-	 *  gets (see the effect below) — a draft's CM6 anchor lives in the OTHER
-	 *  Scene's own `FountainField` instance and would be meaningless here. */
-	const [branchDrafts, setBranchDrafts] = useState<BranchDraft[]>([]);
-	useEffect(() => {
-		setBranchDrafts([]);
-	}, [record?.path]);
-	/** The section id of a branch just created via `handleAddBranch`, still
-	 *  waiting for its own Title field to claim the one-shot "show blank,
-	 *  not the underlying `'Untitled'` placeholder" treatment — see that
-	 *  function's own doc comment. Reset alongside `branchDrafts` for the
-	 *  same reason (meaningless once the page moves to a different Scene). */
-	const [pendingBranchTitleFocusId, setPendingBranchTitleFocusId] = useState<string | null>(null);
-	useEffect(() => {
-		setPendingBranchTitleFocusId(null);
-	}, [record?.path]);
-	/** A draft field changed — updates state only, never commits; committing
-	 *  is `handleCommitBranchDraft`'s job (the draft's explicit "Create"
-	 *  button), so a branch is never written mid-keystroke. */
-	const handleBranchDraftField = (id: string, patch: Partial<BranchDraft>) => {
-		setBranchDrafts((prev) => prev.map((d) => (d.id === id ? { ...d, ...patch } : d)));
-	};
-	/** The draft's own "Create" button — the one place a `new-group` draft
-	 *  becomes a real branch. A no-op unless title/identifier/subidentifier are
-	 *  all filled (the button is disabled then too; this guards a stale click). */
-	const handleCommitBranchDraft = (id: string) => {
-		const draft = branchDrafts.find((d) => d.id === id);
-		if (!draft) return;
-		const title = draft.title.trim();
-		const ready = title !== '' && draft.identifier.trim() !== '' && draft.subidentifier.trim() !== '';
-		if (!ready || !project) return;
-		setBranchDrafts((prev) => prev.filter((d) => d.id !== id));
-		const anchorLine = sceneScriptEditorRef.current?.getDraftAnchorLine(id);
-		sceneScriptEditorRef.current?.clearDraftAnchor(id);
-		if (anchorLine === null || anchorLine === undefined) return;
-		void mutateScriptBufferAndFlush(plugin, project, (raw) => {
-			const parsed = parseFountain(raw);
-			// The draft's anchor line is relative to `sceneDraft` (the SCENE'S
-			// OWN excerpt, heading stripped) — `mutateScriptBufferAndFlush` hands
-			// `apply` the FULL script text, so the anchor has to be
-			// re-expressed as a whole-document line before `insertBranch` can
-			// use it. `sceneBodyLineOffset` (this component's own shared
-			// helper) is the exact same "how many lines does the scene's own
-			// heading/body-start occupy" math every other excerpt-relative-to-
-			// whole-document translation here uses.
-			const scene = parsed.scenes.find((s) => s.loomId === record?.sceneId);
-			if (!scene) return null;
-			const wholeDocLine = scene.line + computeSceneBodyLineOffset(sceneExcerpt ?? '') + anchorLine;
-			const numberOrOverride =
-				draft.numberOverride.trim() ||
-				String(nextComboNumber(parsed, branchComboKey(`${draft.identifier.trim()}-${draft.subidentifier.trim()}-1`)));
-			const branchValue = `${draft.identifier.trim()}-${draft.subidentifier.trim()}-${numberOrOverride}`;
-			return insertBranch(raw, { line: wholeDocLine }, { title, branchValue });
-		});
-	};
-	const handleDismissBranchDraft = (id: string) => {
-		sceneScriptEditorRef.current?.clearDraftAnchor(id);
-		setBranchDrafts((prev) => prev.filter((d) => d.id !== id));
-	};
-	const handleCreateBranchDraft = (pos: number) => {
-		const id = sceneScriptEditorRef.current?.createDraftAnchor(pos);
-		if (!id) return;
-		setBranchDrafts((prev) => [...prev, { id, title: '', identifier: '', subidentifier: '', numberOverride: '' }]);
-	};
-	/** The group's own "+" — writes a real new branch IMMEDIATELY (no draft),
-	 *  titled with a literal `'Untitled'` placeholder, then focuses its Title
-	 *  field (`pendingBranchTitleFocusId`, claimed by `BranchHeaderRowWidget`'s
-	 *  `autoFocusEmpty`, which shows the field blank until something is typed).
-	 *  A join-existing-group branch inherits identifier/subidentifier/number
-	 *  from the group, so there's nothing to fill in first.
-	 *
-	 *  **The new section's id is rolled HERE, synchronously.**
-	 *  `mutateScriptBufferAndFlush` notifies buffer subscribers before any disk
-	 *  I/O, so the Scene page can re-render and mount the new card before this
-	 *  function's `await` returns; setting the pending-focus id first means the
-	 *  widget never seeds from a `null` id and shows the literal 'Untitled'.
-	 *  `insertBranch` still re-validates the id against `parsed`. */
-	const handleAddBranch = async (groupId: string) => {
-		if (!project || !scriptParsed) return;
-		const newId = freshLoomId(collectLoomIds(scriptParsed.scenes, scriptParsed.sections, scriptParsed.pageBreaks));
-		setPendingBranchTitleFocusId(newId);
-		const ok = await mutateScriptBufferAndFlush(plugin, project, (raw) =>
-			insertBranch(raw, { afterGroupId: groupId }, { title: 'Untitled', branchValue: groupId, id: newId })
-		);
-		if (!ok) setPendingBranchTitleFocusId(null);
-	};
-	const handleRenameBranchTitle = (sectionId: string, newTitle: string) => {
-		if (!project) return;
-		void mutateScriptBufferAndFlush(plugin, project, (raw) => renameSectionTitle(raw, sectionId, newTitle));
-	};
-	const handleSetBranchCombo = (groupId: string, identifier: string, subidentifier: string, numberOrOverride: string) => {
-		if (!project) return;
-		void mutateScriptBufferAndFlush(plugin, project, (raw) =>
-			setBranchTagValue(raw, groupId, `${identifier}-${subidentifier}-${numberOrOverride}`)
-		);
-	};
-	const handleSetBranchRaw = (groupId: string, newValue: string) => {
-		if (!project) return;
-		void mutateScriptBufferAndFlush(plugin, project, (raw) => setBranchTagValue(raw, groupId, newValue));
-	};
 	/** Cuts a whole decision point, then hands the field's new body straight to
 	 *  `replaceBody` (fountain-field.tsx) once the write lands, like
 	 *  `handlePasteBranchGroupInScene` below: it's triggered from a right-click
@@ -2100,7 +1982,7 @@ function EntityPage({ view }: { view: EntityView }) {
 	/** Sets a location's region to this region (region page "Add location"). */
 	const addRegionLocation = (target: string) => {
 		void (async () => {
-			// A location just made via this field's own "+ Create new" action
+			// A location just made via this field's own "New …" action
 			// isn't indexed yet the instant `onCreated` fires — Obsidian's
 			// metadataCache re-parses a write on its own later tick, not
 			// synchronously (see `waitForMetadataSync`'s doc comment). Resolve
@@ -2175,7 +2057,7 @@ function EntityPage({ view }: { view: EntityView }) {
 				return;
 			}
 			// Same fast-path-then-wait resolve as `addDecisionPointEvent` — a
-			// Decision Point just made via this field's own "+ Create new"
+			// Decision Point just made via this field's own "New …"
 			// action isn't indexed yet the instant `onCreated` fires.
 			const dp = await resolveFresh(plugin.app, plugin.indexer, target, record.path);
 			if (!dp) return;
@@ -3644,7 +3526,7 @@ function EntityPage({ view }: { view: EntityView }) {
 			current && roleOf(current.type) === questAnchorRole ? current : null,
 			(name) => setQuestSession(key, name),
 			() => setQuestSession(key, null),
-			t('project.createEntity.pickAnchor', { anchor: questAnchorLabel }),
+			t('project.createEntity.pickAnchor', { article: article(questAnchorLabel), anchor: questAnchorLabel }),
 			questAnchorsSorted,
 			questAnchorType
 		);
@@ -4252,7 +4134,7 @@ function EntityPage({ view }: { view: EntityView }) {
 					)}
 					<div className="loom-shell-spacer" />
 					{!draft && owner.type === 'event' && kindFeatures.eventPlanning ? (
-						<Tag icon={owner.eventKind === 'locked' ? 'lock' : undefined} label={eventStatusLabel(owner.eventKind)} />
+						<Tag icon={EVENT_KIND_ICONS[owner.eventKind]} label={eventStatusLabel(owner.eventKind)} />
 					) : null}
 					{draft ? (
 						<IconButton icon="x" label={t('project.common.cancel')} onClick={() => setDraftNote(null)} />
@@ -4566,6 +4448,25 @@ function EntityPage({ view }: { view: EntityView }) {
 			onJump={jumpToChapterAnnotation}
 		/>
 	);
+	const chapterSpans = findAnnotationSpans(chapterExcerpt ?? '');
+	const chapterMatches = scriptSearchMatches(
+		chapterExcerpt ?? '',
+		chapterSpans,
+		bookAnnotations.scriptNotes,
+		chapterSearchQuery
+	);
+	const gotoChapterMatch = (index: number) => {
+		if (chapterMatches.length === 0) return;
+		const next = (index + chapterMatches.length) % chapterMatches.length;
+		setChapterMatchIndex(next);
+		const m = chapterMatches[next];
+		if (m.kind === 'text') {
+			chapterEditorRef.current?.showHit({ from: m.offset, to: m.offset + chapterSearchQuery.length });
+			return;
+		}
+		const span = chapterSpans.find((s) => s.id === m.id);
+		if (span) chapterEditorRef.current?.showHit({ from: span.contentFrom, to: span.contentTo });
+	};
 	const chapterEditor = () => (
 		<>
 			<div className="loom-writer-tabs" ref={chapterTabsRef}>
@@ -4576,7 +4477,23 @@ function EntityPage({ view }: { view: EntityView }) {
 					lit={tutLit('beatWrite') === ''}
 				/>
 				<WriterPanelToggles open={panel} onToggle={setPanel} nav={false} />
-				{pageSearch(t('view.entity.script.searchThisChapter'), chapterSearchQuery, setChapterSearchQuery)}
+				<SearchNav
+					placeholder={t('view.entity.script.searchThisChapter')}
+					query={chapterSearchQuery}
+					onQuery={(q) => {
+						setChapterSearchQuery(q);
+						setChapterMatchIndex(0);
+						chapterEditorRef.current?.showHit(null);
+					}}
+					onEnter={(e) => {
+						e.preventDefault();
+						gotoChapterMatch(e.shiftKey ? chapterMatchIndex - 1 : chapterMatchIndex + 1);
+					}}
+					matchCount={chapterMatches.length}
+					onPrev={() => gotoChapterMatch(chapterMatchIndex - 1)}
+					onNext={() => gotoChapterMatch(chapterMatchIndex + 1)}
+				/>
+				<MatchStat query={chapterSearchQuery} count={chapterMatches.length} index={chapterMatchIndex} />
 			</div>
 			{tutCue('beatWrite', t('tutorial.chapterWrite'))}
 			{chapterExcerpt === null ? (
@@ -4610,6 +4527,7 @@ function EntityPage({ view }: { view: EntityView }) {
 					<div className="loom-book-page">
 						<MarkdownField
 							{...linking}
+							ref={chapterEditorRef}
 							value={chapterExcerpt}
 							readOnly
 							plainLinks
@@ -4946,7 +4864,7 @@ function EntityPage({ view }: { view: EntityView }) {
 				setOpenComment(null);
 				setHighlightedAnnotationId(null);
 				if (sceneMode === 'write') {
-					sceneScriptEditorRef.current?.selectRange(m.offset, m.offset + sceneScriptQuery.length);
+					sceneScriptEditorRef.current?.showHit({ from: m.offset, to: m.offset + sceneScriptQuery.length });
 				} else {
 					// Pages mode has no offset-to-page mapping to scroll by (this
 					// excerpt isn't laid out against the whole document) — the
@@ -4974,7 +4892,7 @@ function EntityPage({ view }: { view: EntityView }) {
 			if (!span) return;
 			setHighlightedAnnotationId(m.kind === 'altOption' ? m.id : null);
 			if (sceneMode === 'write') {
-				sceneScriptEditorRef.current?.selectRange(span.contentFrom, span.contentFrom);
+				sceneScriptEditorRef.current?.showHit({ from: span.contentFrom, to: span.contentTo });
 				if (m.kind === 'comment') {
 					window.requestAnimationFrame(() => {
 						const icon = sceneScriptEditorWrapRef.current?.querySelector(
@@ -5107,6 +5025,7 @@ function EntityPage({ view }: { view: EntityView }) {
 								onQuery={(q) => {
 									setSceneScriptQuery(q);
 									setSceneScriptMatchIndex(0);
+									sceneScriptEditorRef.current?.showHit(null);
 								}}
 								onEnter={(e) => {
 									e.preventDefault();
@@ -5171,32 +5090,14 @@ function EntityPage({ view }: { view: EntityView }) {
 							onCycleAlt={handleCycleAlt}
 							onOpenAltMenu={handleOpenAltMenu}
 							highlightedAnnotationId={highlightedAnnotationId}
-							onGeometryChange={() => setSceneScriptGeometryVersion((v) => v + 1)}
-							onCreateBranch={handleCreateBranchDraft}
+							script={scriptParsed}
 							onPasteBranchGroup={handlePasteBranchGroupInScene}
 							branchClipboardAvailable={getBranchClipboard() !== null}
 							onCutBranchGroup={handleCutBranchGroupInScene}
 							onCopyBranchGroup={handleCopyBranchGroupInScene}
 							embeddedBranchCards
 							escapeOverflowForTooltips
-							onRenameBranchTitle={handleRenameBranchTitle}
-							onSetBranchCombo={handleSetBranchCombo}
-							onSetBranchRaw={handleSetBranchRaw}
 							onDeleteBranch={handleDeleteBranchInScene}
-							onAddBranch={(groupId) => void handleAddBranch(groupId)}
-							pendingTitleFocusId={pendingBranchTitleFocusId}
-							onTitleFocusConsumed={() => setPendingBranchTitleFocusId(null)}
-						/>
-						<BranchOverlay
-							app={plugin.app}
-							fieldRef={sceneScriptEditorRef}
-							wrapRef={sceneScriptEditorWrapRef}
-							text={sceneDraft}
-							geometryVersion={sceneScriptGeometryVersion}
-							drafts={branchDrafts}
-							onDraftField={handleBranchDraftField}
-							onDismissDraft={handleDismissBranchDraft}
-							onCreateDraft={handleCommitBranchDraft}
 						/>
 					</div>
 				) : sceneMode === 'pages' ? (
@@ -5421,6 +5322,7 @@ function EntityPage({ view }: { view: EntityView }) {
 							quiet
 							icon={beatAct ? 'arrow-right-left' : undefined}
 							placeholder={t(beatAct ? 'view.entity.scene.moveToAnother' : 'project.createEntity.pickAnchor', {
+								article: article(anchorLabel),
 								anchor: anchorLabel,
 							})}
 							options={plugin.indexer

@@ -86,12 +86,16 @@ export function newNoteEntry(session: string, extra: Record<string, unknown> = {
 	return { session, text: '', seq: Date.now(), ...extra };
 }
 
-/** Adds `link` to the `key` list of an event's FIRST session note, creating
+/** Adds `links` to the `key` list of an event's FIRST session note, creating
  *  a session-less note when it has none yet. */
-export function involveInFirstNote(fm: Record<string, unknown>, key: 'involved' | 'places', link: string): void {
+export function involveInFirstNote(
+	fm: Record<string, unknown>,
+	key: 'involved' | 'places' | 'group',
+	...links: string[]
+): void {
 	editLoomList(fm, FM.sessionNotes, (arr) => {
 		if (arr.length === 0) {
-			arr.push(newNoteEntry('', { [key]: [link] }));
+			arr.push(newNoteEntry('', { [key]: links }));
 			return;
 		}
 		const first = arr[0];
@@ -99,7 +103,7 @@ export function involveInFirstNote(fm: Record<string, unknown>, key: 'involved' 
 			typeof first === 'object' && first !== null
 				? { ...(first as Record<string, unknown>) }
 				: { session: '', text: typeof first === 'string' ? first : '' };
-		note[key] = [...(Array.isArray(note[key]) ? (note[key] as unknown[]) : []), link];
+		note[key] = [...(Array.isArray(note[key]) ? (note[key] as unknown[]) : []), ...links];
 		arr[0] = note;
 	});
 }

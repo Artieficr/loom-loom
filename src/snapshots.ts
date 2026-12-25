@@ -1,7 +1,7 @@
 import { App, Modal, Notice, Setting, TFile, Vault, normalizePath } from 'obsidian';
 import type LoomLoomPlugin from './main';
 import type { ProjectDef } from './indexer';
-import { ConfirmModal, ensureFolder } from './project';
+import { ConfirmModal, ensureFolder, trash } from './project';
 import { findScriptFile, flushScriptBufferNow } from './views/script-buffer';
 import { t, tn } from './i18n';
 
@@ -186,7 +186,7 @@ export async function restoreSnapshot(
 		for (const file of liveTextFiles(app, project)) {
 			if (wanted.has(file.path)) continue;
 			try {
-				await app.fileManager.trashFile(file);
+				await trash(app, file);
 			} catch (e) {
 				console.error(`Loom Loom: restore could not trash ${file.path}`, e);
 				failed++;

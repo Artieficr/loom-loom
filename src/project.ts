@@ -8,6 +8,7 @@ import {
 	Modal,
 	Notice,
 	Setting,
+	TAbstractFile,
 	ToggleComponent,
 	TextAreaComponent,
 	TextComponent,
@@ -130,6 +131,17 @@ import type LoomLoomPlugin from './main';
  *  way in. */
 function projectSubfolders(kind: ProjectKind, writerMode: WriterMode = DEFAULT_WRITER_MODE): string[] {
 	return ['Entities', ...typesFor(kind, writerMode).map((t) => ENTITY_META[t].folder), TIMELINES_FOLDER];
+}
+
+/** Moves a note or a folder to the trash, the way Obsidian's own "Deleted files"
+ *  setting asks. A drive without a system trash refuses without an error and
+ *  leaves the file where it is; the vault's own .trash folder takes it then, so
+ *  what was cleaned up around it (links, script text) never outlives it. */
+export async function trash(app: App, file: TAbstractFile): Promise<void> {
+	await app.fileManager.trashFile(file);
+	if (!(await app.vault.adapter.exists(file.path))) return;
+	await app.vault.adapter.trashLocal(file.path);
+	new Notice(t('project.movedToVaultTrash', { name: file.name }));
 }
 
 export async function ensureFolder(app: App, path: string): Promise<void> {
@@ -617,7 +629,7 @@ export async function deleteEntityNote(
 	await purgeEntityReferences(plugin, record.path, record.project);
 	plugin.deletePromptPause++;
 	try {
-		await plugin.app.fileManager.trashFile(file);
+		await trash(plugin.app, file);
 	} finally {
 		plugin.deletePromptPause--;
 	}
@@ -1191,7 +1203,7 @@ export class AddToHoldersModal extends Modal {
 							});
 						},
 					}).open(),
-				t('project.createEntity.createNewAction', { label: entityLabel(this.holderType) })
+				newEntityTitle(this.holderType)
 			);
 		});
 		chips = this.contentEl.createDiv({ cls: 'loom-modal-chips' });
@@ -1337,7 +1349,7 @@ export class RecordSuggestModal extends FuzzySuggestModal<EntityRecord> {
 	}
 }
 
-/** Sentinel path for the synthetic "+ Create new …" row `RecordInputSuggest`
+/** Sentinel path for the synthetic "New …" row `RecordInputSuggest`
  *  can prepend to its own suggestion list — never a real file, so nothing
  *  else needs to recognize it except `selectSuggestion` itself below. */
 const CREATE_NEW_SUGGESTION = 'loom:create-new-suggestion';
@@ -1357,7 +1369,7 @@ class RecordInputSuggest extends AbstractInputSuggest<EntityRecord> {
 		/** Multi-pick inputs (involved, givers) clear after each pick; a single-
 		 *  value field (the searchable Name) keeps the pick's text instead. */
 		private clearOnPick = true,
-		/** When set, a "+ Create new …" row always leads the suggestion list —
+		/** When set, a "New …" row always leads the suggestion list —
 		 *  every selectable search should expose a way to create what it's
 		 *  missing, not just show empty when nothing matches yet. A function
 		 *  (rather than a plain string) so a field whose target TYPE can
@@ -1386,7 +1398,8 @@ class RecordInputSuggest extends AbstractInputSuggest<EntityRecord> {
 	renderSuggestion(r: EntityRecord, el: HTMLElement): void {
 		if (r.path === CREATE_NEW_SUGGESTION) {
 			el.addClass('loom-suggest-create-new');
-			el.setText(this.createLabelText());
+			setIcon(el.createSpan({ cls: 'loom-icon' }), 'plus');
+			el.appendText(this.createLabelText());
 			return;
 		}
 		el.setText(this.label(r));
@@ -1509,14 +1522,6 @@ async function editBookFile(
 	});
 }
 
-/** Sentinel path for the "+ New act" pinned entry in the Scene creation
- *  modal's act picker — never a real file, same trick as the virtual
- *  Group faction (`PC_GROUP_VALUE`). */
-const NEW_ACT_SENTINEL = 'loom:new-act';
-function newActStub(projectRoot: string): EntityRecord {
-	return { ...pcGroupStub(projectRoot), path: NEW_ACT_SENTINEL, name: t('project.newActStub'), type: 'act' };
-}
-
 /** Writes a newly-created Scene/Act/Chapter's Notes as the note's raw body. */
 async function writeNotesBody(plugin: LoomLoomPlugin, file: TFile, notes: string): Promise<void> {
 	const trimmed = notes.trim();
@@ -1608,7 +1613,7 @@ export interface CreateEntityOptions {
 	 *  e.g. the location whose page spawned the event. */
 	defaultPlace?: string;
 	/** Events only: names pre-added as the starting note's virtual-Group
-	 *  snapshot — the Group page's "+ Create new event". */
+	 *  snapshot — the Group page's "New event". */
 	defaultGroup?: string[];
 	/** Prefills the Name field (e.g. "+ Create …" from a [[link completion). */
 	initialName?: string;
@@ -1631,7 +1636,7 @@ export interface CreateEntityOptions {
 	notes?: string;
 }
 
-/** A `SearchableSelect` "+ Create new <type>" action opening `CreateEntityModal`;
+/** A `SearchableSelect` "New <type>" action opening `CreateEntityModal`;
  *  `undefined` (no action) without a project. */
 export function createAction(
 	plugin: LoomLoomPlugin,
@@ -1641,7 +1646,7 @@ export function createAction(
 ): { label: string; onPick: (typed?: string) => void; named: boolean } | undefined {
 	if (!project) return undefined;
 	return {
-		label: t('project.createEntity.createNewAction', { label: entityLabel(type) }),
+		label: newEntityTitle(type),
 		// What was typed in the search becomes the name, except where a date or a
 		// scene heading stands for one.
 		named: type !== 'session' && type !== 'scene',
@@ -1747,7 +1752,7 @@ export class CreateEntityModal extends Modal {
 	}
 
 	/**
-	 * A "+ Create new …" pick inside this modal opens a NESTED CreateEntityModal
+	 * A "New …" pick inside this modal opens a NESTED CreateEntityModal
 	 * and needs the new file back as an `EntityRecord` (for its chip) as soon
 	 * as it closes — but metadataCache re-parses a just-written file on a later
 	 * tick (see `waitForMetadataSync`). Falls back to a minimal stand-in
@@ -1781,7 +1786,7 @@ export class CreateEntityModal extends Modal {
 		}
 	}
 
-	/** A picker input whose "+ Create new" opens a nested modal and picks the
+	/** A picker input whose "New …" opens a nested modal and picks the
 	 *  created record once it's indexed. */
 	private singlePickInput(
 		el: HTMLElement,
@@ -1805,12 +1810,12 @@ export class CreateEntityModal extends Modal {
 						void this.resolveAfterCreate(f, type).then(pick);
 					},
 				}).open(),
-			t('project.createEntity.createNewAction', { label: entityLabel(type) })
+			newEntityTitle(type)
 		);
 	}
 
 	/** A multi-pick field: a search whose picks collect into `this.fields[key]`
-	 *  as ✕ chips. `create` runs the "+ Create new" flow and hands it
+	 *  as ✕ chips. `create` runs the "New …" flow and hands it
 	 *  `addCreated`, which waits for the new note to index so its chip shows its
 	 *  name and colour. `onPick` returning true means it handled the pick itself;
 	 *  `leadingChips` draws chips ahead of the list's own. Returns the chip
@@ -1864,7 +1869,7 @@ export class CreateEntityModal extends Modal {
 		o.decorate?.(setting);
 		const chips = this.contentEl.createDiv({ cls: 'loom-modal-chips' });
 		refresh();
-		// A note created from "+ Create new" can land in the index after its chip
+		// A note created from "New …" can land in the index after its chip
 		// was drawn — redraw then, so the chip shows its name and colour.
 		this.indexRefs.push(this.plugin.indexer.events.on('changed', refresh));
 		return refresh;
@@ -1920,7 +1925,7 @@ export class CreateEntityModal extends Modal {
 							});
 						},
 					}).open(),
-				t('project.createEntity.createNewAction', { label: entityLabel(type) })
+				newEntityTitle(type)
 			);
 		};
 		const render = () => {
@@ -2084,7 +2089,7 @@ export class CreateEntityModal extends Modal {
 				placeholder: t('project.createEntity.addQuestGiver'),
 				candidates: () => characters.filter((c) => !(this.fields.questGivers ?? []).includes(linkTargetOf(c))),
 				label: (r) => r.name,
-				createLabel: t('project.createEntity.createNewAction', { label: entityLabel('character') }),
+				createLabel: newEntityTitle('character'),
 				create: (addCreated) =>
 					new CreateEntityModal(this.plugin, 'character', this.project, {
 						onCreated: (f) => addCreated(f, 'character'),
@@ -2111,7 +2116,7 @@ export class CreateEntityModal extends Modal {
 					this.singlePickInput(
 						receivedEl,
 						writer
-							? t('project.createEntity.pickAnchor', { anchor: receivedLabel })
+							? t('project.createEntity.pickAnchor', { article: article(receivedLabel), anchor: receivedLabel })
 							: t('project.createEntity.pickSession'),
 						() => sessions,
 						(r) => recordLabel(r, this.project),
@@ -2131,7 +2136,7 @@ export class CreateEntityModal extends Modal {
 			const reward = new Setting(this.contentEl)
 				.setName(t('project.createEntity.reward'))
 				.addTextArea((text) =>
-					text.setPlaceholder(t('common.notSpecified')).onChange((v) => (this.fields.reward = v.trim()))
+					text.setPlaceholder(t('view.entity.quests.rewardPlaceholder')).onChange((v) => (this.fields.reward = v.trim()))
 				);
 			reward.setClass('loom-modal-wide');
 			this.notesField((v) => (this.fields.notes = v));
@@ -2180,9 +2185,10 @@ export class CreateEntityModal extends Modal {
 					} else {
 						this.singlePickInput(
 							sessionEl,
-							this.anchorRequired()
-								? t('project.createEntity.pickAnchor', { anchor: entityLabel(anchorType).toLowerCase() })
-								: t('common.notSpecified'),
+							t('project.createEntity.pickAnchor', {
+								article: article(entityLabel(anchorType)),
+								anchor: entityLabel(anchorType).toLowerCase(),
+							}),
 							() => sessions,
 							(r) => recordLabel(r, this.project),
 							anchorType,
@@ -2282,11 +2288,11 @@ export class CreateEntityModal extends Modal {
 					.sort(mainLocationFirst);
 			this.multiPick({
 				key: 'places',
-				name: entityPlural('location'),
-				placeholder: t('project.createEntity.locationEllipsis'),
+				name: t('view.entity.events.where'),
+				placeholder: t('view.entity.common.addPlacePlaceholder'),
 				candidates: placeCandidates,
 				label: (r) => locationLabel(r, this.plugin),
-				createLabel: t('project.createEntity.createNewAction', { label: entityLabel('location') }),
+				createLabel: newEntityTitle('location'),
 				create: (addCreated) =>
 					new CreateEntityModal(this.plugin, 'location', this.project, {
 						onCreated: (f) => addCreated(f, 'location'),
@@ -2360,7 +2366,7 @@ export class CreateEntityModal extends Modal {
 				} else {
 					this.singlePickInput(
 						regionEl,
-						t('project.createEntity.notSpecifiedParens'),
+						t('view.list.pickRegion'),
 						() => regions,
 						(r) => r.name,
 						'region',
@@ -2431,7 +2437,7 @@ export class CreateEntityModal extends Modal {
 				} else {
 					this.singlePickInput(
 						dpEl,
-						t('project.createEntity.notSpecifiedParens'),
+						t('view.entity.event.pickDecisionPointPlaceholder'),
 						() => decisionPoints,
 						(r) => r.name,
 						'decisionPoint',
@@ -2984,17 +2990,22 @@ export class CreateEntityModal extends Modal {
 			}
 			const input = el.createEl('input', {
 				type: 'text',
-				attr: { placeholder: t('project.createEntity.pickAnchor', { anchor: entityLabel('act').toLowerCase() }) },
+				attr: {
+					placeholder: t('project.createEntity.pickAnchor', {
+						article: article(entityLabel('act')),
+						anchor: entityLabel('act').toLowerCase(),
+					}),
+				},
 			});
 			new RecordInputSuggest(
 				this.app,
 				input,
-				() => [newActStub(this.project.root), ...acts],
-				(r) => {
-					if (r.path !== NEW_ACT_SENTINEL) pick(r);
-					else new CreateEntityModal(this.plugin, 'act', this.project, { onActCreated: pick }).open();
-				},
-				(r) => r.name
+				() => acts,
+				pick,
+				(r) => r.name,
+				true,
+				() => new CreateEntityModal(this.plugin, 'act', this.project, { onActCreated: pick }).open(),
+				newEntityTitle('act')
 			);
 		};
 		draw();

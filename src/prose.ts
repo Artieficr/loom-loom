@@ -70,8 +70,11 @@ export interface ParsedBook {
 	pageBreaks: ParsedPageBreak[];
 }
 
-/** Parses a whole `.loomprose` file. A `##` line is checked before a bare
- *  `#` one, since it also matches `startsWith('#')`. */
+/** `# ` starts an act and `## ` a chapter. Deeper headings and `#tags` belong to
+ *  the text, as the field shows them. */
+const HEADING_RE = /^(##?)(?:\s|$)/;
+
+/** Parses a whole `.loomprose` file. */
 export function parseBook(text: string): ParsedBook {
 	const lines = text.split(/\r?\n/);
 	const acts: ParsedAct[] = [];
@@ -80,22 +83,19 @@ export function parseBook(text: string): ParsedBook {
 	let currentActId: string | null = null;
 	for (let i = 0; i < lines.length; i++) {
 		const line = lines[i].trim();
-		if (line.startsWith('##')) {
-			chapters.push({
-				title: line.slice(2).replace(LOOM_ID_RE_G, '').trim(),
-				loomId: readLoomId(line),
-				line: i,
-				actId: currentActId,
-			});
-		} else if (line.startsWith('#')) {
-			const id = readLoomId(line);
-			acts.push({ title: line.slice(1).replace(LOOM_ID_RE_G, '').trim(), loomId: id, line: i });
-			currentActId = id;
+		const heading = HEADING_RE.exec(line)?.[1];
+		if (heading !== undefined) {
+			const title = line.slice(heading.length).replace(LOOM_ID_RE_G, '').trim();
+			const loomId = readLoomId(line);
+			if (heading === '##') chapters.push({ title, loomId, line: i, actId: currentActId });
+			else {
+				acts.push({ title, loomId, line: i });
+				currentActId = loomId;
+			}
 		} else if (PAGE_BREAK_RE.test(line.replace(LOOM_ID_RE_G, '').trim())) {
 			let j = i + 1;
 			while (j < lines.length && lines[j].trim() === '') j++;
-			const next = j < lines.length ? lines[j].trim() : '';
-			const isBoundary = j >= lines.length || (next.startsWith('#') && !next.startsWith('##'));
+			const isBoundary = j >= lines.length || HEADING_RE.exec(lines[j].trim())?.[1] === '#';
 			if (isBoundary) pageBreaks.push({ line: i, loomId: readLoomId(lines[i]) });
 		}
 	}

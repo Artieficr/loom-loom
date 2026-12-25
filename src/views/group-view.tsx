@@ -17,8 +17,8 @@ import {
 } from '../types';
 import { groupNameOf, serializeProjectConfig } from '../calendar';
 import { projectRoleType, projectTypes, roleOf, isInvolvableType } from '../project-kind';
-import { setLoomKey, writeFmAt } from '../fm';
-import { CreateEntityModal, createAction } from '../project';
+import { involveInFirstNote, setLoomKey, writeFmAt } from '../fm';
+import { createAction } from '../project';
 import { article, shortMonthNames, t } from '../i18n';
 import { entityMenu } from './entity-menu';
 import { LoomReactView } from './react-view';
@@ -468,18 +468,30 @@ function GroupPage({ view, projectRoot }: { view: GroupView; projectRoot: string
 								count={entries.length}
 								action={
 									<>
-										<AddButton
-											label={t('view.list.addBeatTitle', {
-												article: article(entityLabel(beatType)),
-												beat: entityLabel(beatType).toLowerCase(),
-											})}
-											onClick={() =>
-												new CreateEntityModal(plugin, beatType, project, {
+										{/* Nobody to put on it while the party is empty. */}
+										{aliveActive.length > 0 ? (
+											<SearchableSelect
+												quiet
+												placeholder={`${t('view.list.addBeatTitle', {
+													article: article(entityLabel(beatType)),
+													beat: entityLabel(beatType).toLowerCase(),
+												})}…`}
+												options={plugin.indexer
+													.getAll(beatType, project.root)
+													.filter((ev) => !allEntries.some((e) => e.owner.path === ev.path))
+													.sort((a, b) => a.name.localeCompare(b.name))
+													.map((ev) => ({ value: ev.path, label: ev.name }))}
+												onPick={(path) =>
+													void writeFmAt(plugin.app, path, (fm) =>
+														involveInFirstNote(fm, 'group', ...aliveActive.map((c) => `[[${linkTargetOf(c)}]]`))
+													)
+												}
+												action={createAction(plugin, beatType, project, {
 													defaultGroup: aliveActive.map((c) => linkTargetOf(c)),
 													onCreated: () => undefined,
-												}).open()
-											}
-										/>
+												})}
+											/>
+										) : null}
 										{allEntries.length > 0 ? (
 											<>
 												<IconButton

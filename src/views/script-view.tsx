@@ -459,7 +459,8 @@ export function scriptSearchMatches(
 	}
 	const posOf = (m: ScriptSearchMatch) =>
 		m.kind === 'text' ? m.offset : (spans.find((sp) => sp.id === m.id)?.from ?? Infinity);
-	return matches.sort((a, b) => posOf(a) - posOf(b));
+	// The notes are the whole project's: only those on this text count.
+	return matches.filter((m) => posOf(m) < Infinity).sort((a, b) => posOf(a) - posOf(b));
 }
 
 /** A scene's display name: the heading without its INT./EXT. prefix. */

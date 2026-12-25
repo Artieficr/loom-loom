@@ -39,7 +39,7 @@ export type TimelineMode = 'told' | 'world';
 /** "Not placed" panel state, remembered across re-mounts within the session.
  *  Until it's opened or closed by hand, it's out while something waits in it. */
 let unplacedOpen: boolean | null = null;
-let unplacedWidth = 170;
+let unplacedWidth = 200;
 const UNPLACED_MIN = 120;
 const UNPLACED_MAX = 400;
 

@@ -154,7 +154,7 @@ export function entityMenu(
 		item(addBeatTitle, ENTITY_META[beatType].icon, () =>
 			pick(
 				beatType,
-				t('view.list.pickBeat', { beat: beatLabel }),
+				t('view.list.pickBeat', { article: article(beatLabel), beat: beatLabel }),
 				(ev) => !(r.type === 'location' ? plugin.indexer.happensAt(ev, r.path) : plugin.indexer.involves(ev, r.path)),
 				(ev) =>
 					void write(ev, (fm) =>
@@ -181,7 +181,7 @@ export function entityMenu(
 					.getAll(anchorType, project.root)
 					.sort((a, b) => (b.date?.sortKey ?? 0) - (a.date?.sortKey ?? 0)),
 				(ses) => append(r, FM.sessionNotes, newNoteEntry(`[[${linkTargetOf(ses)}]]`)),
-				t('view.list.pickAnchor', { anchor: anchorLabel }),
+				t('view.list.pickAnchor', { article: article(anchorLabel), anchor: anchorLabel }),
 				(x) => recordPickLabel(plugin, project, x)
 			).open()
 		);

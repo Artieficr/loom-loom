@@ -34,8 +34,7 @@ body.loom-text-large {
 /* ---- design kit ----
 
    The looks of the parts in src/views/ui.tsx, of the chips and of the search
-   fields. docs/UI-PATTERNS.md says which part is for what. Anything new starts
-   from these; a rule elsewhere only places them.
+   fields. Anything new starts from these; a rule elsewhere only places them.
 
    Text comes in five sizes and controls in two heights, all of them following
    the Text size setting. They're absolute, so a chip is the same chip inside a
@@ -531,6 +530,8 @@ button.loom-fold {
 }
 
 .loom-combo-menu .loom-combo-action {
+	--icon-size: 1.1em;
+	gap: 0.4em;
 	color: var(--text-accent);
 }
 
@@ -547,8 +548,12 @@ button.loom-fold {
 	font-size: var(--loom-text-s);
 }
 
-/* The "+ Create new …" entry of Obsidian's own suggestion lists. */
+/* The same entry in Obsidian's own suggestion lists. */
 .loom-suggest-create-new {
+	--icon-size: 1.1em;
+	display: flex;
+	align-items: center;
+	gap: 0.4em;
 	color: var(--text-accent);
 }
 
@@ -1129,8 +1134,15 @@ button.loom-rail-btn[aria-current]::before {
 	border-bottom: 1px solid var(--background-modifier-border);
 }
 
-.loom-toolbar {
+/* What doesn't fit goes to a second row, at the end what stands last is at. */
+.loom-toolbar,
+.loom-writer-tabs {
 	flex-wrap: wrap;
+}
+
+.loom-toolbar,
+.loom-writer-tabs:has(> .loom-shell-spacer) {
+	justify-content: flex-end;
 }
 
 .loom-shell-title {
@@ -1492,7 +1504,7 @@ button.loom-rail-btn[aria-current]::before {
 }
 
 /* Above a list, on a line of its own. */
-.loom-section > .loom-search {
+.loom-sec > .loom-search {
 	flex: none;
 }
 
@@ -1597,6 +1609,10 @@ button.loom-rail-btn[aria-current]::before {
 	white-space: nowrap;
 }
 
+.loom-row-desc:empty {
+	display: none;
+}
+
 .loom-row > .loom-more {
 	width: var(--loom-button);
 }
@@ -1616,6 +1632,10 @@ button.loom-rail-btn[aria-current]::before {
 		grid-column: 1 / -1;
 		flex-wrap: wrap;
 		padding-left: calc(var(--loom-text) * 1.4 + var(--size-2-2));
+	}
+
+	.loom-row-chips {
+		flex-wrap: wrap;
 	}
 
 	/* In line with the name, which stands at the edge when nothing here folds. */
@@ -2226,9 +2246,11 @@ button.loom-drawer-toggle:hover {
 .loom-drawer-tools {
 	display: flex;
 	flex: 1;
+	flex-wrap: wrap;
 	align-items: center;
-	gap: var(--size-4-2);
+	gap: var(--size-2-2) var(--size-4-2);
 	min-width: 0;
+	padding: var(--size-4-1) 0;
 	cursor: default;
 }
 
@@ -2560,16 +2582,11 @@ button.loom-drawer-toggle:hover {
 	min-width: 0;
 }
 
+/* How two notes are connected goes to a line of its own rather than cut the name. */
 .loom-sidepanel-row {
+	flex-wrap: wrap;
 	justify-content: flex-start;
-}
-
-.loom-sidepanel-row > .loom-none {
-	flex: 0 1 auto;
-	min-width: 4em;
-	overflow: hidden;
-	text-overflow: ellipsis;
-	white-space: nowrap;
+	row-gap: 0;
 }
 
 .loom-sidepanel .loom-group {
@@ -3231,7 +3248,7 @@ button.loom-conn-toggle {
 }
 
 .loom-md-mark {
-	background: var(--text-highlight-bg);
+	background: var(--highlight-background, var(--text-highlight-bg));
 }
 
 /* Matches the .loom-md-field .cm-line padding reset in specificity — without
@@ -3984,8 +4001,7 @@ button.loom-month {
 	pointer-events: none;
 }
 
-/* Horizontal context-menu panels (zone + global). */
-/* Horizontal context menus — anchored at the cursor, floating just above it. */
+/* A zone's or label's bar: anchored at the cursor, floating just above it. */
 .loom-map-menu {
 	position: absolute;
 	z-index: 30;
@@ -4271,11 +4287,6 @@ button.loom-map-grip:hover {
 	pointer-events: none;
 }
 
-.loom-map-palette-row input[type='range'] {
-	width: 96px;
-}
-
-/* Embedded Obsidian SliderComponent (matches the settings-tab sliders). */
 /* The whole element IS the color: a wide horizontal rectangle filled edge-to-edge
    with the picked color — no visible frame/padding around an inner swatch. */
 .loom-view .loom-map-color {
@@ -4602,12 +4613,17 @@ button.loom-map-grip:hover {
 	pointer-events: none;
 }
 
-/* The canvas colour: the native colour field lies unseen over its icon. */
+/* The canvas colour: a label sized like the buttons beside it, with the native
+   colour field lying unseen over its icon. */
 .loom-map-bg {
+	--icon-size: calc(var(--loom-text) * 1.05);
 	position: relative;
 	display: flex;
 	align-items: center;
 	justify-content: center;
+	width: var(--loom-button);
+	height: var(--loom-button);
+	padding: 0;
 }
 
 .loom-map-bg:focus-within:has(:focus-visible) {
@@ -4956,7 +4972,6 @@ button.loom-map-elements-row {
    added to it or which page is showing. */
 .loom-writer-tabs {
 	display: flex;
-	flex-wrap: wrap;
 	align-items: center;
 	gap: var(--size-2-3) var(--size-4-2);
 	min-width: 0;
@@ -5019,7 +5034,6 @@ button.loom-map-elements-row {
 .loom-script-nav-sticky {
 	position: sticky;
 	top: 0;
-	/* Above the cards of a scene's branches (`.loom-branch-window`). */
 	z-index: 6;
 	width: 100%;
 	height: 0;
@@ -5289,6 +5303,22 @@ button.loom-map-elements-row {
 	user-select: none;
 }
 
+/* A loose card keeps room for its "⋯", also while it's typed or carried, so its
+   lines never break anew. */
+.loom-idea:not(.loom-idea-beat) {
+	padding-right: calc(var(--loom-button) + var(--size-2-2));
+}
+
+.loom-idea:not(.loom-idea-carried) {
+	position: relative;
+}
+
+.loom-idea > .loom-more {
+	position: absolute;
+	top: var(--size-2-2);
+	right: var(--size-2-2);
+}
+
 .loom-idea:hover {
 	border-color: var(--background-modifier-border-hover);
 }
@@ -5336,7 +5366,7 @@ button.loom-map-elements-row {
 	width: 100%;
 	height: auto;
 	min-height: 0;
-	padding: var(--size-4-2) var(--size-4-3);
+	padding: var(--size-4-2) calc(var(--loom-button) + var(--size-2-2)) var(--size-4-2) var(--size-4-3);
 	border: 1px solid var(--interactive-accent);
 	border-radius: var(--radius-m);
 	background: var(--background-primary);
@@ -5357,7 +5387,8 @@ button.loom-map-elements-row {
 
 /* --- the script's editor (fountain-field.tsx) --- */
 
-/* Reads as a sheet of paper whatever the theme, like the printed pages. */
+/* Black on white, and the other way round in a dark theme (`.theme-dark` below).
+   Only the printed pages are white paper in every theme. */
 .loom-fountain-field,
 .loom-fountain-field .cm-editor {
 	height: 100%;
@@ -5366,6 +5397,12 @@ button.loom-map-elements-row {
 .loom-fountain-field .cm-editor {
 	background: #fff;
 	color: #000;
+}
+
+/* The caret shows where typing goes; CodeMirror adds a dotted line around the
+   whole text on top of that. */
+.loom-fountain-field .cm-editor.cm-focused {
+	outline: none;
 }
 
 /* What the right-click menu can't do here, dimmer than Obsidian dims it: some
@@ -5393,7 +5430,6 @@ button.loom-map-elements-row {
 .loom-fountain-field .cm-line.loom-fountain-scene-heading {
 	font-weight: 700;
 	text-transform: uppercase;
-	color: var(--text-normal);
 	/* Never a margin on a line: CodeMirror measures lines without it, and every
 	   click further down would land a bit lower than it should. */
 	padding-top: 1em;
@@ -5426,12 +5462,11 @@ button.loom-map-elements-row {
 
 .loom-fountain-field .cm-line.loom-fountain-section {
 	font-weight: 700;
-	color: var(--text-normal);
 }
 
 .loom-fountain-field .cm-line.loom-fountain-synopsis {
 	font-style: italic;
-	color: var(--text-faint);
+	color: var(--text-muted);
 }
 
 .loom-fountain-field .cm-line.loom-fountain-centered {
@@ -5445,7 +5480,7 @@ button.loom-map-elements-row {
 }
 
 .loom-fountain-field .cm-line.loom-fountain-page-break {
-	color: var(--text-faint);
+	color: var(--text-muted);
 	letter-spacing: 0.1em;
 }
 
@@ -5511,16 +5546,6 @@ body.loom-follow-theme-color .loom-fountain-field .loom-fountain-italic {
 	color: var(--loom-measured-italic, var(--text-accent));
 }
 body.loom-follow-theme-color .loom-fountain-field .loom-fountain-underline {
-	color: var(--text-accent);
-}
-
-body.loom-follow-theme-color .loom-view .loom-screenplay strong {
-	color: var(--loom-measured-bold, var(--text-accent));
-}
-body.loom-follow-theme-color .loom-view .loom-screenplay em {
-	color: var(--loom-measured-italic, var(--text-accent));
-}
-body.loom-follow-theme-color .loom-view .loom-screenplay u {
 	color: var(--text-accent);
 }
 
@@ -5682,6 +5707,32 @@ body.loom-follow-theme-color .loom-setting-color-preview u {
 	margin-top: 1.5em;
 }
 
+/* The same colors in every theme, for all that a theme (or "Use the theme's text
+   colors") paints in a text field. */
+.loom-book-page .loom-md-field {
+	--bold-color: currentColor;
+	--italic-color: currentColor;
+	--blockquote-color: currentColor;
+	--blockquote-border-color: #999;
+	--background-secondary: transparent;
+	--background-modifier-border: #ccc;
+	--hr-color: #999;
+	--list-marker-color: currentColor;
+	--checklist-done-color: #6b6b6b;
+	--checkbox-border-color: #6b6b6b;
+	--checkbox-color: #6b6b6b;
+	--checkbox-marker-color: #fff;
+	--text-muted: currentColor;
+	--text-accent: currentColor;
+	--highlight-background: #ffe58a;
+	--loom-measured-h1: currentColor;
+	--loom-measured-h2: currentColor;
+	--loom-measured-h3: currentColor;
+	--loom-measured-h4: currentColor;
+	--loom-measured-bold: currentColor;
+	--loom-measured-italic: currentColor;
+}
+
 /* A chapter reads as running text, not as a field. */
 .loom-view .loom-book-page .loom-md-field .cm-editor {
 	background: transparent;
@@ -5711,8 +5762,13 @@ body.loom-follow-theme-color .loom-setting-color-preview u {
 	color: inherit;
 }
 
-/* Plain, whatever colour the theme gives bold and italics; `loom-follow-theme-color`
-   above brings that back. */
+/* The one a search is at, in the dark Write field too. */
+.loom-view .loom-found {
+	background: #ffc14d;
+	color: #121314;
+}
+
+/* Black, whatever color the theme gives bold and italics. */
 .loom-view .loom-screenplay strong,
 .loom-view .loom-screenplay em,
 .loom-view .loom-screenplay u {
@@ -6064,35 +6120,33 @@ button.loom-paper-btn.is-active {
 	background-color: color-mix(in srgb, var(--interactive-accent) 15%, transparent);
 }
 
-/* The ends of a commented passage, to drag. They float over the editor: inside
-   its text they'd break where a click lands. Below dialogs. */
-.loom-fountain-annotation-handle,
-.loom-md-annotation-handle {
-	position: fixed;
-	display: none;
-	width: 4px;
-	background: var(--interactive-accent);
-	opacity: 0.35;
+/* The ends of the comment the cursor is in, to drag: a line with a knob, like
+   the ends of a selection on a touchscreen. */
+.loom-comment-handle {
+	box-sizing: border-box;
+	width: 10px;
+	margin-inline-start: -5px;
+	background: linear-gradient(var(--interactive-accent), var(--interactive-accent)) center / 2px 100% no-repeat;
 	cursor: ew-resize;
 	touch-action: none;
-	pointer-events: auto;
-	z-index: var(--layer-popover);
 }
 
-.loom-fountain-annotation-handle:hover,
-.loom-md-annotation-handle:hover {
-	opacity: 1;
-}
-
-/* Where a dragged end would land. */
-.loom-fountain-annotation-drag-preview,
-.loom-md-annotation-drag-preview {
-	position: fixed;
-	display: none;
-	width: 2px;
+.loom-comment-handle::before {
+	content: '';
+	position: absolute;
+	left: 1px;
+	width: 8px;
+	height: 8px;
+	border-radius: 50%;
 	background: var(--interactive-accent);
-	pointer-events: none;
-	z-index: var(--layer-popover);
+}
+
+.loom-comment-handle.is-start::before {
+	top: -6px;
+}
+
+.loom-comment-handle.is-end::before {
+	bottom: -6px;
 }
 
 /* A comment's card, drawn on the body (annotation-popover.tsx). */
@@ -6188,46 +6242,43 @@ button.loom-paper-btn.is-active {
 
 /* --- the branches of a choice --- */
 
-/* A branch not written yet (branch-overlay.tsx): a card over the text with its
-   title, the parts of its id and a Create button. Written branches are real
-   text with rows drawn over it, further down. */
-
-/* The part of the editor that shows: what the cards are cut off by. Clicks
-   beside a card go through to the text. It hangs on `document.body`, outside
-   the page, so the page's text size is set again here. */
-.loom-branch-window {
-	position: fixed;
-	overflow: hidden;
-	pointer-events: none;
-	z-index: 5;
-	font-size: var(--loom-text);
-}
-
-/* Moved by script on every scroll (`applyTrackTransform`), so the cards keep
-   their place in the text without waiting for a render. */
-.loom-branch-track {
-	position: absolute;
-	top: 0;
-	left: 0;
-	width: 100%;
-}
-
-/* While the wheel turns, it goes through the cards to the text behind them. */
-.loom-branch-track.loom-branch-passthrough .loom-branch-card {
-	pointer-events: none;
-}
-
+/* A branch not written yet (branch-card.ts): it stands in the text and has the
+   same rows as a written one, in a dashed frame. Its frame stands outside the
+   column like theirs, so its rows keep the text's margin. The empty line below
+   it is padding: CodeMirror measures it without its margins. */
 .loom-branch-card {
+	position: relative;
+	padding: var(--size-2-3) 0 calc(var(--size-2-3) + 1lh);
+	white-space: normal;
+}
+
+.loom-branch-card::before {
+	content: '';
 	position: absolute;
-	pointer-events: auto;
-	box-sizing: border-box;
-	display: flex;
-	flex-direction: column;
-	gap: var(--size-2-3);
-	padding: var(--size-4-3) var(--size-2-3) var(--size-2-3);
+	inset: 0 -1em 1lh;
 	border: 1px dashed var(--text-accent);
-	border-radius: var(--radius-m);
-	background: var(--background-primary);
+	border-radius: 10px;
+	pointer-events: none;
+}
+
+.loom-branch-card-foot {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: flex-end;
+	gap: var(--size-2-2) var(--size-4-3);
+	padding: var(--size-2-2) 0;
+	font-family: var(--font-interface);
+}
+
+.loom-branch-card-foot > .loom-none {
+	flex: 1 1 14em;
+	color: #6b6b6b;
+	font-size: var(--loom-text-s);
+}
+
+.theme-dark .loom-branch-card-foot > .loom-none {
+	color: #9a9d9e;
 }
 
 .loom-branch-label-row {
@@ -6284,7 +6335,7 @@ body.loom-follow-theme-color .loom-branch-title-preview-bold {
 }
 
 .loom-branch-combo-sep {
-	color: var(--text-faint);
+	color: var(--text-muted);
 	font-family: var(--font-monospace);
 }
 
@@ -6311,25 +6362,17 @@ body.loom-follow-theme-color .loom-branch-title-preview-bold {
 	border-color: var(--background-modifier-border-focus) !important;
 }
 
-/* Every branch after the first shows the shared id for reading only. */
+/* Every branch after the first shows the shared id for reading only: greyer, but
+   still there to read, which Obsidian's own dimming would undo. */
 .loom-branch-input:disabled {
-	color: #757575 !important;
+	opacity: 1 !important;
+	color: #6b6b6b !important;
 	background: #f2f2f2 !important;
 	cursor: default;
 }
 
 .loom-branch-title-input {
 	font-weight: var(--font-semibold);
-}
-
-.loom-branch-draft-actions {
-	display: flex;
-	justify-content: flex-end;
-}
-
-.loom-branch-create-btn:disabled {
-	opacity: 0.5;
-	cursor: not-allowed;
 }
 
 /* A written branch: rows drawn over its real lines (fountain-field.tsx). They
@@ -6359,7 +6402,7 @@ body.loom-follow-theme-color .loom-branch-title-preview-bold {
 .loom-fountain-branch-body-line::before {
 	content: '';
 	position: absolute;
-	inset: 0 -0.7em;
+	inset: 0 -1em;
 	border: 0 solid var(--text-accent);
 	pointer-events: none;
 }
@@ -6438,7 +6481,7 @@ body.loom-follow-theme-color .loom-branch-title-preview-bold {
 
 .theme-dark .loom-branch-input:disabled {
 	background: #1c1d1e !important;
-	color: #77797a !important;
+	color: #9a9d9e !important;
 }
 
 .theme-dark .loom-fountain-branch-header-row .loom-branch-label-synopsis,
@@ -6456,8 +6499,7 @@ body.loom-follow-theme-color .loom-branch-title-preview-bold {
 }
 
 /* Room below for the upper half of the "+" on the row's lower edge. */
-.loom-fountain-branch-gather-row,
-.loom-fountain-branch-add-row {
+.loom-fountain-branch-gather-row {
 	position: relative;
 	padding: var(--size-2-2) 0 18px 0;
 }

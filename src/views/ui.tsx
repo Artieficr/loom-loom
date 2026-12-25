@@ -12,8 +12,11 @@ import {
 import { t } from '../i18n';
 
 /**
- * The plugin's building blocks. docs/UI-PATTERNS.md says which one is for what;
- * their styles are the "design kit" block at the top of styles.css.
+ * The plugin's building blocks; their styles are the "design kit" block at the
+ * top of styles.css. A note's name is a NameLink where it heads a row or a card
+ * and an EntityChip (common.tsx) among other facts. A fact that can't be clicked
+ * is a Tag, a choice of one is Tabs, on or off is a Toggle, adding is an
+ * AddButton, and what else can be done is behind a MoreButton.
  *
  * Quiet buttons carry Obsidian's own `clickable-icon` class: its button skin
  * (and every theme's) is `button:not(.clickable-icon)`, so nothing has to be

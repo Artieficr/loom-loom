@@ -1,4 +1,4 @@
-import { EditorSelection, EditorState, StateEffect, StateField } from '@codemirror/state';
+import { EditorSelection, EditorState, TransactionSpec } from '@codemirror/state';
 import {
 	Decoration,
 	DecorationSet,
@@ -27,6 +27,7 @@ import { t } from '../i18n';
 import {
 	ElementType,
 	ParsedScript,
+	applyBranchLabels,
 	branchGroupAtLine,
 	branchGroupBounds,
 	branchLabelEndLine,
@@ -34,25 +35,34 @@ import {
 	findAnnotationSpans,
 	findEntityLinks,
 	findOrphanPairs,
+	insertBranch,
 	isCapitals,
+	nextComboNumber,
 	parseFountain,
 	parseSceneHeading,
 	promoteTypedBranch,
 	readLoomId,
+	renameSectionTitle,
 	scenePrefixOf,
+	setBranchTagValue,
 } from '../fountain';
 import { AltTextEntry, CommentEntry } from './script-notes';
 import { CLICK_TO_OPEN_ATTRS, EntityType, entityLabel } from '../types';
 import {
 	annotationSpanDecorations,
+	changesTo,
+	commentHandles,
+	hiddenMarks,
 	insertMarkerPair,
 	makeAnnotationGutter,
-	makeAnnotationHandlesOverlay,
 	partiallyOverlaps,
+	protectHidden,
 	refreshAnnotations,
 	scrollWithinEditor,
-	syncHandlesOnPageScroll,
+	searchHit,
+	showHit,
 } from './annotation-cm6';
+import { branchCards, goToBranchText, hiddenRows, openBranchCard } from './branch-card';
 import { LinkSuggestEntry, buildLinkSuggestExtension } from './link-suggest-cm6';
 
 /**
@@ -212,6 +222,8 @@ export interface FountainFieldHandle {
 	 *  view's search jumps to a match with, instead of a raw textarea's
 	 *  `setSelectionRange`/`scrollTop`. */
 	selectRange: (from: number, to: number) => void;
+	/** Marks what a search found and brings it in sight; `null` takes the mark away. */
+	showHit: (hit: { from: number; to: number } | null) => void;
 	focus: () => void;
 	/** The CURRENT live document text, read straight from the `EditorView`
 	 *  rather than through React's own `text`/`value` state — for a caller
@@ -258,361 +270,206 @@ export interface FountainFieldHandle {
 	 *  trip would go through `sceneScriptText`, which strips trailing
 	 *  whitespace and so erases the blank landing line before it can be used. */
 	replaceBody: (newValue: string, cursorLine: number) => void;
-	/** The live `EditorView`, or `null` before the field has mounted — the
-	 *  narrow escape hatch `BranchOverlay` (branch-overlay.tsx) needs to
-	 *  position its own real-DOM cards over this field's content and dispatch
-	 *  its own transactions into it. Deliberately a plain getter, not a
-	 *  ready/destroyed callback pair: a caller with its own deferred
-	 *  scheduling loop (mirroring `AnnotationHandlesOverlay`'s own, below)
-	 *  just re-reads this on its next scheduled tick if it's momentarily
-	 *  null, the same way every OTHER method here already re-reads
-	 *  `viewRef.current` fresh rather than trusting a cached reference. */
-	getView: () => EditorView | null;
-	/** Registers a new `new-group` branch draft's insertion point at the
-	 *  document position `pos` (a character offset, from the right-click that
-	 *  opened it) and returns a fresh id for it — `branch-overlay.tsx`'s own
-	 *  `BranchDraft.id`. The position is tracked live inside this editor's own
-	 *  `draftAnchors` `StateField`, remapped through every subsequent edit
-	 *  (`tr.changes.mapPos`) so it survives concurrent typing elsewhere in the
-	 *  document while the draft sits open — unlike a plain stored line number,
-	 *  which would silently go stale the moment a line above it is added or
-	 *  removed. A `new-branch` draft (joining an EXISTING decision point) has
-	 *  no need for this: its position is always "wherever that group's own
-	 *  `= gather` line (or last branch) currently is," freshly re-derived from
-	 *  `branchGroupBounds` on every read. */
-	createDraftAnchor: (pos: number) => string;
-	/** The draft's CURRENT 0-based line — re-read from the live, remapped
-	 *  position on every call, never cached — or `null` if the field hasn't
-	 *  mounted or the anchor was already cleared. */
-	getDraftAnchorLine: (id: string) => number | null;
-	/** Drops a draft's tracked anchor once it transitions to a real branch (no
-	 *  longer needed — the branch's own `[[loom:<id>]]` marker takes over) or
-	 *  is abandoned (blurred empty, explicitly dismissed) — nothing else was
-	 *  ever written to the document for a still-open draft, so there's no
-	 *  further cleanup needed beyond forgetting the tracked position itself. */
-	clearDraftAnchor: (id: string) => void;
 }
 
-/** `new-group` branch-draft anchor tracking (`FountainFieldHandle`'s own
- *  `createDraftAnchor`/`getDraftAnchorLine`/`clearDraftAnchor`) — a small
- *  `Map<draftId, characterOffset>` kept as ordinary CM6 document state so it
- *  rides along `tr.changes.mapPos` on every transaction, CM6's own idiom for
- *  keeping a position valid across concurrent edits (the same mechanism CM6
- *  itself uses internally for cursors/marks) — the one thing a plain React
- *  ref holding a raw line number could never do safely. */
-const setDraftAnchor = StateEffect.define<{ id: string; pos: number }>();
-const clearDraftAnchorEffect = StateEffect.define<string>();
-const draftAnchors = StateField.define<Map<string, number>>({
-	create: () => new Map(),
-	update(value, tr) {
-		let next = value;
-		if (tr.docChanged && next.size > 0) {
-			next = new Map(Array.from(next, ([id, pos]) => [id, tr.changes.mapPos(pos)]));
-		}
-		for (const effect of tr.effects) {
-			if (effect.is(setDraftAnchor)) {
-				next = new Map(next);
-				next.set(effect.value.id, effect.value.pos);
-			} else if (effect.is(clearDraftAnchorEffect)) {
-				if (next.has(effect.value)) {
-					next = new Map(next);
-					next.delete(effect.value);
-				}
-			}
-		}
-		return next;
-	},
-});
-
 /**
- * Embedded branch cards: every branch group renders its own chrome DIRECTLY
- * over its own real text — no second copy, no overlay. Every sibling in a
- * group renders simultaneously, stacked in document order. Only the raw
- * `###`/`= branch:`/`>**Title**<`/`= gather` syntax becomes display-only
- * chrome; a branch's PROSE BODY stays real, always-editable text, so native
- * cut/copy/paste on it just works. Only single-line, non-block decorations
- * are used (`Decoration.replace`/`.widget` without `block: true`, the trick
- * `markdown-field.tsx`'s `HrWidget`/`BulletWidget` use) — CM6 only accepts
- * block decorations from a `StateField`, never a `ViewPlugin`.
- *
- * Every widget class below is constructed inside `pushBranchGroupDecorations`
- * (in the component body, closing over the same refs every other decoration
- * pass reads), so each widget's constructor already carries its callback.
- * `eq()` compares only COMMITTED values, so a rebuild triggered by something
- * unrelated (typing elsewhere, a search match) reuses the same `<input>` DOM
- * node and its uncommitted text survives.
+ * The rows of written branches (`embeddedBranchCards`). The text stays the
+ * script's own: only a branch's `###`, `= branch:` and `>**Title**<` lines and
+ * the choice's `= gather` are drawn over, each by a row of fields inside its
+ * line, and `protectHidden` keeps the cursor out of them. What's written in a
+ * branch is ordinary text. `eq` compares what's in the script, so a row that
+ * didn't change keeps its element, with whatever is being typed in it.
  */
-class BranchHeaderRowWidget extends WidgetType {
+interface BranchActions {
+	rename: (sectionId: string, title: string) => void;
+	setName: (groupId: string, value: string) => void;
+	remove: (sectionId: string) => void;
+	add: (groupId: string) => void;
+	/** Puts the cursor in the branch's text. */
+	write: (sectionId: string) => void;
+}
+
+/** A row over a line of the text. CM6 puts it among the line's letters, where a
+ *  block would split the line and add empty height around itself, so it's an
+ *  inline box as wide as the line (styles.css). */
+function branchRow(cls: string, display: 'inline-flex' | 'inline-block'): HTMLElement {
+	const row = createDiv({ cls: `${cls} loom-fountain-branch-row-${display}` });
+	row.contentEditable = 'false';
+	return row;
+}
+
+/** A field in a branch's row: it changes the script when it's left. Enter leaves
+ *  it for the branch's text, Escape too, without what was typed. */
+function branchField(
+	parent: HTMLElement,
+	value: string,
+	opts: { cls?: string; placeholder?: string; commit: () => void; done: () => void }
+): HTMLInputElement {
+	const input = parent.createEl('input', {
+		type: 'text',
+		cls: `loom-branch-input ${opts.cls ?? ''}`,
+		placeholder: opts.placeholder,
+		attr: { value },
+	});
+	input.addEventListener('blur', opts.commit);
+	input.addEventListener('keydown', (event) => {
+		if (event.key !== 'Enter' && event.key !== 'Escape') return;
+		event.preventDefault();
+		event.stopPropagation();
+		if (event.key === 'Escape') input.value = value;
+		opts.done();
+	});
+	return input;
+}
+
+abstract class BranchRowWidget extends WidgetType {
+	ignoreEvent(): boolean {
+		return true;
+	}
+}
+
+class BranchTitleRow extends BranchRowWidget {
 	constructor(
 		readonly sectionId: string,
 		readonly title: string,
-		readonly autoFocusEmpty: boolean,
-		readonly onCommitTitle: ((sectionId: string, title: string) => void) | undefined,
-		readonly onDelete: ((sectionId: string) => void) | undefined,
-		readonly onFocusConsumed: (() => void) | undefined
+		readonly actions: BranchActions
 	) {
 		super();
 	}
-	eq(other: BranchHeaderRowWidget): boolean {
-		return other.sectionId === this.sectionId && other.title === this.title && other.autoFocusEmpty === this.autoFocusEmpty;
+	eq(other: BranchTitleRow): boolean {
+		return other.sectionId === this.sectionId && other.title === this.title;
 	}
 	toDOM(view: EditorView): HTMLElement {
-		const row = view.dom.doc.body.createDiv({ cls: 'loom-fountain-branch-header-row loom-branch-label-row' });
-		row.detach();
-		fixWidgetRowDisplay(row, 'inline-flex');
-		row.contentEditable = 'false';
+		const row = branchRow('loom-fountain-branch-header-row loom-branch-label-row', 'inline-flex');
 		row.createSpan({ cls: 'loom-branch-label loom-branch-label-section', text: '###' });
-		const input = row.createEl('input', { cls: 'loom-branch-input loom-branch-title-input' });
-		input.type = 'text';
-		input.placeholder = t('view.script.branch.titlePlaceholder');
-		input.value = this.autoFocusEmpty ? '' : this.title;
+		const input = branchField(row, this.title, {
+			cls: 'loom-branch-title-input',
+			placeholder: t('view.script.branch.titlePlaceholder'),
+			commit: () => {
+				const title = input.value.trim();
+				if (title !== '' && title !== this.title) this.actions.rename(this.sectionId, title);
+				else input.value = this.title;
+			},
+			done: () => this.actions.write(this.sectionId),
+		});
+		input.dataset.loomBranch = this.sectionId;
+		// The printed title below follows while it's typed.
 		input.addEventListener('input', () => {
-			// Live-updates the sibling `>**Title**<` preview widget, if it's
-			// currently mounted — a nice-to-have carried over from the overlay's
-			// own `liveTitleOverrides`, not load-bearing (the preview still
-			// catches up to the real title on the NEXT commit either way).
-			for (const el of Array.from(view.dom.querySelectorAll<HTMLElement>('[data-loom-branch-preview-for]'))) {
-				if (el.dataset.loomBranchPreviewFor !== this.sectionId) continue;
-				const bold = el.querySelector<HTMLElement>('.loom-branch-title-preview-bold');
-				if (bold) bold.textContent = `**${input.value}**`;
-			}
+			const printed = Array.from(view.dom.querySelectorAll<HTMLElement>('[data-loom-branch-preview-for]')).find(
+				(el) => el.dataset.loomBranchPreviewFor === this.sectionId
+			);
+			printed?.querySelector('.loom-branch-title-preview-bold')?.setText(`**${input.value}**`);
 		});
-		input.addEventListener('blur', () => {
-			const trimmed = input.value.trim();
-			if (trimmed !== '' && trimmed !== this.title) this.onCommitTitle?.(this.sectionId, trimmed);
-			else input.value = this.title;
-		});
-		input.addEventListener('keydown', (e) => {
-			if (e.key === 'Enter') input.blur();
-		});
-		if (this.autoFocusEmpty) {
-			// Deferred a tick — avoids focusing/dispatching React state
-			// (`onFocusConsumed`) synchronously from inside CM6's own
-			// decoration-building pass.
-			window.setTimeout(() => {
-				input.focus();
-				this.onFocusConsumed?.();
-			}, 0);
-		}
-		const del = row.createEl('button', { cls: 'clickable-icon loom-paper-btn loom-danger' });
-		del.type = 'button';
-		del.setAttr('aria-label', t('view.script.branch.deleteBranchAria'));
-		setIcon(del, 'trash-2');
-		del.addEventListener('click', () => this.onDelete?.(this.sectionId));
+		const remove = row.createEl('button', { cls: 'clickable-icon loom-paper-btn loom-danger', attr: { type: 'button' } });
+		remove.setAttr('aria-label', t('view.script.branch.deleteBranchAria'));
+		setIcon(remove, 'trash-2');
+		remove.addEventListener('click', () => this.actions.remove(this.sectionId));
 		return row;
-	}
-	ignoreEvent(): boolean {
-		return true;
 	}
 }
 
-/** Branch 1's own decomposed Identifier/Subidentifier/Number(-or-override)
- *  fields, editable — every OTHER sibling in the group renders the identical
- *  row DISABLED, mirroring branch 1's current value (a real `= branch: <id>`
- *  line sits under every branch in the group, all carrying the identical
- *  text, which is what groups them; showing it there too keeps the chrome a
- *  faithful mirror of the document, while edits are only ever accepted
- *  through branch 1's own live copy). Falls back to ONE plain raw field
- *  (editable only on branch 1 too) for a legacy value that doesn't decompose
- *  into 3 dash-separated segments.
- *
- *  **`autoFocusSelect`** — the group was just born via the typed
- *  `### Title` + `= branch:` auto-detect trigger (`promoteTypedBranch`,
- *  fountain.ts), so its combo carries a placeholder value nobody actually
- *  chose yet. Unlike `BranchHeaderRowWidget`'s `autoFocusEmpty` (which
- *  BLANKS the field, since "Untitled" would otherwise read as real typed
- *  content), the Identifier field here shows its real placeholder text
- *  `.select()`ed instead — a plain, standard "type to replace" affordance:
- *  there's no ambiguity to mask, since a freshly-generated combo like
- *  `ID-SUB-01` already reads unmistakably as a placeholder, not something
- *  the user could mistake for their own input. */
-class BranchComboRowWidget extends WidgetType {
+/** The name all branches of a choice share, in three fields, or in one if it
+ *  isn't made of three parts. It's changed at the first branch, the others only
+ *  show it: each has its own `= branch:` line with the same text. */
+class BranchNameRow extends BranchRowWidget {
 	constructor(
+		readonly sectionId: string,
 		readonly groupId: string,
 		readonly isFirst: boolean,
-		readonly onCommitCombo:
-			| ((groupId: string, identifier: string, subidentifier: string, numberOrOverride: string) => void)
-			| undefined,
-		readonly onCommitRaw: ((groupId: string, value: string) => void) | undefined,
-		readonly autoFocusSelect: boolean = false,
-		readonly onFocusConsumed: (() => void) | undefined = undefined
+		readonly actions: BranchActions
 	) {
 		super();
 	}
-	eq(other: BranchComboRowWidget): boolean {
-		return (
-			other.groupId === this.groupId && other.isFirst === this.isFirst && other.autoFocusSelect === this.autoFocusSelect
-		);
+	eq(other: BranchNameRow): boolean {
+		return other.sectionId === this.sectionId && other.groupId === this.groupId && other.isFirst === this.isFirst;
 	}
-	toDOM(view: EditorView): HTMLElement {
-		const row = view.dom.doc.body.createDiv({ cls: 'loom-fountain-branch-header-row loom-branch-label-row' });
-		row.detach();
-		fixWidgetRowDisplay(row, 'inline-flex');
-		row.contentEditable = 'false';
+	toDOM(): HTMLElement {
+		const row = branchRow('loom-fountain-branch-header-row loom-branch-label-row', 'inline-flex');
 		row.createSpan({ cls: 'loom-branch-label loom-branch-label-synopsis', text: '= branch:' });
-		const decomposed = decomposeBranchValue(this.groupId);
-		if (!decomposed) {
-			const input = row.createEl('input', { cls: 'loom-branch-input loom-branch-raw-input' });
-			input.type = 'text';
-			input.value = this.groupId;
-			input.disabled = !this.isFirst;
-			if (this.isFirst) {
-				input.addEventListener('blur', () => {
-					const trimmed = input.value.trim();
-					if (trimmed !== '' && trimmed !== this.groupId) this.onCommitRaw?.(this.groupId, trimmed);
-					else input.value = this.groupId;
-				});
-				input.addEventListener('keydown', (e) => {
-					if (e.key === 'Enter') input.blur();
-				});
-			}
-			return row;
-		}
-		const comboRow = row.createDiv({ cls: 'loom-branch-combo-row' });
-		const mkField = (value: string, placeholder: string, extraClass?: string) => {
-			const inp = comboRow.createEl('input', {
-				cls: extraClass ? `loom-branch-input ${extraClass}` : 'loom-branch-input',
-			});
-			inp.type = 'text';
-			inp.placeholder = placeholder;
-			inp.value = value;
-			inp.disabled = !this.isFirst;
-			return inp;
+		const combo = row.createDiv({ cls: 'loom-branch-combo-row' });
+		const named = decomposeBranchValue(this.groupId);
+		const parts: [value: string, placeholder?: string][] = named
+			? [
+					[named.identifier, t('view.script.branch.identifierPlaceholder')],
+					[named.subidentifier, t('view.script.branch.subidentifierPlaceholder')],
+					[named.number, t('view.script.branch.numberPlaceholder')],
+				]
+			: [[this.groupId]];
+		const commit = () => {
+			const wanted = inputs.map((input, i) => input.value.trim() || parts[i][0]).join('-');
+			if (wanted !== this.groupId) this.actions.setName(this.groupId, wanted);
+			else inputs.forEach((input, i) => (input.value = parts[i][0]));
 		};
-		const idInput = mkField(decomposed.identifier, t('view.script.branch.identifierPlaceholder'));
-		comboRow.createSpan({ cls: 'loom-branch-combo-sep', text: '-' });
-		const subInput = mkField(decomposed.subidentifier, t('view.script.branch.subidentifierPlaceholder'));
-		comboRow.createSpan({ cls: 'loom-branch-combo-sep', text: '-' });
-		const numInput = mkField(decomposed.number, t('view.script.branch.numberPlaceholder'), 'loom-branch-number-input');
-		if (this.isFirst && this.autoFocusSelect) {
-			// Deferred a tick — same reasoning as `BranchHeaderRowWidget`'s own
-			// `autoFocusEmpty`: avoids focusing synchronously from inside CM6's
-			// own decoration-building pass.
-			window.setTimeout(() => {
-				idInput.focus();
-				idInput.select();
-				this.onFocusConsumed?.();
-			}, 0);
-		}
-		if (this.isFirst) {
-			const commit = () => {
-				const i = idInput.value.trim() || decomposed.identifier;
-				const s = subInput.value.trim() || decomposed.subidentifier;
-				const n = numInput.value.trim() || decomposed.number;
-				if (i !== decomposed.identifier || s !== decomposed.subidentifier || n !== decomposed.number) {
-					this.onCommitCombo?.(this.groupId, i, s, n);
-				}
-			};
-			for (const inp of [idInput, subInput, numInput]) {
-				inp.addEventListener('blur', commit);
-				inp.addEventListener('keydown', (e) => {
-					if (e.key === 'Enter') inp.blur();
-				});
-			}
-		}
+		const inputs = parts.map(([value, placeholder], i) => {
+			if (i > 0) combo.createSpan({ cls: 'loom-branch-combo-sep', text: '-' });
+			const input = branchField(combo, value, { placeholder, commit, done: () => this.actions.write(this.sectionId) });
+			input.disabled = !this.isFirst;
+			return input;
+		});
 		return row;
-	}
-	ignoreEvent(): boolean {
-		return true;
 	}
 }
 
-/** The printed `>**Title**<` marker `applyBranchLabels` (fountain.ts) writes
- *  into the document right under a branch's own `= branch:` line — display
- *  only, never itself edited (renaming the Title field above updates it,
- *  live via `BranchHeaderRowWidget`'s own `input` listener, and for real on
- *  the next commit). `data-loom-branch-preview-for` is what that listener
- *  targets. */
-class BranchTitlePreviewWidget extends WidgetType {
+/** The `>**Title**<` line that prints: shown only, it follows the title field. */
+class BranchPrintedTitle extends BranchRowWidget {
 	constructor(
 		readonly sectionId: string,
 		readonly title: string
 	) {
 		super();
 	}
-	eq(other: BranchTitlePreviewWidget): boolean {
+	eq(other: BranchPrintedTitle): boolean {
 		return other.sectionId === this.sectionId && other.title === this.title;
 	}
-	toDOM(view: EditorView): HTMLElement {
-		const row = view.dom.doc.body.createDiv({ cls: 'loom-branch-title-preview' });
-		row.detach();
-		fixWidgetRowDisplay(row, 'inline-block');
-		row.contentEditable = 'false';
-		row.setAttr('data-loom-branch-preview-for', this.sectionId);
-		row.createSpan({ text: '>' });
+	toDOM(): HTMLElement {
+		const row = branchRow('loom-branch-title-preview', 'inline-block');
+		row.dataset.loomBranchPreviewFor = this.sectionId;
+		row.appendText('>');
 		row.createSpan({ cls: 'loom-branch-title-preview-bold', text: `**${this.title}**` });
-		row.createSpan({ text: '<' });
+		row.appendText('<');
 		return row;
-	}
-	ignoreEvent(): boolean {
-		return true;
 	}
 }
 
-/** `= gather` — display only, always present once a group has one (every
- *  group created through the app gets one from the moment it's born,
- *  `insertBranch`'s own doc comment) — carries the group's own "+" (add
- *  another branch) button, sitting right after it, still inside the outer
- *  box. */
-class BranchGatherRowWidget extends WidgetType {
+/** The end of a choice, with the button for one more branch: over its
+ *  `= gather` line, or after its last line in a script that has none. */
+class BranchEndRow extends BranchRowWidget {
 	constructor(
 		readonly groupId: string,
-		readonly onAdd: ((groupId: string) => void) | undefined
+		readonly gather: boolean,
+		readonly actions: BranchActions
 	) {
 		super();
 	}
-	eq(other: BranchGatherRowWidget): boolean {
-		return other.groupId === this.groupId;
+	eq(other: BranchEndRow): boolean {
+		return other.groupId === this.groupId && other.gather === this.gather;
 	}
-	toDOM(view: EditorView): HTMLElement {
-		const row = view.dom.doc.body.createDiv({ cls: 'loom-fountain-branch-gather-row' });
-		row.detach();
-		fixWidgetRowDisplay(row, 'inline-block');
-		row.contentEditable = 'false';
-		row.createSpan({ cls: 'loom-branch-gather-label', text: '= gather' });
-		const btn = row.createEl('button', { cls: 'clickable-icon loom-fountain-branch-add-btn' });
-		btn.type = 'button';
-		setIcon(btn, 'plus');
-		btn.setAttr('aria-label', t('view.script.branch.addBranchAria'));
-		btn.addEventListener('click', () => this.onAdd?.(this.groupId));
+	toDOM(): HTMLElement {
+		const row = branchRow('loom-fountain-branch-gather-row', 'inline-block');
+		if (this.gather) row.createSpan({ cls: 'loom-branch-gather-label', text: '= gather' });
+		const add = row.createEl('button', { cls: 'clickable-icon loom-fountain-branch-add-btn', attr: { type: 'button' } });
+		add.setAttr('aria-label', t('view.script.branch.addBranchAria'));
+		setIcon(add, 'plus');
+		add.addEventListener('click', () => this.actions.add(this.groupId));
 		return row;
-	}
-	ignoreEvent(): boolean {
-		return true;
 	}
 }
 
-/** The group's own "+" for the rare case it has NO `= gather` line to attach
- *  to (a hand-typed/imported script — every group created through the app
- *  always has one) — a plain, non-replacing widget appended right after the
- *  last branch's own last line, `display: block` so it still lands on its
- *  own visual row within that line (same technique `HrWidget`/`BulletWidget`
- *  use in markdown-field.tsx). */
-class BranchAddRowWidget extends WidgetType {
-	constructor(
-		readonly groupId: string,
-		readonly onAdd: ((groupId: string) => void) | undefined
-	) {
-		super();
-	}
-	eq(other: BranchAddRowWidget): boolean {
-		return other.groupId === this.groupId;
-	}
-	toDOM(view: EditorView): HTMLElement {
-		const row = view.dom.doc.body.createDiv({ cls: 'loom-fountain-branch-add-row' });
-		row.detach();
-		fixWidgetRowDisplay(row, 'inline-block');
-		row.contentEditable = 'false';
-		const btn = row.createEl('button', { cls: 'clickable-icon loom-fountain-branch-add-btn' });
-		btn.type = 'button';
-		setIcon(btn, 'plus');
-		btn.setAttr('aria-label', t('view.script.branch.addBranchAria'));
-		btn.addEventListener('click', () => this.onAdd?.(this.groupId));
-		return row;
-	}
-	ignoreEvent(): boolean {
-		return true;
-	}
+/** Changes the text while a field in one of its rows may have the focus: a row
+ *  that's drawn anew takes over its focus, cursor and unsaved text. */
+function changeUnderFields(view: EditorView, change: TransactionSpec): void {
+	const controls = () => Array.from(view.contentDOM.querySelectorAll<HTMLElement>('input, button'));
+	const focused = () => controls().find((el) => el === view.dom.doc.activeElement);
+	const before = focused();
+	const index = before ? controls().indexOf(before) : -1;
+	const typed = before?.instanceOf(HTMLInputElement) ? before : null;
+	view.dispatch(change);
+	const after = controls()[index];
+	if (!after || focused() === after) return;
+	after.focus();
+	if (!typed || !after.instanceOf(HTMLInputElement)) return;
+	if (typed.value !== typed.defaultValue) after.value = typed.value;
+	after.setSelectionRange(typed.selectionStart, typed.selectionEnd);
 }
 
 /** Applies `baseClass` (plus `-first`/`-last` boundary modifiers) as a line
@@ -635,22 +492,6 @@ function pushBoxLines(
 		if (ln === toLine - 1 || ln === docLines - 1) cls += ` ${baseClass}-last`;
 		entries.push({ from: docLine.from, to: docLine.from, deco: Decoration.line({ class: cls }) });
 	}
-}
-
-/**
- * Every branch-card widget's ROOT element needs this. CM6 puts an invisible
- * `cm-widgetBuffer` on each side of a non-block `Decoration.replace` widget,
- * which makes the widget root sit in an inline formatting context; a
- * block/flex root there makes the browser split the line around it and adds
- * phantom spacing (measured at over double the row's own height).
- * `inline-flex`/`inline-block` + `width: 100%` avoids it. Applied as a class
- * with `!important` (styles.css `.loom-fountain-branch-row-inline-flex`/
- * `-inline-block`) — the values are static (the lint rule reserves
- * `setCssProps` for dynamic ones), and `!important` wins over whichever
- * reused row class the element also carries.
- */
-function fixWidgetRowDisplay(row: HTMLElement, display: 'inline-flex' | 'inline-block'): void {
-	row.addClass(display === 'inline-flex' ? 'loom-fountain-branch-row-inline-flex' : 'loom-fountain-branch-row-inline-block');
 }
 
 /** Hovering a suggestion shows the same highlight as picking it with the
@@ -684,20 +525,13 @@ export const FountainField = forwardRef(function FountainField(
 		highlightedAnnotationId,
 		ambientSuggestDismissMs,
 		ambientExcludeEntityName,
-		onGeometryChange,
-		onCreateBranch,
+		script,
 		onPasteBranchGroup,
 		branchClipboardAvailable,
 		onCutBranchGroup,
 		onCopyBranchGroup,
 		embeddedBranchCards = false,
-		onRenameBranchTitle,
-		onSetBranchCombo,
-		onSetBranchRaw,
 		onDeleteBranch,
-		onAddBranch,
-		pendingTitleFocusId,
-		onTitleFocusConsumed,
 		showAnnotationGutter = true,
 		escapeOverflowForTooltips = false,
 	}: {
@@ -770,17 +604,9 @@ export const FountainField = forwardRef(function FountainField(
 		 *  Character/Faction/Location/Item's own embedded Script section;
 		 *  the main Script view (no single "current entity") leaves it unset. */
 		ambientExcludeEntityName?: string;
-		/** Fires on every CM6 update where `viewportChanged || geometryChanged`
-		 *  — for a plain React consumer (`BranchOverlay`, branch-overlay.tsx)
-		 *  that has no access to CM6's update stream and would otherwise
-		 *  render off by a few pixels until the next scroll. */
-		onGeometryChange?: () => void;
-		/** A right-click landed on an EMPTY line, not inside any existing
-		 *  branch group — offers "Create new branch" (the modular branch
-		 *  editor's `new-group` draft). Passed the clicked document position
-		 *  (a character offset) so the caller can hand it straight to
-		 *  `createDraftAnchor`. */
-		onCreateBranch?: (pos: number) => void;
+		/** The whole script this text is a part of, for the numbers a new
+		 *  branch can't take. */
+		script?: ParsedScript | null;
 		/** A right-click landed on an EMPTY line and the caller's own
 		 *  in-memory branch clipboard (`branchClipboardAvailable`) has
 		 *  something in it — offers "Paste branch group", passed the 0-based
@@ -807,50 +633,13 @@ export const FountainField = forwardRef(function FountainField(
 		 *  (`pasteBranchGroup`, fountain.ts) — pasting a cut (whose source is
 		 *  already gone) always travels verbatim instead. */
 		onCopyBranchGroup?: (groupId: string) => void;
-		/** **Embedded branch cards.** When `true`, every branch group renders
-		 *  its own chrome (`###`/`= branch:`/`>**Title**<`/`= gather`, all
-		 *  display-only) directly over its own document range; a branch's prose
-		 *  body stays real, editable text. See `buildDecorations`' "Embedded
-		 *  branch cards" section and each widget's own doc for the write paths.
-		 *  Default `false` — only the Scene page's Script section turns it on. */
+		/** Draws a choice's `###`, `= branch:`, `>**Title**<` and `= gather`
+		 *  lines as rows of fields (see `BranchActions`); what's written in a
+		 *  branch stays ordinary text. Only a Scene page turns it on. */
 		embeddedBranchCards?: boolean;
-		/** A branch's own Title field committed a new value (blur, non-empty,
-		 *  changed) — `renameSectionTitle` (fountain.ts) through
-		 *  `mutateScriptBufferAndFlush`, mirroring `BranchOverlay`'s identical
-		 *  prop of the same name. */
-		onRenameBranchTitle?: (sectionId: string, newTitle: string) => void;
-		/** The group's FIRST branch's decomposed Identifier/Subidentifier/
-		 *  Number fields committed — every sibling sharing the group's value
-		 *  moves together (`setBranchTagValue`, fountain.ts). Every OTHER
-		 *  sibling's own copy of this row renders disabled, mirroring the
-		 *  first branch's current value — real text really does repeat
-		 *  identically on every branch's own `= branch:` line (that's what
-		 *  groups them), so showing it there too keeps the chrome a faithful
-		 *  mirror of the document, while edits are only ever accepted through
-		 *  this one (first branch's) path. */
-		onSetBranchCombo?: (groupId: string, identifier: string, subidentifier: string, numberOrOverride: string) => void;
-		/** The group's first branch's single plain field committed — a legacy
-		 *  value that doesn't decompose into 3 dash-separated segments,
-		 *  rewritten verbatim. */
-		onSetBranchRaw?: (groupId: string, newValue: string) => void;
 		/** A branch's own delete (trash) button — `removeBranchFromGroup`
-		 *  (fountain.ts) through the caller's own confirm dialog; mirrors
-		 *  `BranchOverlay`'s identical prop. */
+		 *  (fountain.ts) through the caller's own confirm dialog. */
 		onDeleteBranch?: (sectionId: string) => void;
-		/** The group's own "+" (rendered after its `= gather` label, or after
-		 *  the last branch's own body when the group has none) — writes a
-		 *  real new branch to the document immediately; mirrors
-		 *  `BranchOverlay`'s identical prop. */
-		onAddBranch?: (groupId: string) => void;
-		/** The section id of a branch just created via `onAddBranch`, still
-		 *  waiting for its own Title field to claim the one-shot "show blank,
-		 *  not the underlying `'Untitled'` placeholder, and steal focus"
-		 *  treatment — mirrors `BranchOverlay`'s identical prop pair (see its
-		 *  own doc comment for the full reasoning). */
-		pendingTitleFocusId?: string | null;
-		/** Fired once, the instant the pending id above has actually been
-		 *  claimed by its own Title widget's first mount. */
-		onTitleFocusConsumed?: () => void;
 		/** Whether to mount the right-side comment/alt-text gutter at all —
 		 *  default `true` (every existing caller: the main Script view, the
 		 *  Scene/Act pages). Meant for a caller that never wires up
@@ -895,51 +684,23 @@ export const FountainField = forwardRef(function FountainField(
 	const highlightedAnnotationIdRef = useRef(highlightedAnnotationId ?? null);
 	const ambientDismissMsRef = useRef(ambientSuggestDismissMs ?? 0);
 	const ambientExcludeNameRef = useRef(ambientExcludeEntityName);
-	const onGeometryChangeRef = useRef(onGeometryChange);
-	const onCreateBranchRef = useRef(onCreateBranch);
+	const scriptRef = useRef(script);
 	const onPasteBranchGroupRef = useRef(onPasteBranchGroup);
 	const branchClipboardAvailableRef = useRef(branchClipboardAvailable ?? false);
 	const onCutBranchGroupRef = useRef(onCutBranchGroup);
 	const onCopyBranchGroupRef = useRef(onCopyBranchGroup);
-	const onRenameBranchTitleRef = useRef(onRenameBranchTitle);
-	const onSetBranchComboRef = useRef(onSetBranchCombo);
-	const onSetBranchRawRef = useRef(onSetBranchRaw);
 	const onDeleteBranchRef = useRef(onDeleteBranch);
-	const onAddBranchRef = useRef(onAddBranch);
-	const pendingTitleFocusIdRef = useRef(pendingTitleFocusId ?? null);
-	const onTitleFocusConsumedRef = useRef(onTitleFocusConsumed);
-	/** A branch group's own section id, set the instant `promoteTypedBranch`
-	 *  (fountain.ts) fires from the typed `### Title` + `= branch:` trigger
-	 *  below — purely internal, never backed by a React prop like
-	 *  `pendingTitleFocusIdRef` above: the whole flow (detect the typed
-	 *  colon, transform the text, focus the new combo) has to complete
-	 *  within ONE synchronous CM6 transaction (the field stays FOCUSED
-	 *  throughout, so a change routed through React state/
-	 *  `mutateScriptBufferAndFlush` instead would only reach this field via
-	 *  the external-value-sync effect below — which even with its own
-	 *  `pendingExternalValueRef` stash, below, wouldn't apply until the
-	 *  user's NEXT blur, far too late to focus a combo that needs to exist
-	 *  right now), so there's no React round-trip to plumb a prop through in
-	 *  the first place. */
-	const pendingComboFocusIdRef = useRef<string | null>(null);
 	/** An external `value` change that arrived while this field was FOCUSED,
 	 *  stashed until blur (the value-sync effect only applies while unfocused
 	 *  and only re-runs when `value` changes again). Applied from the update
 	 *  listener's blur branch. `null` = nothing pending. */
 	const pendingExternalValueRef = useRef<string | null>(null);
-	onGeometryChangeRef.current = onGeometryChange;
-	onCreateBranchRef.current = onCreateBranch;
+	scriptRef.current = script;
 	onPasteBranchGroupRef.current = onPasteBranchGroup;
 	branchClipboardAvailableRef.current = branchClipboardAvailable ?? false;
 	onCutBranchGroupRef.current = onCutBranchGroup;
 	onCopyBranchGroupRef.current = onCopyBranchGroup;
-	onRenameBranchTitleRef.current = onRenameBranchTitle;
-	onSetBranchComboRef.current = onSetBranchCombo;
-	onSetBranchRawRef.current = onSetBranchRaw;
 	onDeleteBranchRef.current = onDeleteBranch;
-	onAddBranchRef.current = onAddBranch;
-	pendingTitleFocusIdRef.current = pendingTitleFocusId ?? null;
-	onTitleFocusConsumedRef.current = onTitleFocusConsumed;
 	onChangeRef.current = onChange;
 	onBlurRef.current = onBlur;
 	charactersRef.current = characters;
@@ -970,6 +731,7 @@ export const FountainField = forwardRef(function FountainField(
 			// TOP instead, same as `scrollToLine` below.
 			view.dispatch({ selection: { anchor: from, head: to }, effects: EditorView.scrollIntoView(from, { y: 'start' }) });
 		},
+		showHit: (hit) => showHit(viewRef.current, hit),
 		focus: () => viewRef.current?.focus(),
 		getValue: () => viewRef.current?.state.doc.toString() ?? '',
 		getTopLine: () => {
@@ -1000,8 +762,9 @@ export const FountainField = forwardRef(function FountainField(
 			let offset = 0;
 			for (let i = 0; i < target; i++) offset += lines[i].length + 1;
 			view.dispatch({
-				changes: { from: 0, to: view.state.doc.length, insert: newValue },
+				changes: changesTo(view.state.doc.toString(), newValue),
 				selection: { anchor: offset },
+				filter: false,
 			});
 			view.focus();
 		},
@@ -1015,41 +778,66 @@ export const FountainField = forwardRef(function FountainField(
 					{ from: span.contentTo, to: span.to, insert: '' },
 					{ from: span.from, to: span.contentFrom, insert: '' },
 				],
+				filter: false,
 			});
-		},
-		getView: () => viewRef.current,
-		createDraftAnchor: (pos: number) => {
-			const id = `branch-draft-${Math.random().toString(36).slice(2)}`;
-			viewRef.current?.dispatch({ effects: setDraftAnchor.of({ id, pos }) });
-			return id;
-		},
-		getDraftAnchorLine: (id: string) => {
-			const view = viewRef.current;
-			if (!view) return null;
-			const pos = view.state.field(draftAnchors, false)?.get(id);
-			if (pos === undefined) return null;
-			return view.state.doc.lineAt(pos).number - 1;
-		},
-		clearDraftAnchor: (id: string) => {
-			viewRef.current?.dispatch({ effects: clearDraftAnchorEffect.of(id) });
 		},
 	}));
 
 	useEffect(() => {
 		if (!hostRef.current) return;
 
-		const annotationHandlesOverlay = makeAnnotationHandlesOverlay('fountain');
+		/** A row was used: an edit of this text like any other. Deferred, since a
+		 *  row also loses the focus while CM6 is redrawing it; once the field is
+		 *  gone, the change is still handed on. */
+		const editRow = (apply: (text: string) => string | null, then?: () => void) => {
+			view.dom.win.setTimeout(() => {
+				const current = view.state.doc.toString();
+				const text = apply(current) ?? current;
+				if (viewRef.current !== view) {
+					if (text !== current) onChangeRef.current(text, true);
+					return;
+				}
+				if (text !== current) changeUnderFields(view, { changes: changesTo(current, text), filter: false });
+				then?.();
+			}, 0);
+		};
 
-		/** Builds every branch group's chrome for the CURRENT parse — see this
-		 *  file's own "Embedded branch cards" doc comment (above
-		 *  `BranchHeaderRowWidget`) for the design. Returns the widget/box-line
-		 *  decorations to add AND the raw `[from, to)` ranges they fully
-		 *  replace (the `###`/`= branch:`/`>**Title**<` lines) — the caller
-		 *  filters every OTHER pass's own decorations against `replaced`
-		 *  before merging these in, since a non-block `Decoration.replace`
-		 *  isn't allowed to CONTAIN another one (this line's `[[loom:<id>]]`
-		 *  hider, and — for the title-preview line specifically — `**bold**`
-		 *  emphasis marks, would otherwise land nested inside these). */
+		/** Selects what's in a branch's title, or in the field `next` after it. */
+		const pickField = (sectionId: string, next = 0) => {
+			const inputs = Array.from(view.contentDOM.querySelectorAll<HTMLInputElement>('.loom-branch-input'));
+			const title = inputs.findIndex((input) => input.dataset.loomBranch === sectionId);
+			const input = title < 0 ? undefined : inputs[title + next];
+			input?.focus();
+			input?.select();
+		};
+
+		const branchActions: BranchActions = {
+			// The printed title goes with it, so one undo takes both back.
+			rename: (id, title) =>
+				editRow((text) => {
+					const renamed = renameSectionTitle(text, id, title);
+					return renamed === null ? null : applyBranchLabels(renamed);
+				}),
+			setName: (group, value) => editRow((text) => setBranchTagValue(text, group, value)),
+			remove: (id) => onDeleteBranchRef.current?.(id),
+			add: (group) =>
+				editRow(
+					(text) => insertBranch(text, { afterGroupId: group }, { title: 'Untitled', branchValue: group }),
+					() => {
+						const added = branchGroupBounds(parseFountain(view.state.doc.toString()), group)?.branches.pop();
+						if (added) pickField(added.loomId);
+					}
+				),
+			write: (id) => {
+				const heading = parseFountain(view.state.doc.toString()).sections.find((s) => s.loomId === id);
+				if (heading) goToBranchText(view, heading.line);
+			},
+		};
+
+		/** The rows and frames of every choice in the text (see `BranchActions`
+		 *  above): the decorations, and the lines `replaced` by a row. The caller
+		 *  drops every other decoration on those lines, since one
+		 *  `Decoration.replace` can't hold another. */
 		function buildBranchGroupDecorations(
 			view: EditorView,
 			parsed: ParsedScript
@@ -1093,63 +881,26 @@ export const FountainField = forwardRef(function FountainField(
 
 					replaceLine(
 						startLine,
-						new BranchHeaderRowWidget(
-							branchSection.loomId,
-							branchSection.text,
-							branchSection.loomId === pendingTitleFocusIdRef.current,
-							onRenameBranchTitleRef.current,
-							onDeleteBranchRef.current,
-							onTitleFocusConsumedRef.current
-						)
+						new BranchTitleRow(branchSection.loomId, branchSection.text, branchActions)
 					);
 					replaceLine(
 						tagLine,
-						new BranchComboRowWidget(
-							groupId,
-							isFirst,
-							onSetBranchComboRef.current,
-							onSetBranchRawRef.current,
-							isFirst && branchSection.loomId === pendingComboFocusIdRef.current,
-							() => {
-								pendingComboFocusIdRef.current = null;
-							}
-						)
+						new BranchNameRow(branchSection.loomId, groupId, isFirst, branchActions)
 					);
 
-					// `branchLabelEndLine` (fountain.ts) is the SAME scan
-					// `branchBodyText`/`replaceBranchBody` already use to find
-					// where a branch's body starts — reused rather than a
-					// second ad-hoc search, and correctly tolerant of however
-					// many (zero or more) blank lines currently sit between the
-					// tag and the label. Its return value IS the body-start
-					// line; the label itself, if found, is the line right
-					// before it. Absent right after a hand-typed branch that
-					// hasn't gone through a commit yet — the raw line just
-					// stays visible in that brief window rather than forcing a
-					// guess at where it WOULD go.
+					// The printed title is the line right before the branch's
+					// text, if it's there: a branch typed by hand has none
+					// until its first save.
 					const bodyStart = Math.min(branchLabelEndLine(lines, startLine), endLine);
 					const labelLine = bodyStart - 1;
 					const labelFound = labelLine > tagLine && /^>.*<$/.test(lines[labelLine]?.trim() ?? '');
 					if (labelFound) {
-						replaceLine(labelLine, new BranchTitlePreviewWidget(branchSection.loomId, branchSection.text));
+						replaceLine(labelLine, new BranchPrintedTitle(branchSection.loomId, branchSection.text));
 					}
-					// Any blank line(s) still sitting between the tag and the
-					// label render as a full line-height gap regardless of
-					// their CONTENT being hidden — a blank `.cm-line` still
-					// occupies its own line-height, the same reason hiding it
-					// via a decoration alone (rather than editing it out of the
-					// document) can't close the gap. `collapseBranchBlankLines`
-					// (fountain.ts, runs on every commit) is the real, permanent
-					// fix for the TEXT — this is the immediate, render-only
-					// compensation for whatever's on disk RIGHT NOW, so a
-					// pre-existing branch that hasn't been through a fresh
-					// commit yet (or one hand-typed with extra blank padding)
-					// doesn't show a stale gap in the meantime. Compacted via
-					// `font-size`/`line-height` only, never a block-level
-					// decoration spanning the newline (the earlier, crash-prone
-					// attempt at truly REMOVING a blank line's own height from
-					// rendering) — the line stays a completely ordinary,
-					// real, clickable/editable blank line, just visually thin.
+					// Empty lines between the tag and the printed title go with
+					// the next save (`collapseBranchBlankLines`, fountain.ts);
+					// until then they're drawn thin. They stay ordinary lines:
+					// hiding them would take a decoration over a line break.
 					if (labelFound) {
 						for (let ln = tagLine + 1; ln < labelLine; ln++) {
 							if (ln >= docLines) break;
@@ -1169,7 +920,7 @@ export const FountainField = forwardRef(function FountainField(
 				}
 
 				if (bounds.gatherLine !== null) {
-					replaceLine(bounds.gatherLine, new BranchGatherRowWidget(groupId, onAddBranchRef.current));
+					replaceLine(bounds.gatherLine, new BranchEndRow(groupId, true, branchActions));
 				} else {
 					// No gather to attach to (a hand-typed/imported script only —
 					// every group created through the app has one from birth) —
@@ -1182,7 +933,7 @@ export const FountainField = forwardRef(function FountainField(
 						decos.push({
 							from: lastDocLine.to,
 							to: lastDocLine.to,
-							deco: Decoration.widget({ widget: new BranchAddRowWidget(groupId, onAddBranchRef.current), side: 1 }),
+							deco: Decoration.widget({ widget: new BranchEndRow(groupId, false, branchActions), side: 1 }),
 						});
 					}
 				}
@@ -1305,15 +1056,6 @@ export const FountainField = forwardRef(function FountainField(
 				entries.push({ from, to, deco: Decoration.mark({ class: 'loom-fountain-nowrap' }) });
 			}
 
-			// Embedded branch cards — see `buildBranchGroupDecorations`'s own
-			// doc comment. Every OTHER pass's own content-spanning decoration
-			// (a mark/replace/widget with `to > from` — zero-width `Decoration
-			// .line` entries are a different, always-compatible category, never
-			// filtered) is dropped if it overlaps a line this pass fully
-			// replaces with its own widget — a non-block `Decoration.replace`
-			// can't legally CONTAIN another one (this line's own `[[loom:<id>]]`
-			// hider, and — on the title-preview line specifically — its
-			// `**bold**` emphasis mark, would otherwise land nested inside it).
 			let finalEntries = entries;
 			if (embeddedBranchCards) {
 				const { decos: branchDecos, replaced } = buildBranchGroupDecorations(view, parsed);
@@ -1709,8 +1451,11 @@ export const FountainField = forwardRef(function FountainField(
 			addMenuItem(menu, {
 				title: t('view.script.contextMenu.createBranch') + branchSlotSuffix,
 				icon: 'git-branch-plus',
-				disabled: !branchSlotEligible || !onCreateBranchRef.current,
-				onClick: () => onCreateBranchRef.current?.(pos),
+				disabled: !branchSlotEligible || !embeddedBranchCards,
+				onClick: () =>
+					openBranchCard(view, pos, (key) =>
+						nextComboNumber(scriptRef.current ?? parseFountain(view.state.doc.toString()), key)
+					),
 			});
 
 			menu.showAtMouseEvent(event);
@@ -1829,8 +1574,8 @@ export const FountainField = forwardRef(function FountainField(
 			const fullTextAfter = `${v.state.sliceDoc(0, from)}:${v.state.sliceDoc(to)}`;
 			const result = promoteTypedBranch(fullTextAfter, headingLine0, headingMatch[1].length, headingMatch[2]);
 			if (!result) return false;
-			pendingComboFocusIdRef.current = result.id;
-			v.dispatch({ changes: { from: 0, to: v.state.doc.length, insert: result.text } });
+			v.dispatch({ changes: changesTo(v.state.doc.toString(), result.text), filter: false });
+			v.dom.win.setTimeout(() => pickField(result.id, 1), 0);
 			return true;
 		});
 
@@ -1870,14 +1615,15 @@ export const FountainField = forwardRef(function FountainField(
 					EditorView.lineWrapping,
 					...(placeholder ? [cmPlaceholder(placeholder)] : []),
 					scrollWithinEditor,
+					searchHit,
 					fountainDecorations,
 					...(showAnnotationGutter ? [annotationGutter] : []),
 					...(escapeOverflowForTooltips ? [tooltips({ parent: hostRef.current.doc.body })] : []),
-					annotationHandlesOverlay,
+					commentHandles(),
+					protectHidden((doc) => [...hiddenMarks(doc), ...(embeddedBranchCards ? hiddenRows(doc) : [])]),
 					linkSuggestExt,
 					entityBracketPairing,
-					...(embeddedBranchCards ? [branchAutoCreate] : []),
-					draftAnchors,
+					...(embeddedBranchCards ? [branchAutoCreate, branchCards] : []),
 					completionHover,
 					autocompletion({
 						override: [characterCompletion, entityLinkCompletion],
@@ -1923,14 +1669,14 @@ export const FountainField = forwardRef(function FountainField(
 									const current = blurredView.state.doc.toString();
 									if (current !== pending) {
 										blurredView.dispatch({
-											changes: { from: 0, to: current.length, insert: pending },
+											changes: changesTo(current, pending),
+											filter: false,
 											userEvent: 'loom.externalSync',
 										});
 									}
 								}, 0);
 							}
 						}
-						if (update.viewportChanged || update.geometryChanged) onGeometryChangeRef.current?.();
 						// A bare `selectionSet` also fires for Up/Down-arrow motion
 						// ("select", vs. a click's "select.pointer"); opening the list
 						// there would make the next arrow press navigate the popup
@@ -1952,9 +1698,7 @@ export const FountainField = forwardRef(function FountainField(
 			}),
 		});
 		viewRef.current = view;
-		const stopScrollSync = syncHandlesOnPageScroll(view, annotationHandlesOverlay);
 		return () => {
-			stopScrollSync();
 			// Explicit, rather than relying on `destroy()`'s native blur: a
 			// caller that commits only on blur must still flush on unmount.
 			if (view.hasFocus) onBlurRef.current?.();
@@ -1971,45 +1715,14 @@ export const FountainField = forwardRef(function FountainField(
 	useEffect(() => {
 		const view = viewRef.current;
 		if (!view) return;
-		if (view.hasFocus) {
-			if (view.state.doc.toString() !== value) pendingExternalValueRef.current = value;
-			return;
-		}
-		pendingExternalValueRef.current = null;
 		const current = view.state.doc.toString();
-		if (current !== value) {
-			// A wholesale `[0, length)` replace gives CM6 no positional
-			// continuity to map the OLD scroll anchor through — every existing
-			// line just got deleted, so it collapses to the very top of the
-			// document instead of staying where the user actually was. An
-			// external resync like this is near-always a small, localized
-			// change (`ensureSceneIds` stamping one id, `syncScenes`, an
-			// alt-text swap elsewhere in the document via `AltTextModal`) —
-			// alt-text actions in particular now trigger this path on every
-			// single cycle/draft/accept/delete (see script-view.tsx's/
-			// entity-view.tsx's `commitFieldEdit`), so without this the view
-			// visibly jumped to line 1 on nearly every one of those. Reading
-			// the SAME line number back in the new document is a good enough
-			// anchor for that kind of change.
-			const topLine = view.state.doc.lineAt(view.lineBlockAtHeight(view.scrollDOM.scrollTop).from).number;
-			// Computed straight from the NEW `value` string (plain JS, not
-			// `view.state`) so the scroll target can ride in the SAME
-			// transaction as the replace itself — `EditorView.scrollIntoView`'s
-			// position is read in the transaction's RESULTING document, which
-			// is exactly this string once the change applies.
-			const valueLines = value.split('\n');
-			const clampedIdx = Math.min(Math.max(topLine - 1, 0), valueLines.length - 1);
-			const targetPos = valueLines.slice(0, clampedIdx).join('\n').length + (clampedIdx > 0 ? 1 : 0);
-			// Tagged so the update listener doesn't fire `onChange` for this
-			// programmatic resync — it isn't the user's edit, and echoing it back
-			// would write the same text into the shared script buffer as if
-			// typed. The only dispatch in this file that carries this tag.
-			view.dispatch({
-				changes: { from: 0, to: current.length, insert: value },
-				effects: EditorView.scrollIntoView(targetPos, { y: 'start' }),
-				userEvent: 'loom.externalSync',
-			});
-		}
+		// Cleared once the text has caught up: a stale one would undo on leaving
+		// the field what was typed since.
+		pendingExternalValueRef.current = view.hasFocus && current !== value ? value : null;
+		if (view.hasFocus || current === value) return;
+		// Tagged so the update listener doesn't take it for typing and write it
+		// back as if it was.
+		changeUnderFields(view, { changes: changesTo(current, value), filter: false, userEvent: 'loom.externalSync' });
 	}, [value]);
 
 	// A comment's resolved state (or an alt-text's option list, or which id a

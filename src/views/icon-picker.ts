@@ -392,7 +392,7 @@ export class IconPickerModal extends Modal {
 			for (const id of ids) {
 				const tile = grid.createEl('button', {
 					cls: id === this.current ? 'loom-icon-tile is-active' : 'loom-icon-tile',
-					attr: { 'aria-label': id.replace(/^lucide-/, 'Lucide: ').replace(/^tabler-/, 'Tabler: ') },
+					attr: { 'aria-label': id.replace(/^(lucide|tabler)-/, '').replace(/-/g, ' ') },
 				});
 				setIcon(tile, id);
 				tile.onclick = () => this.pick(id);

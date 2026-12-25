@@ -432,8 +432,7 @@ export function orphanedBookEntities(
 
 /** Live-reads the project's Book file, re-reading on any vault touch to its
  *  path — the Prose equivalent of `script-buffer.ts`'s `useScriptBuffer`,
- *  just without a shared in-memory buffer of its own yet (see that file's
- *  own doc comment / ROADMAP for the deferred Book/Chapter follow-up).
+ *  without a shared in-memory buffer of its own.
  *  Shared by the Chapter/Act pages' own Editor sections and `BookView`
  *  itself. */
 export function useBookText(plugin: LoomLoomPlugin, project: ProjectDef | null): string | null {
@@ -974,150 +973,150 @@ function Book({ view }: { view: BookView }): ReactElement {
 			}
 		>
 			<div className="loom-writer-main" ref={contentRef}>
-					<div className="loom-writer-tabs" ref={tabsRef}>
-						<WriterTabs value={mode} tabs={BOOK_TABS} onPick={switchMode} step={tutorialStep} />
-						{mode === 'pages' && !bookEmpty ? (
-							<>
-								<WriterPanelToggles open={sidePanel} onToggle={setSidePanel} nav />
-								<SearchNav
-									placeholder={t('view.script.searchBookPlaceholder')}
-									query={query}
-									onQuery={(q) => {
-										setQuery(q);
-										setMatchIndex(0);
-									}}
-									onEnter={(e) => {
-										// Plain page text (`window.find()`, unaffected by the
-										// comment/alt-text match list below — this searches the
-										// rendered page directly, which comment bodies/alt-text
-										// options never appear in). Shift+Enter searches backward.
-										(window as unknown as { find?: (s: string, _cs?: boolean, backwards?: boolean) => boolean }).find?.(
-											query,
-											false,
-											e.shiftKey
-										);
-									}}
-									matchCount={bookMatches.length}
-									onPrev={() => gotoMatch(matchIndex - 1)}
-									onNext={() => gotoMatch(matchIndex + 1)}
-								/>
-								<MatchStat query={query} count={bookMatches.length} index={matchIndex} />
-							</>
-						) : null}
-						<div className="loom-shell-spacer" />
-						{mode === 'pages' || (bookEmpty && mode !== 'ideas') ? null : (
-							// A chapter starts from a card on the idea board, and an act made
-							// there keeps the writer on it.
-							<>
-								{mode === 'outline' ? (
-									<AddButton
-										label={newEntityTitle('chapter')}
-										onClick={() => create('chapter')}
-										lit={tutBeat}
-									/>
-								) : null}
-								<AddButton
-									label={newEntityTitle('act')}
-									onClick={() => create('act')}
-								/>
-								{mode === 'outline' ? (
-									<AddButton
-										label={t('view.script.newPageBreakAction')}
-										onClick={() => queueBookEdit((raw) => appendBookPageBreak(raw))}
-									/>
-								) : null}
-							</>
-						)}
-					</div>
-					{tutBeat ? <StartCue inline text={t('tutorial.openChapter')} /> : null}
-					{mode === 'ideas' ? (
-						<IdeaBoard
-							view={view}
-							project={project}
-							acts={rows.filter((row): row is OutlineAct & { line: number } => 'beats' in row)}
-							saved={annotations.scriptNotes.ideas}
-							onMoveBeat={moveChapter}
-						/>
-					) : bookEmpty ? (
-						<EmptyPage icon={BOOK_ICON} color={plugin.settings.groupColor} text={t('view.script.emptyBook')}>
-							<button className="mod-cta" onClick={() => create('chapter')}>
-								{newEntityTitle('chapter')}
-							</button>
-						</EmptyPage>
-					) : mode === 'outline' ? (
-						<Outline
-							view={view}
-							project={project}
-							rows={rows}
-							type="chapter"
-							lit={tutBeat}
-							onOrder={(ids) => queueBookEdit((raw) => reorderBookTopLevelEntries(raw, ids))}
-							onMoveBeat={moveChapter}
-							onRemoveBreak={(id) => queueBookEdit((raw) => removeBookPageBreak(raw, id))}
-						/>
-					) : (
-						<div className="loom-screenplay" ref={previewWrapperRef}>
-							<BookPanel
-								open={sidePanel}
-								onClose={() => setSidePanel(null)}
-								scrollKey={file ? `loom-book-nav-scroll:${file.path}` : undefined}
-								acts={acts}
-								chaptersOf={chaptersOf}
-								scroller={previewWrapperRef}
-								comments={unresolvedCommentRowsList}
-								alternatives={undecidedAltRowsList}
-								onJump={jumpToAnnotation}
+				<div className="loom-writer-tabs" ref={tabsRef}>
+					<WriterTabs value={mode} tabs={BOOK_TABS} onPick={switchMode} step={tutorialStep} />
+					{mode === 'pages' && !bookEmpty ? (
+						<>
+							<WriterPanelToggles open={sidePanel} onToggle={setSidePanel} nav />
+							<SearchNav
+								placeholder={t('view.script.searchBookPlaceholder')}
+								query={query}
+								onQuery={(q) => {
+									setQuery(q);
+									setMatchIndex(0);
+								}}
+								onEnter={(e) => {
+									// Plain page text (`window.find()`, unaffected by the
+									// comment/alt-text match list below — this searches the
+									// rendered page directly, which comment bodies/alt-text
+									// options never appear in). Shift+Enter searches backward.
+									(window as unknown as { find?: (s: string, _cs?: boolean, backwards?: boolean) => boolean }).find?.(
+										query,
+										false,
+										e.shiftKey
+									);
+								}}
+								matchCount={bookMatches.length}
+								onPrev={() => gotoMatch(matchIndex - 1)}
+								onNext={() => gotoMatch(matchIndex + 1)}
 							/>
-							{previewPageGroups.map((group, gi) => (
-									<div className="loom-book-page" key={gi}>
-										{group.map((act) => (
-											<div key={act.path} className="loom-book-act" data-book-act={act.actId}>
-												<h2 className="loom-book-heading">{act.name}</h2>
-												<ActChapterBlocks
-													plugin={plugin}
-													bookText={bookText}
-													chapters={chaptersOf(act)}
-													names={linkNames}
-													linkLabels={linkLabels}
-													onOpenLink={openLinkTarget}
-													annotations={annotations}
-													highlightedAnnotationId={highlightedAnnotationId}
-													onOpenChapter={openThisChapterFromBook}
-												/>
-											</div>
-										))}
-									</div>
-								))}
-						</div>
+							<MatchStat query={query} count={bookMatches.length} index={matchIndex} />
+						</>
+					) : null}
+					<div className="loom-shell-spacer" />
+					{mode === 'pages' || (bookEmpty && mode !== 'ideas') ? null : (
+						// A chapter starts from a card on the idea board, and an act made
+						// there keeps the writer on it.
+						<>
+							{mode === 'outline' ? (
+								<AddButton
+									label={newEntityTitle('chapter')}
+									onClick={() => create('chapter')}
+									lit={tutBeat}
+								/>
+							) : null}
+							<AddButton
+								label={newEntityTitle('act')}
+								onClick={() => create('act')}
+							/>
+							{mode === 'outline' ? (
+								<AddButton
+									label={t('view.script.newPageBreakAction')}
+									onClick={() => queueBookEdit((raw) => appendBookPageBreak(raw))}
+								/>
+							) : null}
+						</>
 					)}
-					{actlessChapters.length > 0 ? (
-						<Field
-							label={t('view.script.chaptersWithoutAct')}
-							count={actlessChapters.length}
-							className="loom-writer-strip"
-						>
-							<div className="loom-chips">
-								{actlessChapters.map((ch) => (
-									<EntityChip key={ch.path} plugin={plugin} record={ch} onOpen={() => view.openEntity(ch.path)} />
-								))}
-							</div>
-							<span className="loom-none">{t('view.script.chaptersWithoutActHint')}</span>
-						</Field>
-					) : null}
-					{orphans.acts.length > 0 || orphans.chapters.length > 0 ? (
-						<Field
-							label={t('view.script.chaptersNoLongerInBook')}
-							count={orphans.acts.length + orphans.chapters.length}
-							className="loom-writer-strip"
-						>
-							<div className="loom-chips">
-								{[...orphans.acts, ...orphans.chapters].map((r) => (
-									<EntityChip key={r.path} plugin={plugin} record={r} onOpen={() => view.openEntity(r.path)} />
-								))}
-							</div>
-							<span className="loom-none">{t('view.script.chaptersNoLongerHint')}</span>
-						</Field>
-					) : null}
+				</div>
+				{tutBeat ? <StartCue inline text={t('tutorial.openChapter')} /> : null}
+				{mode === 'ideas' ? (
+					<IdeaBoard
+						view={view}
+						project={project}
+						acts={rows.filter((row): row is OutlineAct & { line: number } => 'beats' in row)}
+						saved={annotations.scriptNotes.ideas}
+						onMoveBeat={moveChapter}
+					/>
+				) : bookEmpty ? (
+					<EmptyPage icon={BOOK_ICON} color={plugin.settings.groupColor} text={t('view.script.emptyBook')}>
+						<button className="mod-cta" onClick={() => create('chapter')}>
+							{newEntityTitle('chapter')}
+						</button>
+					</EmptyPage>
+				) : mode === 'outline' ? (
+					<Outline
+						view={view}
+						project={project}
+						rows={rows}
+						type="chapter"
+						lit={tutBeat}
+						onOrder={(ids) => queueBookEdit((raw) => reorderBookTopLevelEntries(raw, ids))}
+						onMoveBeat={moveChapter}
+						onRemoveBreak={(id) => queueBookEdit((raw) => removeBookPageBreak(raw, id))}
+					/>
+				) : (
+					<div className="loom-screenplay" ref={previewWrapperRef}>
+						<BookPanel
+							open={sidePanel}
+							onClose={() => setSidePanel(null)}
+							scrollKey={file ? `loom-book-nav-scroll:${file.path}` : undefined}
+							acts={acts}
+							chaptersOf={chaptersOf}
+							scroller={previewWrapperRef}
+							comments={unresolvedCommentRowsList}
+							alternatives={undecidedAltRowsList}
+							onJump={jumpToAnnotation}
+						/>
+						{previewPageGroups.map((group, gi) => (
+								<div className="loom-book-page" key={gi}>
+									{group.map((act) => (
+										<div key={act.path} className="loom-book-act" data-book-act={act.actId}>
+											<h2 className="loom-book-heading">{act.name}</h2>
+											<ActChapterBlocks
+												plugin={plugin}
+												bookText={bookText}
+												chapters={chaptersOf(act)}
+												names={linkNames}
+												linkLabels={linkLabels}
+												onOpenLink={openLinkTarget}
+												annotations={annotations}
+												highlightedAnnotationId={highlightedAnnotationId}
+												onOpenChapter={openThisChapterFromBook}
+											/>
+										</div>
+									))}
+								</div>
+							))}
+					</div>
+				)}
+				{actlessChapters.length > 0 ? (
+					<Field
+						label={t('view.script.chaptersWithoutAct')}
+						count={actlessChapters.length}
+						className="loom-writer-strip"
+					>
+						<div className="loom-chips">
+							{actlessChapters.map((ch) => (
+								<EntityChip key={ch.path} plugin={plugin} record={ch} onOpen={() => view.openEntity(ch.path)} />
+							))}
+						</div>
+						<span className="loom-none">{t('view.script.chaptersWithoutActHint')}</span>
+					</Field>
+				) : null}
+				{orphans.acts.length > 0 || orphans.chapters.length > 0 ? (
+					<Field
+						label={t('view.script.chaptersNoLongerInBook')}
+						count={orphans.acts.length + orphans.chapters.length}
+						className="loom-writer-strip"
+					>
+						<div className="loom-chips">
+							{[...orphans.acts, ...orphans.chapters].map((r) => (
+								<EntityChip key={r.path} plugin={plugin} record={r} onOpen={() => view.openEntity(r.path)} />
+							))}
+						</div>
+						<span className="loom-none">{t('view.script.chaptersNoLongerHint')}</span>
+					</Field>
+				) : null}
 			</div>
 			{annotations.openComment ? (
 				<CommentPopover

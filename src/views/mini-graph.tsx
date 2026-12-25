@@ -96,7 +96,7 @@ export function NodeLabel({ label, radius }: { label: string; radius: number }) 
 	return (
 		<>
 			{lines.join(' ') !== label ? <title>{label}</title> : null}
-			<text className="loom-node-label" y={radius + 4} textAnchor="middle">
+			<text className="loom-node-label" aria-label={label} y={radius + 4} textAnchor="middle">
 				{lines.map((line, i) => (
 					<tspan key={i} x={0} dy={i === 0 ? '0.95em' : '1.15em'}>
 						{line}

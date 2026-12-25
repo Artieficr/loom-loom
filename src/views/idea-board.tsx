@@ -19,7 +19,7 @@ import type { ProjectDef } from '../indexer';
 import { CreateEntityModal } from '../project';
 import { projectRoleType } from '../project-kind';
 import { advanceTutorial, currentTutorialStep } from '../tutorial';
-import { AddButton, NameLink, StartCue, Truncated, scrollAtEdges, usePickUp } from './common';
+import { AddButton, MoreButton, NameLink, StartCue, Truncated, scrollAtEdges, usePickUp } from './common';
 import type { OutlineAct } from './outline';
 import type { LoomNavigator } from './react-view';
 import { mutateScriptNotes } from './script-notes';
@@ -175,24 +175,21 @@ export function IdeaBoard({
 		}).open();
 	};
 
-	const cardMenu = (e: ReactMouseEvent, card: IdeaCard, col: BoardColumn) => {
-		e.preventDefault();
-		const menu = new Menu();
-		menu.addItem((item) =>
-			item
-				.setTitle(t(beatType === 'chapter' ? 'view.ideas.turnIntoChapter' : 'view.ideas.turnIntoScene'))
-				.setIcon('file-plus')
-				.onClick(() => turnInto(card, col))
-		);
-		menu.addItem((item) =>
-			item
-				.setTitle(t('project.common.delete'))
-				.setIcon('trash-2')
-				.setWarning(true)
-				.onClick(() => remove(card.id))
-		);
-		menu.showAtMouseEvent(e.nativeEvent);
-	};
+	const cardMenu = (card: IdeaCard, col: BoardColumn): Menu =>
+		new Menu()
+			.addItem((item) =>
+				item
+					.setTitle(t(beatType === 'chapter' ? 'view.ideas.turnIntoChapter' : 'view.ideas.turnIntoScene'))
+					.setIcon('file-plus')
+					.onClick(() => turnInto(card, col))
+			)
+			.addItem((item) =>
+				item
+					.setTitle(t('project.common.delete'))
+					.setIcon('trash-2')
+					.setWarning(true)
+					.onClick(() => remove(card.id))
+			);
 
 	// --- Drag -------------------------------------------------------------------
 
@@ -216,7 +213,8 @@ export function IdeaBoard({
 	const pickUp = usePickUp(board);
 
 	const onPress = (e: ReactPointerEvent<HTMLElement>, id: string) => {
-		if (e.button !== 0 || !e.isPrimary) return;
+		// The "⋯" is pressed, not the card.
+		if (e.button !== 0 || !e.isPrimary || (e.target as Element).closest('button')) return;
 		press.current = {
 			pointerId: e.pointerId,
 			id,
@@ -359,13 +357,20 @@ export function IdeaBoard({
 				onPointerDown={(e) => onPress(e, id)}
 				onClick={(e) => open(caretAt(e))}
 				onKeyDown={(e) => {
-					if (e.key !== 'Enter') return;
+					// Not one meant for the button in it.
+					if (e.key !== 'Enter' || e.target !== e.currentTarget) return;
 					e.preventDefault();
 					open(null);
 				}}
-				onContextMenu={card ? (e) => cardMenu(e, card, col) : undefined}
+				onContextMenu={(e) => {
+					const menu = card ? cardMenu(card, col) : note ? plugin.noteMenu(note) : null;
+					if (!menu) return;
+					e.preventDefault();
+					menu.showAtMouseEvent(e.nativeEvent);
+				}}
 			>
 				{face(id)}
+				{card ? <MoreButton menu={() => cardMenu(card, col)} /> : null}
 			</div>
 		);
 	};

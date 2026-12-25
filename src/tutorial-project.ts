@@ -7,7 +7,7 @@ import { parseProjectConfig, serializeProjectConfig } from './calendar';
 import { editVaultFile } from './write-queue';
 import { managedEntityFileName } from './naming';
 import { normalizeLoomRoot } from './settings';
-import { ConfirmModal, ensureFolder, scaffoldProject } from './project';
+import { ConfirmModal, ensureFolder, scaffoldProject, trash } from './project';
 import { isTutorialOf } from './tutorial';
 import { PROJECT_FORMS, PROJECT_FORM_META, ProjectForm, projectFormDescription, projectFormLabel } from './project-kind';
 import { activeLocale, t } from './i18n';
@@ -178,10 +178,7 @@ async function installTutorial(plugin: LoomLoomPlugin, kind: ProjectForm, openAf
 		for (const leaf of tabs) leaf.detach();
 		plugin.deletePromptPause++;
 		try {
-			await app.fileManager.trashFile(stale);
-			// Drives without a system trash refuse without an error; the vault's
-			// own .trash folder always works.
-			if (await app.vault.adapter.exists(root)) await app.vault.adapter.trashLocal(root);
+			await trash(app, stale);
 		} finally {
 			plugin.deletePromptPause--;
 		}

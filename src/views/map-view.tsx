@@ -685,9 +685,9 @@ function ImageThumb({ plugin, file }: { plugin: LoomLoomPlugin; file: TFile }) {
 }
 
 /** Keeps a floating menu — and any popover open inside it — within the map
- *  canvas: after every render it measures them and nudges the menu back in by
- *  however much they overflow an edge (8px margin). Menus anchor at the cursor,
- *  so near the canvas edge they'd otherwise be clipped. */
+ *  canvas and above its tools: after every render it measures them and nudges
+ *  the menu back in by however much they overflow an edge (8px margin). Menus
+ *  anchor at the cursor, so near the canvas edge they'd otherwise be clipped. */
 function useKeepInMap(ref: RefObject<HTMLElement | null>) {
 	useLayoutEffect(() => {
 		const el = ref.current;
@@ -703,9 +703,10 @@ function useKeepInMap(ref: RefObject<HTMLElement | null>) {
 		const tp = Math.min(...rects.map((r2) => r2.top));
 		const b = Math.max(...rects.map((r2) => r2.bottom));
 		const m = 8;
+		const bottom = wrap.querySelector('.loom-map-tools')?.getBoundingClientRect().top ?? box.bottom;
 		// Pull back from the right/bottom edge, but never past the left/top one.
 		const dx = Math.max(box.left + m - l, Math.min(0, box.right - m - r));
-		const dy = Math.max(box.top + m - tp, Math.min(0, box.bottom - m - b));
+		const dy = Math.max(box.top + m - tp, Math.min(0, bottom - m - b));
 		if (dx || dy) el.setCssProps({ translate: `${dx}px ${dy}px` });
 	});
 }
@@ -4263,7 +4264,8 @@ function MapCanvas({ view, projectRoot }: { view: MapView; projectRoot: string |
 	 *  on the map, `clampLabel`) — in our own tooltip (`nameTip`): Obsidian's
 	 *  can't anchor to an SVG element (it calls `isShown()`, which it only adds
 	 *  to HTML elements). Gone on a press, so it doesn't trail a drag, and back
-	 *  on the release — at the marker's new spot after a drag. */
+	 *  on the release — at the marker's new spot after a drag — unless that
+	 *  press opened the marker's menu, which it would cover. */
 	const fullNameTip = (full: string, key: string) => {
 		const show = (e: ReactPointerEvent<SVGGElement>) => {
 			const r = e.currentTarget.getBoundingClientRect();
@@ -4271,7 +4273,9 @@ function MapCanvas({ view, projectRoot }: { view: MapView; projectRoot: string |
 		};
 		return {
 			onPointerEnter: show,
-			onPointerUp: show,
+			onPointerUp: (e: ReactPointerEvent<SVGGElement>) => {
+				if (e.button === 0) show(e);
+			},
 			onPointerLeave: () => setNameTip(null),
 			onPointerDownCapture: () => setNameTip(null),
 		};
@@ -6259,7 +6263,7 @@ function ZonePanel({
 	locationName: string;
 	locationOptions: { value: string; label: string }[];
 	usedLocations: Set<string>;
-	/** The location picker's "+ Create new location". */
+	/** The location picker's "New location". */
 	createLocation: (onCreated: (file: TFile) => void) => ReturnType<typeof createAction>;
 	mapPageOptions: { value: string; label: string }[];
 	pageName: (id: string) => string;

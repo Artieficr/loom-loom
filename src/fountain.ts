@@ -1562,10 +1562,9 @@ function stampKnownIds(lines: string[], targets: { line: number; key: string }[]
 /**
  * Re-attaches an incoming script's scenes to the ids they had before.
  *
- * This is the ONE place heuristic matching belongs (see ROADMAP, "Scene
- * identity"): a script that went out through export, got edited elsewhere and
- * came back has had its `[[loom:…]]` markers stripped, so there is nothing else
- * left to match on. Everywhere else, identity is the marker and only the marker.
+ * This is the ONE place heuristic matching belongs: a script that went out
+ * through export, got edited elsewhere and came back has had its `[[loom:…]]`
+ * markers stripped, so there is nothing else left to match on. Everywhere else, identity is the marker and only the marker.
  *
  * Matching is conservative — an incoming scene claims an old id only when its
  * heading text is an exact (case-insensitive) match and that id hasn't already
@@ -2029,9 +2028,7 @@ function branchNumber(value: string): number | null {
  *  for anything else (a legacy hand-typed free-text value) — mirrors
  *  `branchComboKey`'s own 3-non-empty-segment check, kept as a separate
  *  function since this one needs all three pieces, not just the combo
- *  prefix. Shared by both branch-editing surfaces (`branch-overlay.tsx`'s
- *  own combo fields and `fountain-field.tsx`'s embedded ones) so the two
- *  can't silently diverge on what counts as a decomposable value. */
+ *  prefix. */
 export function decomposeBranchValue(value: string): { identifier: string; subidentifier: string; number: string } | null {
 	const parts = value.split('-');
 	if (parts.length === 3 && parts.every((p) => p.trim() !== '')) {
@@ -2054,6 +2051,10 @@ export interface BranchGroupBounds {
 	gatherLine: number | null;
 }
 
+/** What a new branch is born with: a line to write on between two blank ones,
+ *  which keep its first and last words apart from its rows. */
+const EMPTY_BRANCH_BODY = ['', '', ''];
+
 export function branchGroupBounds(parsed: ParsedScript, groupId: string): BranchGroupBounds | null {
 	const branches = parsed.sections
 		.filter((sec): sec is ParsedSection & { loomId: string } => sec.branchGroup === groupId && sec.loomId !== null)
@@ -2075,16 +2076,20 @@ export function branchGroupBounds(parsed: ParsedScript, groupId: string): Branch
 	return { branches, start: branches[0].line, end, gatherLine: gather?.line ?? null };
 }
 
+/** A decision point's number as it's written: two digits, or as many as the
+ *  one it replaces has. */
+const comboNumber = (n: number, like = '01'): string => String(n).padStart(like.length, '0');
+
 /**
  * The next available number for a NEW decision point using a given
  * identifier+subidentifier combo — one past the highest bare-number decision
- * point already using that combo anywhere in the document (1 if none yet).
+ * point already using that combo anywhere in the document (01 if none yet).
  * A text-override decision point (`…-KEY`) doesn't count and never blocks a
  * number from being reused. Decision points are deduplicated by their own
  * exact `= branch:` value first — several sibling branches share ONE value
  * and must only count once.
  */
-export function nextComboNumber(parsed: ParsedScript, comboKey: string): number {
+export function nextComboNumber(parsed: ParsedScript, comboKey: string): string {
 	const seen = new Set<string>();
 	let max = 0;
 	for (const sec of parsed.sections) {
@@ -2094,7 +2099,7 @@ export function nextComboNumber(parsed: ParsedScript, comboKey: string): number 
 		const n = branchNumber(sec.branchGroup);
 		if (n !== null) max = Math.max(max, n);
 	}
-	return max + 1;
+	return comboNumber(max + 1);
 }
 
 /**
@@ -2140,16 +2145,10 @@ export function renumberBranchGroups(text: string): string {
 			const current = branchNumber(point.value);
 			if (current === null) continue;
 			n += 1;
-			// Numeric comparison, not string comparison — a hand-typed
-			// zero-padded number ("01") that's already in the right SEQUENCE
-			// position is left completely alone, padding and all; only a
-			// number genuinely out of sequence gets rewritten (to the
-			// unpadded form). Without this, every existing "01"/"02"/...
-			// style decision point in the vault would get silently stripped
-			// to "1"/"2"/... the very first time this ran, on content
-			// nobody asked to have reformatted.
+			// Compared as numbers, and a new one is as long as the one it
+			// replaces: "1" and "01" both stay the way they were written.
 			if (current === n) continue;
-			const wanted = `${key}-${n}`;
+			const wanted = `${key}-${comboNumber(n, point.value.split('-')[2])}`;
 			for (const secLine of point.sectionLines) {
 				const tagLine = secLine + 1;
 				if (BRANCH_TAG_RE.test(lines[tagLine]?.trim() ?? '')) {
@@ -2321,7 +2320,7 @@ export function branchGroupAtLine(parsed: ParsedScript, line: number): string | 
 /**
  * Rewrites one decision point's `= branch:` value on EVERY sibling sharing
  * the old value, in one pass — the primitive behind the branch composer's
- * editable Identifier/Subidentifier/Number fields (branch-overlay.tsx):
+ * editable Identifier/Subidentifier/Number fields (fountain-field.tsx):
  * every branch within a decision point shares one byte-identical value
  * copied verbatim from branch 1, so an edit always has to move together,
  * mirroring the per-decision-point rewrite `renumberBranchGroups` already
@@ -2388,17 +2387,10 @@ export function insertBranch(
 	fields: {
 		title: string;
 		branchValue: string;
-		/** A caller-supplied id, used instead of rolling a fresh one — for a
-		 *  caller that needs the new section's id synchronously, before the
-		 *  write resolves (`handleAddBranch` marks the branch's Title field as
-		 *  pending-focus in the same tick "+" is clicked). Still re-checked
-		 *  against `parsed` below, so a stale id can't collide. */
-		id?: string;
 	}
 ): string | null {
 	const parsed = parseFountain(text);
-	const seen = allLoomIds(parsed);
-	const id = fields.id && !seen.has(fields.id) ? fields.id : freshLoomId(seen);
+	const id = freshLoomId(allLoomIds(parsed));
 	const title = fields.title.trim();
 	const label = `>**${title}**<`;
 
@@ -2412,8 +2404,10 @@ export function insertBranch(
 		// once a group is down to 0 or 1 branch.
 		// No blank line between the tag and the label — they sit adjacent
 		// (`collapseBranchBlankLines` normalizes a script that has one).
-		const block = [`### ${title} [[loom:${id}]]`, `= branch: ${fields.branchValue}`, label, '', '= gather', ''];
-		lines.splice(anchor.line + 1, 0, ...block);
+		const heading = `### ${title} [[loom:${id}]]`;
+		const block = [heading, `= branch: ${fields.branchValue}`, label, ...EMPTY_BRANCH_BODY, '= gather', ''];
+		const needsBlank = (lines[anchor.line] ?? '').trim() !== '';
+		lines.splice(anchor.line + 1, 0, ...(needsBlank ? [''] : []), ...block);
 		return lines.join('\n');
 	}
 
@@ -2427,13 +2421,13 @@ export function insertBranch(
 	if (bounds.gatherLine !== null) {
 		const insertAt = bounds.gatherLine;
 		const needsLeadingBlank = lines[insertAt - 1]?.trim() !== '';
-		lines.splice(insertAt, 0, ...(needsLeadingBlank ? [''] : []), heading, tag, label, '');
+		lines.splice(insertAt, 0, ...(needsLeadingBlank ? [''] : []), heading, tag, label, ...EMPTY_BRANCH_BODY);
 		return lines.join('\n');
 	}
 
 	const insertAt = bounds.end;
 	const needsLeadingBlank = insertAt > 0 && lines[insertAt - 1]?.trim() !== '';
-	lines.splice(insertAt, 0, ...(needsLeadingBlank ? [''] : []), heading, tag, label, '', '= gather', '');
+	lines.splice(insertAt, 0, ...(needsLeadingBlank ? [''] : []), heading, tag, label, ...EMPTY_BRANCH_BODY, '= gather', '');
 	return lines.join('\n');
 }
 
@@ -2503,10 +2497,9 @@ export function promoteTypedBranch(
 	const comboKey = branchComboKey(
 		`${TYPED_BRANCH_PLACEHOLDER_IDENTIFIER}-${TYPED_BRANCH_PLACEHOLDER_SUBIDENTIFIER}-1`
 	);
-	const number = String(nextComboNumber(parsed, comboKey)).padStart(2, '0');
-	const branchValue = `${TYPED_BRANCH_PLACEHOLDER_IDENTIFIER}-${TYPED_BRANCH_PLACEHOLDER_SUBIDENTIFIER}-${number}`;
+	const branchValue = `${comboKey}-${nextComboNumber(parsed, comboKey)}`;
 	const heading = `${'#'.repeat(Math.max(1, level))} ${trimmedTitle} [[loom:${id}]]`;
-	const block = [heading, `= branch: ${branchValue}`, label, '', '= gather', ''];
+	const block = [heading, `= branch: ${branchValue}`, label, ...EMPTY_BRANCH_BODY, '= gather', ''];
 	lines.splice(headingLine0, 2, ...block);
 	return { text: lines.join('\n'), id };
 }
@@ -2590,11 +2583,9 @@ export function copyBranchGroup(text: string, groupId: string): string | null {
  * "next" — `renumberBranchGroups` tolerates the same gap). Every branch
  * section gets a fresh `[[loom:<id>]]` either way.
  *
- * **Two trailing blank lines + `cursorLine`**: the pasted group's card
- * (`branch-overlay.tsx`) settles its height a render or two after the paste,
- * so a single blank line could sit under it with nowhere to click.
- * `cursorLine` (0-based, whole-document) is the farther blank line, for the
- * caller to put the cursor on once the write lands.
+ * **Two trailing blank lines + `cursorLine`**: text needs an empty line between
+ * it and the gather above, so the cursor goes on the farther one (0-based,
+ * whole-document).
  */
 export function pasteBranchGroup(
 	text: string,
@@ -2638,91 +2629,39 @@ export function pasteBranchGroup(
 	return { text: lines.join('\n'), cursorLine };
 }
 
-/** The line right after a branch section's own `= branch:` tag AND printed
- *  `>**Title**<` label (whichever of the two currently exist — mirrors
- *  `applyBranchLabels`'s own tolerant walk, which finds the same boundary to
- *  know where ITS OWN label belongs), WITHOUT consuming any blank lines past
- *  it. Deliberately stops there rather than also walking past the blank(s)
- *  separating the label from the body: a first version did, and clamping
- *  that walk to `spanEnd` (needed for a branch whose body is currently
- *  empty) silently discarded which line the separating blank actually
- *  lived at whenever the label's own trailing blank happened to sit AT
- *  `spanEnd` itself (the branch is the last in the document with nothing
- *  after it, or the last branch before a gather) — `replaceBranchBody`
- *  would then insert new body content BEFORE that still-physically-present
- *  blank rather than after it, producing `label` immediately glued to the
- *  new body text with the "separator" blank stranded AFTER it instead. The
- *  fix used here matches `replaceSceneBody`'s own contract: never try to
- *  detect or reuse whatever blank spacing currently exists — the WRITE side
- *  always inserts its own canonical single blank, and the READ side just
- *  skips past however many blanks happen to be there right now. */
+/** The line after a branch's heading, `= branch:` tag and printed title
+ *  (whichever of the last two are there). It doesn't go past the empty lines
+ *  before the text: which of them belong to the text can't be told here. */
 export function branchLabelEndLine(lines: string[], sectionLine: number): number {
 	const { at, isLabel } = labelAfter(lines, sectionLine, true);
 	return isLabel ? at + 1 : at;
 }
 
-/** A branch's own content span end (exclusive) — the next sibling's own
- *  heading line, or, for the LAST branch, right where the group's `= gather`
- *  line sits (NOT `bounds.end`, which is one PAST gather — that inclusive
- *  bound is what `reorderBranchGroup`'s own block-capture wants, since it
- *  explicitly strips the gather text back out of what it captures; a body
- *  read/write must never include the group's own closing marker as if it
- *  were prose). Falls back to `bounds.end` only when there's no gather
- *  either (a lone, still-ungathered branch). */
-function branchSpanEnd(
-	bounds: BranchGroupBounds,
-	idx: number
-): number {
-	if (idx + 1 < bounds.branches.length) return bounds.branches[idx + 1].line;
-	return bounds.gatherLine ?? bounds.end;
-}
-
-/**
- * One specific branch's own BODY text — everything after its heading,
- * `= branch:` tag, and printed label, through the line before its next
- * sibling's own heading (or the group's own gather line, for the LAST
- * branch) — never the tag/label/heading/gather themselves. The modular
- * branch editor's own opaque overlay panel (branch-overlay.tsx) reads this
- * to feed its body textarea, mirroring `sceneScriptText`'s own heading-vs-
- * body split for a Scene.
- */
-export function branchBodyText(text: string, sectionId: string): string | null {
+/** The lines a choice's rows are drawn over in the editor, as runs of neighbours
+ *  (0-based, `last` included): each branch's heading, id and printed title, and
+ *  the gather line. `whole` is the choice from its first line to its last. */
+export function branchRowRuns(text: string): { first: number; last: number; whole: [number, number] }[] {
 	const parsed = parseFountain(text);
-	const section = parsed.sections.find((sec) => sec.loomId === sectionId && sec.branchGroup !== null);
-	if (!section || section.branchGroup === null) return null;
-	const bounds = branchGroupBounds(parsed, section.branchGroup);
-	if (!bounds) return null;
-	const idx = bounds.branches.findIndex((b) => b.loomId === sectionId);
-	const spanEnd = branchSpanEnd(bounds, idx);
 	const lines = text.split(/\r?\n/);
-	let bodyStart = Math.min(branchLabelEndLine(lines, section.line), spanEnd);
-	while (bodyStart < spanEnd && lines[bodyStart].trim() === '') bodyStart++;
-	return lines
-		.slice(bodyStart, spanEnd)
-		.join('\n')
-		.replace(/\s+$/, '');
-}
-
-/**
- * Replaces one branch's own BODY text in place, leaving its heading,
- * `= branch:` tag, and printed label untouched — the write half of
- * `branchBodyText`, mirroring `replaceSceneBody`: the splice starts right
- * after the label (`branchLabelEndLine`, never reusing whatever blank spacing
- * sits there) and always inserts a fresh canonical blank before and after.
- */
-export function replaceBranchBody(text: string, sectionId: string, body: string): string | null {
-	const parsed = parseFountain(text);
-	const section = parsed.sections.find((sec) => sec.loomId === sectionId && sec.branchGroup !== null);
-	if (!section || section.branchGroup === null) return null;
-	const bounds = branchGroupBounds(parsed, section.branchGroup);
-	if (!bounds) return null;
-	const idx = bounds.branches.findIndex((b) => b.loomId === sectionId);
-	const spanEnd = branchSpanEnd(bounds, idx);
-	const lines = text.split(/\r?\n/);
-	const labelEnd = Math.min(branchLabelEndLine(lines, section.line), spanEnd);
-	const next = body.replace(/\s+$/, '').split('\n');
-	lines.splice(labelEnd, spanEnd - labelEnd, '', ...next, '');
-	return lines.join('\n');
+	const runs: { first: number; last: number; whole: [number, number] }[] = [];
+	const add = (first: number, last: number, whole: [number, number]) => {
+		const before = runs[runs.length - 1];
+		if (before?.whole === whole && before.last + 1 === first) before.last = last;
+		else runs.push({ first, last, whole });
+	};
+	for (const group of new Set(parsed.sections.map((s) => s.branchGroup))) {
+		const bounds = group === null ? null : branchGroupBounds(parsed, group);
+		if (!bounds) continue;
+		const whole: [number, number] = [bounds.start, bounds.end - 1];
+		bounds.branches.forEach(({ line }, i) => {
+			const next = bounds.branches[i + 1]?.line ?? bounds.gatherLine ?? bounds.end;
+			const label = Math.min(branchLabelEndLine(lines, line), next) - 1;
+			const labelled = label > line + 1 && /^>.*<$/.test(lines[label].trim());
+			add(line, labelled ? label : line + 1, whole);
+		});
+		if (bounds.gatherLine !== null) add(bounds.gatherLine, bounds.gatherLine, whole);
+	}
+	return runs;
 }
 
 /** One entry in the top-level document sequence — an act (its whole

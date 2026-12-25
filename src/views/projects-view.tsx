@@ -13,7 +13,7 @@ import {
 	projectFormLabel,
 	projectKindLabel,
 } from '../project-kind';
-import { ConfirmModal, SetupProjectModal, TextInputModal, moment, scriptLanguageName, setScriptLanguage } from '../project';
+import { ConfirmModal, SetupProjectModal, TextInputModal, moment, scriptLanguageName, setScriptLanguage, trash } from '../project';
 import { CalendarModal } from './story-date-field';
 import { SCRIPT_LANGUAGES } from '../fountain';
 import { sanitizeFileName } from '../naming';
@@ -126,7 +126,7 @@ function confirmDelete(plugin: LoomLoomPlugin, project: ProjectDef): void {
 			if (!(folder instanceof TFolder)) return;
 			plugin.deletePromptPause++;
 			try {
-				await plugin.app.fileManager.trashFile(folder);
+				await trash(plugin.app, folder);
 			} catch (err) {
 				console.error('Loom Loom: failed to delete project', err);
 				new Notice(t('view.projects.deleteFailed'));

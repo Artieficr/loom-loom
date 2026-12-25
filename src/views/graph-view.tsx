@@ -2715,6 +2715,8 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 										max={1}
 										step={0.05}
 										value={timelineZoom}
+										// How far Obsidian colours the slider's track.
+										style={{ '--slider-fill-ratio': (timelineZoom - 0.4) / 0.6 } as CSSProperties}
 										aria-label={t('view.graph.zoomTimeline')}
 										onChange={(e) => setTimelineZoom(parseFloat(e.target.value))}
 									/>

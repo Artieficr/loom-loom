@@ -23,13 +23,17 @@ import { LOOM_ID_RE_G, findAnnotationSpans } from '../fountain';
 import type { AltTextEntry, CommentEntry } from './script-notes';
 import {
 	annotationSpanDecorations,
+	changesTo,
+	commentHandles,
+	hiddenMarks,
 	insertMarkerPair,
 	makeAnnotationGutter,
-	makeAnnotationHandlesOverlay,
 	partiallyOverlaps,
+	protectHidden,
 	refreshAnnotations,
 	scrollWithinEditor,
-	syncHandlesOnPageScroll,
+	searchHit,
+	showHit,
 } from './annotation-cm6';
 import { LinkSuggestEntry, buildLinkSuggestExtension } from './link-suggest-cm6';
 
@@ -796,6 +800,8 @@ function linkCompletion(
  *  Fountain-specific methods this field has no equivalent need for. */
 export interface MarkdownFieldHandle {
 	scrollToPos: (pos: number) => void;
+	/** Marks what a search found and brings it in sight; `null` takes the mark away. */
+	showHit: (hit: { from: number; to: number } | null) => void;
 	/** Focuses the field with the cursor placed at the very end of the
 	 *  document — for a caller that wants typing to be possible the instant
 	 *  it opens, with no click needed first (Quick Notes' own panel). */
@@ -1186,8 +1192,6 @@ export const MarkdownField = forwardRef<MarkdownFieldHandle, {
 				})
 			: null;
 
-		const annotationHandlesOverlay = makeAnnotationHandlesOverlay('md');
-
 		// Ambient link suggester (link-suggest-cm6.ts) — only ever mounted into
 		// the editable extensions branch below (see there). Corpus cached keyed
 		// on `namesRef.current`'s own reference identity: `names` is memoized by
@@ -1244,6 +1248,7 @@ export const MarkdownField = forwardRef<MarkdownFieldHandle, {
 							linkLabelsFacet.of(linkLabelsRef),
 							EditorView.lineWrapping,
 							scrollWithinEditor,
+							searchHit,
 							cmPlaceholder(placeholder ?? ''),
 							livePreview,
 							annotationDecorations,
@@ -1284,11 +1289,13 @@ export const MarkdownField = forwardRef<MarkdownFieldHandle, {
 							linkLabelsFacet.of(linkLabelsRef),
 							EditorView.lineWrapping,
 							scrollWithinEditor,
+							searchHit,
 							cmPlaceholder(placeholder ?? ''),
 							livePreview,
 							annotationDecorations,
 							...(annotationGutterExt ? [annotationGutterExt] : []),
-							annotationHandlesOverlay,
+							commentHandles(),
+							protectHidden(hiddenMarks),
 							linkSuggestExt,
 							bracketPairing,
 							pairDeletion,
@@ -1337,10 +1344,7 @@ export const MarkdownField = forwardRef<MarkdownFieldHandle, {
 			}),
 		});
 		viewRef.current = view;
-		// The handle overlay is only mounted when editable.
-		const stopScrollSync = readOnly ? null : syncHandlesOnPageScroll(view, annotationHandlesOverlay);
 		return () => {
-			stopScrollSync?.();
 			popScope();
 			// Explicit, rather than relying on `destroy()`'s native blur: a caller
 			// that commits only on blur must still flush what it buffered on
@@ -1368,7 +1372,7 @@ export const MarkdownField = forwardRef<MarkdownFieldHandle, {
 		if (!view || view.hasFocus) return;
 		const current = view.state.doc.toString();
 		if (current !== value) {
-			view.dispatch({ changes: { from: 0, to: current.length, insert: value }, userEvent: 'loom.externalSync' });
+			view.dispatch({ changes: changesTo(current, value), filter: false, userEvent: 'loom.externalSync' });
 		}
 	}, [value]);
 
@@ -1380,6 +1384,7 @@ export const MarkdownField = forwardRef<MarkdownFieldHandle, {
 				if (!view) return;
 				view.dispatch({ effects: EditorView.scrollIntoView(pos, { y: 'center' }) });
 			},
+			showHit: (hit) => showHit(viewRef.current, hit),
 			focusEnd: () => {
 				const view = viewRef.current;
 				if (!view) return;

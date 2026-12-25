@@ -6,8 +6,8 @@
  * decoration/gutter code for its grammar stays in that field.
  */
 
-import { StateEffect, Text } from '@codemirror/state';
-import { Decoration, EditorView, GutterMarker, ViewPlugin, ViewUpdate, gutter } from '@codemirror/view';
+import { ChangeSpec, EditorSelection, EditorState, Extension, Prec, StateEffect, StateField, Text } from '@codemirror/state';
+import { Decoration, DecorationSet, EditorView, GutterMarker, RectangleMarker, gutter, keymap, layer } from '@codemirror/view';
 import { Notice, setIcon } from 'obsidian';
 import { AnnotationSpan, findAnnotationSpans, newSceneId } from '../fountain';
 import { t } from '../i18n';
@@ -105,282 +105,260 @@ class AnnotationGutterMarker extends GutterMarker {
 	}
 }
 
-/**
- * CM6's default scroll-into-view walks up EVERY scrollable ancestor of
- * `view.scrollDOM` (like native `Element.scrollIntoView`), dragging
- * Obsidian's outer page scroll along on every search jump or nav click
- * (`scrollIntoContainer` in common.tsx handles plain DOM). This handler
- * scrolls `view.scrollDOM` only and returns `true` so CM6 doesn't fall
- * through to its own ancestor walk.
- */
-export const scrollWithinEditor = EditorView.scrollHandler.of((view, range, target) => {
-	// CM6 calls every registered `scrollHandler` from INSIDE `docView.scrollIntoView`,
-	// which itself runs from `EditorView.measure()` at a point where
-	// `updateState` has already been set to `Updating` for that measure pass
-	// (reset to `Idle` only in `measure()`'s own `finally`, after every
-	// handler has already run) — confirmed by reading CM6's own source, not
-	// just observed live. `view.coordsAtPos`/`posAtCoords` unconditionally
-	// call `readMeasured()` first, which throws whenever `updateState ==
-	// Updating` — so calling either of those from THIS handler throws on
-	// essentially every scroll-into-view request, not just an early/
-	// first-open one, which is what silently ate every attempt at restoring
-	// a remembered scroll position. `view.lineBlockAt(pos)` sidesteps this
-	// entirely: it's a pure lookup against CM6's already-current internal
-	// height map (`viewState.heightMap`, freshly rebuilt earlier in this
-	// same `measure()` pass), calls no DOM-measuring API, and — unlike
-	// `coordsAtPos` — never calls `readMeasured()` at all, so it's always
-	// safe here. Its `top`/`bottom` are DOCUMENT-relative (top of the whole
-	// scrollable content == 0), the same coordinate space `scroller.scrollTop`
-	// already lives in, so the rest of this works entirely in that space and
-	// never needs `getBoundingClientRect()` on the target at all — only on
-	// `scroller`/`view.contentDOM` once, to find the constant offset between
-	// the two (plain DOM reads, unrelated to CM6's guard, always safe).
-	const scroller = view.scrollDOM;
-	const headBlock = view.lineBlockAt(range.head);
-	let top = headBlock.top;
-	let bottom = headBlock.bottom;
-	if (!range.empty) {
-		const anchorBlock = view.lineBlockAt(range.anchor);
-		top = Math.min(top, anchorBlock.top);
-		bottom = Math.max(bottom, anchorBlock.bottom);
+/** The box a field's text scrolls in: its own, that of the printed pages, or the
+ *  page around a note. A writing box never moves the page it's on. */
+function scrollBoxOf(view: EditorView): HTMLElement {
+	for (let el: HTMLElement | null = view.scrollDOM; el && !el.hasClass('loom-scene-script'); el = el.parentElement) {
+		const scrolls = el.scrollHeight > el.clientHeight + 1 && /auto|scroll/.test(el.win.getComputedStyle(el).overflowY);
+		if (scrolls || el.hasClass('loom-screenplay')) return el;
 	}
-	const scrollerRect = scroller.getBoundingClientRect();
-	const contentRect = view.contentDOM.getBoundingClientRect();
-	// Constant regardless of current scroll position — see comment above.
-	const docTopOffset = contentRect.top - scrollerRect.top + scroller.scrollTop;
-	const visibleDocTop = scroller.scrollTop - docTopOffset;
-	const visibleDocBottom = visibleDocTop + scroller.clientHeight;
-	const yMargin = target.yMargin;
-	let moveY = 0;
-	if (target.y === 'nearest') {
-		if (top < visibleDocTop + yMargin) {
-			moveY = top - (visibleDocTop + yMargin);
-		} else if (bottom > visibleDocBottom - yMargin) {
-			moveY = bottom - visibleDocBottom + yMargin;
-		}
-	} else {
-		const rectHeight = bottom - top;
-		const boundingHeight = scroller.clientHeight;
-		const targetTop =
-			target.y === 'center' && rectHeight <= boundingHeight
-				? top + rectHeight / 2 - boundingHeight / 2
-				: target.y === 'start'
-					? top - yMargin
-					: bottom - boundingHeight + yMargin;
-		moveY = targetTop - visibleDocTop;
-	}
-	if (moveY) scroller.scrollTop += moveY;
+	return view.scrollDOM;
+}
+
+/** Keeps the cursor, or a place that was asked for, in sight. By itself CM6 would
+ *  scroll every box around the field too, and carry the tabs and tools away. */
+export const scrollWithinEditor = EditorView.scrollHandler.of((view, range, { y, yMargin }) => {
+	/** Where a place is on screen. CM6 is still measuring here and `coordsAtPos`
+	 *  would throw, so the page is asked. The whole paragraph won't do: one taller
+	 *  than the box would take the cursor out of sight with every letter. */
+	const placeOf = (pos: number, side: number): { top: number; bottom: number } => {
+		const { node, offset } = view.domAtPos(pos, side < 0 ? -1 : 1);
+		const spot = view.dom.doc.createRange();
+		spot.setStart(node, offset);
+		const rects = spot.getClientRects();
+		if (rects.length > 0) return rects[side < 0 ? 0 : rects.length - 1];
+		// No letter next to it: an empty line.
+		const line = view.lineBlockAt(pos);
+		return { top: view.documentTop + line.top, bottom: view.documentTop + line.bottom };
+	};
+	const head = placeOf(range.head, range.assoc || (range.head > range.anchor ? -1 : 1));
+	const anchor = range.empty ? head : placeOf(range.anchor, range.anchor > range.head ? -1 : 1);
+	const box = scrollBoxOf(view);
+	const boxTop = box.getBoundingClientRect().top + box.clientTop;
+	// How far it is from the box's upper and lower edge, less than 0 being above them.
+	const top = Math.min(head.top, anchor.top) - boxTop;
+	const bottom = Math.max(head.bottom, anchor.bottom) - boxTop - box.clientHeight;
+	const move =
+		y === 'center'
+			? (top + bottom) / 2
+			: y === 'start' || (y === 'nearest' && top < yMargin)
+				? top - yMargin
+				: y === 'end' || bottom > -yMargin
+					? bottom + yMargin
+					: 0;
+	// The heights further on are only known once they're drawn, so no gliding there.
+	if (move) box.scrollBy({ top: move, behavior: 'instant' });
 	return true;
 });
 
-/** Comment-span drag handles for one CM6 field — `prefix` picks the field's
- *  own CSS class family (`loom-fountain-…` / `loom-md-…`). */
-export function makeAnnotationHandlesOverlay(prefix: 'fountain' | 'md') {
-	/** Drags a COMMENT span's start or end boundary to wherever the pointer
-	 *  ends up — the marker TOKEN itself relocates (delete from its old spot,
-	 *  insert at the new one), never the surrounding prose. Alt-text spans get
-	 *  no handle: their coverage is fixed to the text that has alternatives.
-	 *  Pointer capture is set on the handle itself, so every later pointer
-	 *  event arrives here wherever the cursor goes.
-	 *
-	 *  A thin fixed-position bar (plain DOM) previews the drop point; the
-	 *  document changes once, on drop. Dropping back on the starting position,
-	 *  or where the span would partially overlap a DIFFERENT one (nesting is
-	 *  fine — the creation-time invariant), is a no-op (with a `Notice` for an
-	 *  overlap). */
-	function startAnnotationHandleDrag(view: EditorView, id: string, edge: 'start' | 'end', handleEl: HTMLElement) {
-		const preview = view.dom.doc.body.createDiv({ cls: `loom-${prefix}-annotation-drag-preview` });
-		let lastTarget: number | null = null;
+const markHit = StateEffect.define<{ from: number; to: number } | null>();
 
-		// The span's own position can't change mid-drag — nothing else
-		// dispatches a document edit while this gesture is in progress, only
-		// `finish` does and only once, on drop — so finding it here ONCE
-		// (rather than re-parsing the whole document on every `pointermove`)
-		// is exact, not an approximation.
-		const span = findAnnotationSpans(view.state.doc.toString()).find((s) => s.kind === 'comment' && s.id === id);
-		if (!span) return;
+/** What `showHit` marks in a field. Innermost, so its color wins over a link's. */
+export const searchHit: Extension = Prec.highest(
+	StateField.define<DecorationSet>({
+		create: () => Decoration.none,
+		update: (marks, tr) => {
+			const asked = tr.effects.find((e) => e.is(markHit));
+			if (!asked) return marks.map(tr.changes);
+			const hit = asked.value;
+			return hit && hit.from < hit.to
+				? Decoration.set(Decoration.mark({ class: 'loom-found' }).range(hit.from, hit.to))
+				: Decoration.none;
+		},
+		provide: (field) => EditorView.decorations.from(field),
+	})
+);
 
-		const clampTarget = (raw: number) =>
-			edge === 'start'
-				? Math.max(0, Math.min(raw, span.contentTo - 1))
-				: Math.max(span.contentFrom + 1, Math.min(raw, view.state.doc.length));
+/** Shows what a search found, or takes the mark away. The focus stays in the search
+ *  box: with the words selected in the text, the next Enter would type over them. */
+export function showHit(view: EditorView | null, hit: { from: number; to: number } | null): void {
+	view?.dispatch({
+		effects: hit ? [markHit.of(hit), EditorView.scrollIntoView(hit.from, { y: 'center' })] : markHit.of(null),
+	});
+}
+
+/**
+ * The ends of the comment the cursor is in, to drag. Drawn in a layer of the
+ * editor itself, so they scroll with the text, are covered by whatever covers
+ * it and go when its tab does. A widget inside the text would take room there
+ * and break where a click lands.
+ */
+export function commentHandles(): Extension {
+	/** The end being dragged and where it would land. */
+	let drag: { edge: 'start' | 'end'; pos: number } | null = null;
+
+	const commentAtCursor = (state: EditorState) => {
+		const { from, to } = state.selection.main;
+		return findAnnotationSpans(state.doc.toString())
+			.filter((s) => s.kind === 'comment' && s.contentFrom < s.contentTo && s.contentFrom <= from && s.contentTo >= to)
+			.sort((a, b) => a.contentTo - a.contentFrom - (b.contentTo - b.contentFrom))[0];
+	};
+
+	const startDrag = (view: EditorView, event: PointerEvent) => {
+		const handle = event.target as HTMLElement;
+		const span = commentAtCursor(view.state);
+		if (!span || !handle.hasClass('loom-comment-handle')) return;
+		event.preventDefault();
+		event.stopPropagation();
+		handle.setPointerCapture(event.pointerId);
+		const edge = handle.hasClass('is-start') ? 'start' : 'end';
+		const home = edge === 'start' ? span.contentFrom : span.contentTo;
+		drag = { edge, pos: home };
 
 		const onMove = (e: PointerEvent) => {
-			const raw = view.posAtCoords({ x: e.clientX, y: e.clientY });
-			if (raw == null) return;
-			const target = clampTarget(raw);
-			lastTarget = target;
-			const coords = view.coordsAtPos(target);
-			if (!coords) {
-				preview.setCssProps({ display: 'none' });
-				return;
+			const at = view.posAtCoords({ x: e.clientX, y: e.clientY });
+			if (at === null || !drag) return;
+			const pos = edge === 'start' ? Math.min(at, span.contentTo - 1) : Math.max(at, span.contentFrom + 1);
+			let hidden = false;
+			for (const ranges of view.state.facet(EditorView.atomicRanges)) {
+				ranges(view).between(pos, pos, (from, to) => {
+					if (from < pos && to > pos) hidden = true;
+				});
 			}
-			preview.setCssProps({ display: 'block' });
-			preview.style.left = `${coords.left}px`;
-			preview.style.top = `${coords.top}px`;
-			preview.style.height = `${coords.bottom - coords.top}px`;
+			if (hidden || pos === drag.pos) return;
+			drag.pos = pos;
+			view.dispatch({ effects: refreshAnnotations.of(null) });
 		};
-
-		const finish = (commit: boolean) => {
-			handleEl.removeEventListener('pointermove', onMove);
-			handleEl.removeEventListener('pointerup', onUp);
-			handleEl.removeEventListener('pointercancel', onCancel);
-			preview.remove();
-			if (!commit || lastTarget == null) return;
-			const target = lastTarget;
-			const markerFrom = edge === 'start' ? span.from : span.contentTo;
-			const markerTo = edge === 'start' ? span.contentFrom : span.to;
-			if (target === markerFrom) return; // dropped back where it started
-			const text = view.state.doc.toString();
-			const markerText = text.slice(markerFrom, markerTo);
-			const newContentFrom = edge === 'start' ? target : span.contentFrom;
-			const newContentTo = edge === 'end' ? target : span.contentTo;
-			const overlaps = findAnnotationSpans(text).some((s) => {
-				if (s.kind === 'comment' && s.id === id) return false;
-				return partiallyOverlaps(newContentFrom, newContentTo, s.contentFrom, s.contentTo);
-			});
-			if (overlaps) {
+		const finish = (e: PointerEvent) => {
+			handle.removeEventListener('pointermove', onMove);
+			handle.removeEventListener('pointerup', finish);
+			handle.removeEventListener('pointercancel', finish);
+			const target = e.type === 'pointerup' && drag ? drag.pos : home;
+			drag = null;
+			const [from, to] = edge === 'start' ? [span.from, span.contentFrom] : [span.contentTo, span.to];
+			const others = findAnnotationSpans(view.state.doc.toString()).filter((s) => s.id !== span.id);
+			const [start, end] = edge === 'start' ? [target, span.contentTo] : [span.contentFrom, target];
+			if (others.some((s) => partiallyOverlaps(start, end, s.contentFrom, s.contentTo))) {
 				new Notice(t('view.script.overlapNotice.resize'));
-				return;
+			} else if (target !== home) {
+				view.dispatch({
+					changes: [
+						{ from, to },
+						{ from: target, insert: view.state.sliceDoc(from, to) },
+					],
+					filter: false,
+				});
 			}
-			view.dispatch({
-				changes: [
-					{ from: markerFrom, to: markerTo, insert: '' },
-					{ from: target, insert: markerText },
-				],
-			});
+			const moved = findAnnotationSpans(view.state.doc.toString()).find((s) => s.id === span.id);
+			if (moved) view.dispatch({ selection: { anchor: edge === 'start' ? moved.contentFrom : moved.contentTo } });
+			view.focus();
 		};
-		const onUp = () => finish(true);
-		const onCancel = () => finish(false);
-		handleEl.addEventListener('pointermove', onMove);
-		handleEl.addEventListener('pointerup', onUp);
-		handleEl.addEventListener('pointercancel', onCancel);
+		handle.addEventListener('pointermove', onMove);
+		handle.addEventListener('pointerup', finish);
+		handle.addEventListener('pointercancel', finish);
+	};
+
+	return layer({
+		above: true,
+		class: 'loom-comment-handles',
+		mount: (dom, view) => dom.addEventListener('pointerdown', (e) => startDrag(view, e)),
+		update: (update) =>
+			update.docChanged ||
+			update.selectionSet ||
+			update.focusChanged ||
+			update.transactions.some((tr) => tr.effects.some((e) => e.is(refreshAnnotations))),
+		markers: (view) => {
+			const span = view.hasFocus || drag ? commentAtCursor(view.state) : undefined;
+			if (!span) return [];
+			return (['start', 'end'] as const).flatMap((edge) => {
+				const pos = drag?.edge === edge ? drag.pos : edge === 'start' ? span.contentFrom : span.contentTo;
+				const at = EditorSelection.cursor(pos, edge === 'start' ? 1 : -1);
+				return RectangleMarker.forRange(view, `loom-comment-handle is-${edge}`, at);
+			});
+		},
+	});
+}
+
+/** A stretch of the text that's hidden, or drawn over by a widget. */
+export interface HiddenText {
+	from: number;
+	to: number;
+	/** Deleting all of this takes the hidden part along; anything less leaves it. */
+	whole: { from: number; to: number };
+	/** Deleting stops in front of it, where a mark inside a line is stepped over. */
+	stop?: boolean;
+}
+
+/** Keeps the cursor, typing and deleting out of hidden text: nobody sees what
+ *  they'd break there. A change made by a button passes `filter: false`. */
+export function protectHidden(find: (doc: Text) => HiddenText[]): Extension {
+	const atom = Decoration.mark({});
+	const hidden = StateField.define<{ list: HiddenText[]; atoms: DecorationSet }>({
+		create: (state) => read(state.doc),
+		update: (value, tr) => (tr.docChanged ? read(tr.newDoc) : value),
+	});
+	const read = (doc: Text) => {
+		const list = find(doc).sort((a, b) => a.from - b.from);
+		return { list, atoms: Decoration.set(list.map((h) => atom.range(h.from, h.to))) };
+	};
+	/** Backspace and Delete next to a mark inside a line take the letter behind it:
+	 *  the cursor goes past the mark first, then the key does what it does. */
+	const pastMarks = (view: EditorView, event: KeyboardEvent): boolean => {
+		const forward = event.key === 'Delete';
+		const { main } = view.state.selection;
+		if ((!forward && event.key !== 'Backspace') || !main.empty) return false;
+		const marks = view.state.field(hidden).list.filter((h) => !h.stop);
+		let pos = main.head;
+		for (const h of forward ? marks : marks.reverse()) if (pos === (forward ? h.from : h.to)) pos = forward ? h.to : h.from;
+		if (pos !== main.head) view.dispatch({ selection: { anchor: pos } });
+		return false;
+	};
+	return [
+		hidden,
+		keymap.of([{ any: pastMarks }]),
+		EditorView.atomicRanges.of((view) => view.state.field(hidden).atoms),
+		EditorState.changeFilter.of((tr) => {
+			const { list } = tr.startState.field(hidden);
+			if (!tr.docChanged || list.length === 0) return true;
+			const changed: { from: number; to: number; text: boolean }[] = [];
+			tr.changes.iterChanges((from, to, _from, _to, inserted) => changed.push({ from, to, text: inserted.length > 0 }));
+			const kept = list.filter((h) => !changed.some((c) => c.from <= h.whole.from && c.to >= h.whole.to));
+			// New text that would land in there is refused with all that belongs to it,
+			// or moving a passage could delete it here without putting it there.
+			const lost = changed.some(
+				(c) => c.text && kept.some((h) => c.from < h.to && (c.from > h.from || (c.from === h.from && c.to > c.from)))
+			);
+			return lost ? false : kept.flatMap((h) => [h.from, h.to]);
+		}),
+		EditorState.transactionFilter.of((tr) => {
+			if (tr.docChanged || !tr.isUserEvent('delete')) return tr;
+			const a = tr.startState.selection.main.head;
+			const b = tr.newSelection.main.head;
+			const crosses = tr.startState.field(hidden).list.some((h) => h.stop && h.from < Math.max(a, b) && h.to > Math.min(a, b));
+			return crosses ? [] : tr;
+		}),
+	];
+}
+
+/** The marks around commented passages and alternatives, for `protectHidden`. */
+export const hiddenMarks = (doc: Text): HiddenText[] =>
+	findAnnotationSpans(doc.toString()).flatMap((s) => [
+		{ from: s.from, to: s.contentFrom, whole: { from: s.from, to: s.to } },
+		{ from: s.contentTo, to: s.to, whole: { from: s.from, to: s.to } },
+	]);
+
+/** The smallest change that turns the editor's text into `wanted`: line by line
+ *  when there are as many, else the stretch that differs. Whatever stands in
+ *  the rest keeps its place, a cursor or a field being typed in included. */
+export function changesTo(current: string, wanted: string): ChangeSpec[] {
+	const text = wanted.replace(/\r\n?/g, '\n');
+	const a = current.split('\n');
+	const b = text.split('\n');
+	const changes: ChangeSpec[] = [];
+	if (a.length === b.length) {
+		let pos = 0;
+		a.forEach((line, i) => {
+			if (line !== b[i]) changes.push({ from: pos, to: pos + line.length, insert: b[i] });
+			pos += line.length + 1;
+		});
+		return changes;
 	}
-
-	/**
-	 * Comment-span drag handles as a `position: fixed` overlay — plain DOM,
-	 * NOT `Decoration.widget`: even a zero-width inline widget takes real
-	 * space in CM6's content flow, and one at a span's `contentTo` (often a
-	 * wrapped line's end) broke click-to-caret on the paragraph's later wrapped
-	 * lines. Positioned from `coordsAtPos`, like the drag-preview bar.
-	 */
-	class AnnotationHandlesOverlay {
-		private els = new Map<string, HTMLElement>();
-		private destroyed = false;
-		private syncQueued = false;
-
-		constructor(private view: EditorView) {
-			this.scheduleSync();
-		}
-
-		update(update: ViewUpdate) {
-			if (
-				update.docChanged ||
-				update.viewportChanged ||
-				update.geometryChanged ||
-				update.transactions.some((tr) => tr.effects.some((e) => e.is(refreshAnnotations)))
-			) {
-				this.scheduleSync();
-			}
-		}
-
-		/** Every trigger (constructor and `update()` alike) goes through this
-		 *  coalesced scheduler — `sync()` reads layout via `coordsAtPos`, which
-		 *  CM6 forbids inside an update ("Reading the editor layout isn't
-		 *  allowed during an update"), and an early `update()` can land there.
-		 *  **`setTimeout`, never `requestAnimationFrame`**: CM6 measures in rAF
-		 *  too, so an rAF callback can land in the same forbidden frame. */
-		private scheduleSync() {
-			if (this.syncQueued) return;
-			this.syncQueued = true;
-			this.view.dom.win.setTimeout(() => {
-				this.syncQueued = false;
-				if (!this.destroyed) this.sync();
-			}, 0);
-		}
-
-		sync() {
-			// `syncHandlesOnPageScroll`'s deferred `sync()` can fire after
-			// `destroy()` (its document listener outlives the view); without this
-			// guard it would recreate handle spans on `document.body` that
-			// nothing ever removes.
-			if (this.destroyed) return;
-			const view = this.view;
-			// This view's DOM was permanently removed without `destroy()` ever
-			// firing on it — `destroyed` alone can't catch that. Clean up for
-			// good rather than positioning handles for a view nobody can ever
-			// see again.
-			if (!view.dom.isConnected) {
-				this.destroy();
-				return;
-			}
-			// A hidden background tab keeps its DOM (`offsetParent === null`),
-			// but these fixed handles on `document.body` aren't clipped by it and
-			// would float over the active tab. Hide, don't destroy — `sync()`
-			// repositions them when the tab is visible again.
-			if (view.dom.offsetParent === null) {
-				for (const el of this.els.values()) el.setCssProps({ display: 'none' });
-				return;
-			}
-			const text = view.state.doc.toString();
-			const spans = findAnnotationSpans(text).filter((s) => s.kind === 'comment' && s.contentFrom < s.contentTo);
-			const wanted = new Set<string>();
-			for (const span of spans) {
-				for (const edge of ['start', 'end'] as const) {
-					const key = `${span.id}:${edge}`;
-					wanted.add(key);
-					let el = this.els.get(key);
-					if (!el) {
-						el = view.dom.doc.body.createSpan({
-							cls: `loom-${prefix}-annotation-handle loom-${prefix}-annotation-handle-${edge}`,
-						});
-						el.dataset.loomAnnotationHandleId = span.id;
-						el.dataset.loomAnnotationHandleEdge = edge;
-						const { id } = span;
-						const handleEl = el;
-						handleEl.addEventListener('pointerdown', (e) => {
-							e.preventDefault();
-							e.stopPropagation();
-							handleEl.setPointerCapture(e.pointerId);
-							startAnnotationHandleDrag(view, id, edge, handleEl);
-						});
-						this.els.set(key, handleEl);
-					}
-					const pos = edge === 'start' ? span.contentFrom : span.contentTo;
-					// Backstop on top of the deferred scheduling: if `coordsAtPos`
-					// still throws, this frame's positioning is skipped and the next
-					// trigger tries again.
-					let coords: { left: number; top: number; bottom: number } | null = null;
-					try {
-						coords = view.coordsAtPos(pos, edge === 'start' ? 1 : -1);
-					} catch (e) {
-						console.error('Loom Loom: annotation handle could not read layout this frame', e);
-					}
-					if (coords) {
-						el.setCssProps({ display: 'block' });
-						el.style.left = `${coords.left}px`;
-						el.style.top = `${coords.top}px`;
-						el.style.height = `${coords.bottom - coords.top}px`;
-					} else {
-						el.setCssProps({ display: 'none' });
-					}
-				}
-			}
-			for (const [key, el] of this.els) {
-				if (!wanted.has(key)) {
-					el.remove();
-					this.els.delete(key);
-				}
-			}
-		}
-
-		destroy() {
-			this.destroyed = true;
-			for (const el of this.els.values()) el.remove();
-			this.els.clear();
-		}
-	}
-	return ViewPlugin.fromClass(AnnotationHandlesOverlay);
+	const shorter = Math.min(current.length, text.length);
+	let start = 0;
+	while (start < shorter && current[start] === text[start]) start++;
+	let end = 0;
+	while (end < shorter - start && current[current.length - 1 - end] === text[text.length - 1 - end]) end++;
+	return [{ from: start, to: current.length - end, insert: text.slice(start, text.length - end) }];
 }
 
 /** The right-side gutter for comment/alt-text icons — `side: 'after'` puts it
@@ -502,27 +480,4 @@ export function annotationSpanDecorations(
 		}
 	}
 	return entries;
-}
-
-/** Re-syncs the handle overlay when the OUTER page scrolls the editor around
- *  (its own `update()` only sees CM6-internal scroll). Capture-phase "any
- *  scroll" listener, deferred via `setTimeout` — never a direct `sync()` or
- *  rAF — since a native scroll can fire synchronously inside CM6's own
- *  scroll-into-view. `queued` coalesces one gesture. Returns the unsubscribe. */
-export function syncHandlesOnPageScroll(
-	view: EditorView,
-	overlay: ReturnType<typeof makeAnnotationHandlesOverlay>
-): () => void {
-	let queued = false;
-	const onAnyScroll = () => {
-		if (queued) return;
-		queued = true;
-		view.dom.win.setTimeout(() => {
-			queued = false;
-			view.plugin(overlay)?.sync();
-		}, 0);
-	};
-	const ownerDoc = view.dom.doc;
-	ownerDoc.addEventListener('scroll', onAnyScroll, true);
-	return () => ownerDoc.removeEventListener('scroll', onAnyScroll, true);
 }

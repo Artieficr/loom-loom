@@ -30,7 +30,7 @@ export function waitForMetadataSync(app: App, file: TFile, timeoutMs = 2000): Pr
 }
 
 /** Resolves `target` to a record, waiting out the metadata cache first when
- *  the note was only just written (a pick made through a "+ Create new"
+ *  the note was only just written (a pick made through a "New …"
  *  action isn't indexed yet the instant its `onCreated` fires). */
 export async function resolveFresh(
 	app: App,

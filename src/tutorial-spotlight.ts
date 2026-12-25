@@ -201,9 +201,12 @@ function contentRect(el: HTMLElement): DOMRect | null {
 	const walk = (node: Node) => {
 		for (const child of Array.from(node.childNodes)) {
 			if (child.nodeType === Node.TEXT_NODE) {
-				if (child.textContent?.trim()) {
+				if (child.textContent?.trim() && child.parentElement) {
 					range.selectNodeContents(child);
-					add(range.getBoundingClientRect());
+					const { x, y, width, height } = range.getBoundingClientRect();
+					// A line that's cut off with an ellipsis measures as all its text.
+					const end = child.parentElement.getBoundingClientRect().right;
+					add(new DOMRect(x, y, Math.max(0, Math.min(width, end - x)), height));
 				}
 			} else if (child.nodeType === Node.ELEMENT_NODE) {
 				const element = child as Element;

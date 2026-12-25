@@ -647,7 +647,11 @@ function EntityList({
 		<>
 			<SearchField placeholder={t('project.common.searchPlaceholder')} value={query} onChange={setQuery} />
 			<select className="dropdown" value={sort} onChange={(e) => setSort(e.target.value as SortMode)}>
-				{scripted ? <option value="order">{t('view.list.sort.scriptOrder')}</option> : null}
+				{scripted ? (
+					<option value="order">
+						{t(features(project?.config).book ? 'view.list.sort.bookOrder' : 'view.list.sort.scriptOrder')}
+					</option>
+				) : null}
 				{type === 'character' && characterAppearance ? (
 					<option value="appearance">{t('view.list.sort.appearance')}</option>
 				) : null}

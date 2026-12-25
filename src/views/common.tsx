@@ -607,7 +607,10 @@ export function SuggestInput({
 				}}
 				onFocus={() => setOpen(true)}
 				onPointerDown={() => setOpen(true)}
-				onBlur={onBlur}
+				onBlur={() => {
+					setOpen(false);
+					onBlur?.();
+				}}
 				onKeyDown={(e) => {
 					if (e.key === 'Escape') setOpen(false);
 					else if (e.key === 'ArrowDown') {
@@ -641,8 +644,16 @@ export function SuggestInput({
 			/>
 			{showMenu ? (
 				// preventDefault keeps focus in the input, so picking a
-				// suggestion isn't raced by the blur commit.
-				<div className="loom-combo-menu" role="listbox" id={listId} ref={menuRef} onMouseDown={(e) => e.preventDefault()}>
+				// suggestion isn't raced by the blur commit. A list long enough to
+				// scroll is a stop for Tab unless it says otherwise.
+				<div
+					className="loom-combo-menu"
+					role="listbox"
+					id={listId}
+					ref={menuRef}
+					tabIndex={-1}
+					onMouseDown={(e) => e.preventDefault()}
+				>
 					{action?.last ? null : actionRow}
 					{filtered.map((o, i) => (
 						<button
@@ -711,7 +722,7 @@ export function TypeFilter({
 
 /**
  * A search field with a list: typing filters it, the arrow keys move through
- * it, Enter takes what's highlighted (the first match, or "Create new" when
+ * it, Enter takes what's highlighted (the first match, or "New …" when
  * nothing matches). `quiet` is the "+ Add …" of a page: it reads like an add
  * button until it's typed in, and stands right after the chips it adds to.
  */
@@ -732,8 +743,8 @@ export function SearchableSelect({
 	 *  kind of thing a result is); it isn't searched. */
 	options: { value: string; label: string; hint?: string }[];
 	onPick: (value: string) => void;
-	/** Extra entry at the top of the list ("+ Create new …"); it's handed what
-	 *  was typed, and says so when `named`. */
+	/** Extra entry at the top of the list that makes what isn't there yet; it's
+	 *  handed what was typed, and says so when `named`. */
 	action?: { label: string; onPick: (typed: string) => void; named?: boolean };
 	quiet?: boolean;
 	/** Looks like a search box: it finds and opens things, and adds none. */
@@ -828,7 +839,7 @@ export function SearchableSelect({
 				onKeyDown={onKeyDown}
 			/>
 			{open ? (
-				<div className="loom-combo-menu" role="listbox" id={listId} ref={menuRef}>
+				<div className="loom-combo-menu" role="listbox" id={listId} ref={menuRef} tabIndex={-1}>
 					{action ? (
 						<button
 							id={`${listId}--1`}
@@ -838,6 +849,7 @@ export function SearchableSelect({
 							className={cx('clickable-icon loom-combo-item loom-combo-action', at === -1 && 'loom-combo-item-active')}
 							onClick={() => choose(-1)}
 						>
+							<Icon name="plus" />
 							{action.named && typed !== '' ? `${action.label}: ${typed}` : action.label}
 						</button>
 					) : null}
