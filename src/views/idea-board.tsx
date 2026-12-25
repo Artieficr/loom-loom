@@ -19,29 +19,13 @@ import type { ProjectDef } from '../indexer';
 import { CreateEntityModal } from '../project';
 import { projectRoleType } from '../project-kind';
 import { advanceTutorial, currentTutorialStep } from '../tutorial';
-import type { EntityRecord } from '../types';
-import { StartCue, Truncated, scrollAtEdges, usePickUp } from './common';
+import { AddButton, NameLink, StartCue, Truncated, scrollAtEdges, usePickUp } from './common';
+import type { OutlineAct } from './outline';
 import type { LoomNavigator } from './react-view';
 import { mutateScriptNotes } from './script-notes';
 
 /** How long typing rests before the card is saved. */
 const SAVE_DELAY = 600;
-
-/** A scene or chapter, as the board shows it. */
-export interface BoardBeat {
-	id: string;
-	title: string;
-	/** What a click opens; undefined until its note is there. */
-	note: EntityRecord | undefined;
-	pages: string;
-}
-
-export interface BoardAct {
-	id: string;
-	title: string;
-	note: EntityRecord | undefined;
-	beats: BoardBeat[];
-}
 
 /** A place on the board: in front of `before`, or at the column's end. */
 interface Spot {
@@ -76,7 +60,7 @@ export function IdeaBoard({
 }: {
 	view: LoomNavigator;
 	project: ProjectDef;
-	acts: BoardAct[];
+	acts: OutlineAct[];
 	/** The cards in the Script Notes file. */
 	saved: IdeaCard[];
 	/** Moves a scene or chapter in the text. */
@@ -419,25 +403,22 @@ export function IdeaBoard({
 						>
 							<div className="loom-ideas-head">
 								{note ? (
-									<button className="loom-subloc-link" onClick={() => view.openEntity(note.path)}>
-										{act.title}
-									</button>
+									<NameLink text={act.title} onOpen={(newTab) => view.openEntity(note.path, newTab)} />
 								) : (
 									<span>{act ? act.title : t('view.ideas.unsorted')}</span>
 								)}
-								<span className="loom-ideas-count">{col.items.length}</span>
+								{col.items.length > 0 ? <span className="loom-count">{col.items.length}</span> : null}
 							</div>
+							{act || ideas.length > 0 ? null : <div className="loom-none">{t('view.ideas.hint')}</div>}
 							{col.items.map((id) => item(col, id))}
-							<button
-								className="loom-ideas-add"
+							<div
 								style={slide(col, null)}
 								// Keeps an empty card from vanishing, and this from jumping
 								// up, before the click arrives.
 								onMouseDown={(e) => e.preventDefault()}
-								onClick={() => addCard({ act: col.act, before: null })}
 							>
-								{t('view.ideas.addCard')}
-							</button>
+								<AddButton label={t('view.ideas.addCard')} onClick={() => addCard({ act: col.act, before: null })} />
+							</div>
 						</div>
 					);
 				})}

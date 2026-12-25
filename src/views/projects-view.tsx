@@ -1,16 +1,29 @@
-import { Keymap, Menu, Notice, TFile, TFolder, WorkspaceLeaf } from 'obsidian';
-import { KeyboardEvent, MouseEvent, ReactElement, useState } from 'react';
+import { Menu, Notice, TFolder, WorkspaceLeaf } from 'obsidian';
+import { ReactElement, useReducer } from 'react';
 import { VIEW_PROJECTS } from '../types';
-import { PROJECT_KINDS, PROJECT_KIND_META, ProjectKind, features, projectKindLabel } from '../project-kind';
-import { ConfirmModal, SetupProjectModal, scriptLanguageName, setScriptLanguage } from '../project';
+import {
+	PROJECT_FORMS,
+	PROJECT_FORM_META,
+	PROJECT_KINDS,
+	PROJECT_KIND_META,
+	ProjectForm,
+	ProjectKind,
+	features,
+	projectFormDescription,
+	projectFormLabel,
+	projectKindLabel,
+} from '../project-kind';
+import { ConfirmModal, SetupProjectModal, TextInputModal, moment, scriptLanguageName, setScriptLanguage } from '../project';
 import { CalendarModal } from './story-date-field';
 import { SCRIPT_LANGUAGES } from '../fountain';
+import { sanitizeFileName } from '../naming';
 import { SnapshotsModal } from '../snapshots';
 import { TutorialPickModal } from '../tutorial-project';
 import type { ProjectDef } from '../indexer';
-import { t } from '../i18n';
+import type LoomLoomPlugin from '../main';
+import { t, tn } from '../i18n';
 import { LoomReactView } from './react-view';
-import { Icon, StartGuide, systemOpen } from './common';
+import { AddButton, Grip, Icon, MoreButton, NameLink, Section, moveItem, systemOpen, wantsNewTab } from './common';
 import { useIndexVersion } from './hooks';
 
 /**
@@ -61,82 +74,118 @@ function sortedProjects(projects: ProjectDef[], order: string[]): ProjectDef[] {
 	return [...projects].sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name));
 }
 
+/** What can be done with a project: its row's menu here, and the "⋯" of its
+ *  Home page. */
+export function projectMenu(plugin: LoomLoomPlugin, project: ProjectDef): Menu {
+	const menu = new Menu();
+	const row = (title: string, icon: string, onClick: () => void) =>
+		menu.addItem((item) => item.setTitle(title).setIcon(icon).onClick(onClick));
+	row(t('view.list.rename'), 'pencil', () =>
+		new TextInputModal(plugin.app, {
+			title: t('view.list.renameTitle', { name: project.name }),
+			desc: t('view.projects.renameDetail'),
+			initial: project.name,
+			cta: t('view.list.rename'),
+			onSubmit: (name) => void plugin.renameProject(project, sanitizeFileName(name)),
+		}).open()
+	);
+	row(t('calendar.menu'), 'calendar', () => new CalendarModal(plugin, project).open());
+	row(t('view.projects.snapshots'), 'history', () => new SnapshotsModal(plugin, project).open());
+	row(t('common.showInSystemExplorer'), 'arrow-up-right', () => systemOpen(plugin.app, 'showInFolder', project.root));
+	if (features(project.config).script) {
+		menu.addSeparator();
+		for (const lang of SCRIPT_LANGUAGES) {
+			menu.addItem((item) =>
+				item
+					.setTitle(t('view.projects.scriptLanguage', { language: scriptLanguageName(lang) }))
+					.setChecked(project.config.scriptLanguage === lang)
+					.onClick(() => void setScriptLanguage(plugin, project, lang))
+			);
+		}
+	}
+	menu.addSeparator();
+	menu.addItem((item) =>
+		item
+			.setTitle(t('view.projects.delete'))
+			.setIcon('trash-2')
+			.setWarning(true)
+			.onClick(() => confirmDelete(plugin, project))
+	);
+	return menu;
+}
+
+/** Moves the whole project folder to the trash (recoverable from there), with
+ *  the outside-delete window held off — this delete is the user's own. */
+function confirmDelete(plugin: LoomLoomPlugin, project: ProjectDef): void {
+	new ConfirmModal(
+		plugin.app,
+		t('view.projects.deleteTitle'),
+		t('view.projects.deleteDetail', { name: project.name }),
+		async () => {
+			const folder = plugin.app.vault.getAbstractFileByPath(project.root);
+			if (!(folder instanceof TFolder)) return;
+			plugin.deletePromptPause++;
+			try {
+				await plugin.app.fileManager.trashFile(folder);
+			} catch (err) {
+				console.error('Loom Loom: failed to delete project', err);
+				new Notice(t('view.projects.deleteFailed'));
+				return;
+			} finally {
+				plugin.deletePromptPause--;
+			}
+			plugin.settings.projectOrder = plugin.settings.projectOrder.filter((r) => r !== project.root);
+			await plugin.saveSettings();
+		},
+		t('project.common.delete')
+	).open();
+}
+
 /** A project-manager group: one per kind, plus the tutorial projects. */
 type ProjectGroup = ProjectKind | 'tutorial';
 const PROJECT_GROUPS: readonly ProjectGroup[] = [...PROJECT_KINDS, 'tutorial'];
+const groupOf = (project: ProjectDef): ProjectGroup => (project.config.tutorialProject ? 'tutorial' : project.config.kind);
 
 function ProjectManager({ view }: { view: ProjectsView }) {
 	const plugin = view.plugin;
 	useIndexVersion(plugin.indexer);
 	const settings = plugin.settings;
 	// Settings are mutated in place; this just re-renders after a write.
-	const [, setTick] = useState(0);
-	const [drag, setDrag] = useState<{ kind: ProjectGroup; from: number; over: number } | null>(null);
+	const [, redraw] = useReducer((n: number) => n + 1, 0);
 
-	// Tutorial projects gather in their own group, after the kinds.
-	const byKind = new Map<ProjectGroup, ProjectDef[]>();
-	for (const p of sortedProjects(plugin.indexer.getProjects(), settings.projectOrder)) {
-		const group = p.config.tutorialProject ? 'tutorial' : p.config.kind;
-		const list = byKind.get(group) ?? [];
-		list.push(p);
-		byKind.set(group, list);
-	}
+	const all = sortedProjects(plugin.indexer.getProjects(), settings.projectOrder);
+	const groups = PROJECT_GROUPS.map((group) => ({ group, projects: all.filter((p) => groupOf(p) === group) })).filter(
+		(g) => g.projects.length > 0
+	);
 
 	const save = () => {
 		void plugin.saveSettings();
-		setTick((n) => n + 1);
+		redraw();
 	};
-
-	const toggleKind = (kind: ProjectGroup) => {
+	const toggle = (group: ProjectGroup) => {
 		const collapsed = settings.collapsedProjectKinds;
-		settings.collapsedProjectKinds = collapsed.includes(kind)
-			? collapsed.filter((k) => k !== kind)
-			: [...collapsed, kind];
+		settings.collapsedProjectKinds = collapsed.includes(group)
+			? collapsed.filter((g) => g !== group)
+			: [...collapsed, group];
 		save();
 	};
-
-	const commitDrag = () => {
-		if (!drag) return;
-		const list = [...(byKind.get(drag.kind) ?? [])];
-		const [moved] = list.splice(drag.from, 1);
-		list.splice(drag.over > drag.from ? drag.over - 1 : drag.over, 0, moved);
-		byKind.set(drag.kind, list);
-		// Rewritten whole from what's live, so roots of deleted projects drop out.
-		settings.projectOrder = PROJECT_GROUPS.flatMap((k) => (byKind.get(k) ?? []).map((p) => p.root));
-		setDrag(null);
+	/** Written whole from what's there, so roots of deleted projects drop out. */
+	const reorder = (group: ProjectGroup, from: number, to: number) => {
+		settings.projectOrder = groups.flatMap((g) =>
+			(g.group === group ? moveItem(g.projects, from, to) : g.projects).map((p) => p.root)
+		);
 		save();
 	};
-
-	/** Moves the whole project folder to the trash (recoverable from there),
-	 *  with the outside-delete window held off — this delete is the user's own. */
-	const confirmDelete = (project: ProjectDef) => {
-		new ConfirmModal(
-			plugin.app,
-			t('view.projects.deleteTitle'),
-			t('view.projects.deleteDetail', { name: project.name }),
-			async () => {
-				const folder = plugin.app.vault.getAbstractFileByPath(project.root);
-				if (!(folder instanceof TFolder)) return;
-				plugin.deletePromptPause++;
-				try {
-					await plugin.app.fileManager.trashFile(folder);
-				} catch (err) {
-					console.error('Loom Loom: failed to delete project', err);
-					new Notice(t('view.projects.deleteFailed'));
-					return;
-				} finally {
-					plugin.deletePromptPause--;
-				}
-				settings.projectOrder = settings.projectOrder.filter((r) => r !== project.root);
-				save();
-			},
-			t('project.common.delete')
-		).open();
-	};
-
-	const open = (project: ProjectDef, evt: MouseEvent | KeyboardEvent) => {
+	const newProject = (form?: ProjectForm) => new SetupProjectModal(plugin, form).open();
+	const open = (project: ProjectDef, newTab: boolean) => {
 		const file = plugin.app.vault.getFileByPath(project.loomPath);
-		if (file instanceof TFile) void view.targetLeaf(Keymap.isModEvent(evt.nativeEvent) !== false).openFile(file, { active: true });
+		if (file) void view.targetLeaf(newTab).openFile(file, { active: true });
+	};
+	/** How much it holds, and when it was last worked on. */
+	const about = (project: ProjectDef): string => {
+		const records = plugin.indexer.getAll(undefined, project.root);
+		const count = tn('view.projects.noteCount', records.length);
+		return records.length === 0 ? count : `${count} · ${moment(Math.max(...records.map((r) => r.modified))).fromNow()}`;
 	};
 
 	return (
@@ -145,171 +194,81 @@ function ProjectManager({ view }: { view: ProjectsView }) {
 			onContextMenu={(e) => {
 				e.preventDefault();
 				new Menu()
-					.addItem((item) =>
-						item
-							.setTitle(t('view.projects.newProject'))
-							.setIcon('plus')
-							.onClick(() => new SetupProjectModal(plugin).open())
-					)
+					.addItem((item) => item.setTitle(t('view.projects.newProject')).setIcon('plus').onClick(() => newProject()))
 					.showAtMouseEvent(e.nativeEvent);
 			}}
 		>
 			<div className="loom-pm-header">
-				<span className="loom-pm-title">{t('view.projects.title')}</span>
-				<button
-					className="mod-cta loom-pm-new"
-					aria-label={t('view.projects.newProject')}
-					onClick={() => new SetupProjectModal(plugin).open()}
-				>
-					<Icon name="plus" />
-				</button>
+				<h2>{t('view.projects.title')}</h2>
+				{groups.length > 0 ? (
+					<button className="mod-cta" aria-label={t('view.projects.newProject')} onClick={() => newProject()}>
+						<Icon name="plus" />
+						<span>{t('view.projects.newProject')}</span>
+					</button>
+				) : null}
 			</div>
-			{byKind.size === 0 && (
-				<div className="loom-pm-empty">
-					<StartGuide
-						stack
-						label={t('view.projects.emptyCreate')}
-						actions={[
-							...PROJECT_KINDS.map((kind) => ({
-								icon: PROJECT_KIND_META[kind].icon,
-								label: projectKindLabel(kind),
-								onClick: () => new SetupProjectModal(plugin, kind).open(),
-							})),
-							{
-								icon: 'graduation-cap',
-								label: t('command.startTutorial'),
-								onClick: () => new TutorialPickModal(plugin).open(),
-							},
-						]}
-					/>
-				</div>
-			)}
-			{PROJECT_GROUPS.filter((kind) => byKind.has(kind)).map((kind) => {
-				const list = byKind.get(kind) ?? [];
-				const collapsed = settings.collapsedProjectKinds.includes(kind);
-				return (
-					<div key={kind} className="loom-pm-group">
-						<div
-							className="loom-pm-kind"
-							role="button"
-							tabIndex={0}
-							aria-expanded={!collapsed}
-							onClick={() => toggleKind(kind)}
-							onKeyDown={(e) => {
-								if (e.key === 'Enter' || e.key === ' ') {
-									e.preventDefault();
-									toggleKind(kind);
-								}
-							}}
-						>
-							<Icon name={collapsed ? 'chevron-right' : 'chevron-down'} />
-							<Icon name={kind === 'tutorial' ? 'graduation-cap' : PROJECT_KIND_META[kind].icon} />
-							<span className="loom-pm-kind-label">
-								{kind === 'tutorial' ? t('view.projects.tutorials') : projectKindLabel(kind)}
-							</span>
-							<span className="loom-pm-count">{list.length}</span>
-						</div>
-						{!collapsed && (
-							<div className="loom-pm-list">
-								{list.map((project, i) => {
-									const dropCls =
-										drag?.kind === kind && drag.over !== drag.from && drag.over !== drag.from + 1
-											? drag.over === i
-												? ' loom-pm-drop-before'
-												: drag.over === list.length && i === list.length - 1
-													? ' loom-pm-drop-after'
-													: ''
-											: '';
-									return (
-										<div
-											key={project.root}
-											className={
-												'loom-pm-project' +
-												(drag?.kind === kind && drag.from === i ? ' loom-pm-dragging' : '') +
-												dropCls
-											}
-											draggable
-											role="button"
-											tabIndex={0}
-											onClick={(e) => open(project, e)}
-											onKeyDown={(e) => {
-												if (e.key === 'Enter') open(project, e);
-											}}
-											onAuxClick={(e) => {
-												if (e.button === 1) open(project, e);
-											}}
-											onContextMenu={(e) => {
-												e.preventDefault();
-												// Not the manager's own "New project" menu.
-												e.stopPropagation();
-												const menu = new Menu()
-													.addItem((item) =>
-														item
-															.setTitle(t('view.projects.snapshots'))
-															.setIcon('history')
-															.onClick(() => new SnapshotsModal(plugin, project).open())
-													)
-													.addItem((item) =>
-														item
-															.setTitle(t('calendar.menu'))
-															.setIcon('calendar')
-															.onClick(() => new CalendarModal(plugin, project).open())
-													)
-													.addItem((item) =>
-														item
-															.setTitle(t('common.showInSystemExplorer'))
-															.setIcon('arrow-up-right')
-															.onClick(() => systemOpen(plugin.app, 'showInFolder', project.root))
-													)
-													.addSeparator();
-												if (features(project.config).script) {
-													for (const lang of SCRIPT_LANGUAGES) {
-														menu.addItem((item) =>
-															item
-																.setTitle(t('view.projects.scriptLanguage', { language: scriptLanguageName(lang) }))
-																.setChecked(project.config.scriptLanguage === lang)
-																.onClick(() => void setScriptLanguage(plugin, project, lang))
-														);
-													}
-													menu.addSeparator();
-												}
-												menu
-													.addItem((item) =>
-														item
-															.setTitle(t('view.projects.delete'))
-															.setIcon('trash-2')
-															.setWarning(true)
-															.onClick(() => confirmDelete(project))
-													)
-													.showAtMouseEvent(e.nativeEvent);
-											}}
-											onDragStart={(e) => {
-												e.dataTransfer.effectAllowed = 'move';
-												e.dataTransfer.setData('text/plain', project.name);
-												setDrag({ kind, from: i, over: i });
-											}}
-											onDragOver={(e) => {
-												if (drag?.kind !== kind) return;
-												e.preventDefault();
-												const r = e.currentTarget.getBoundingClientRect();
-												const over = e.clientY < r.top + r.height / 2 ? i : i + 1;
-												if (over !== drag.over) setDrag({ ...drag, over });
-											}}
-											onDrop={(e) => {
-												e.preventDefault();
-												commitDrag();
-											}}
-											onDragEnd={() => setDrag(null)}
-										>
-											{project.name}
-										</div>
-									);
-								})}
-							</div>
-						)}
+			{groups.length === 0 ? (
+				<>
+					<p>{t('view.projects.empty')}</p>
+					<div className="loom-choices">
+						{PROJECT_FORMS.map((form) => (
+							<button key={form} className="clickable-icon loom-choice" onClick={() => newProject(form)}>
+								<Icon name={PROJECT_FORM_META[form].icon} />
+								<span className="loom-choice-name">{projectFormLabel(form)}</span>
+								<span className="loom-choice-desc">{projectFormDescription(form)}</span>
+							</button>
+						))}
 					</div>
-				);
-			})}
+					<AddButton
+						icon="graduation-cap"
+						label={t('command.startTutorial')}
+						onClick={() => new TutorialPickModal(plugin).open()}
+					/>
+				</>
+			) : null}
+			{groups.map(({ group, projects }) => (
+				<Section
+					key={group}
+					title={
+						<>
+							<Icon name={group === 'tutorial' ? 'graduation-cap' : PROJECT_KIND_META[group].icon} />
+							{group === 'tutorial' ? t('view.projects.tutorials') : projectKindLabel(group)}
+						</>
+					}
+					count={projects.length}
+					open={!settings.collapsedProjectKinds.includes(group)}
+					onToggle={() => toggle(group)}
+				>
+					<div className="loom-list">
+						{projects.map((project) => (
+							<div
+								key={project.root}
+								className="loom-row"
+								data-seq-row=""
+								onClick={(e) => open(project, wantsNewTab(e))}
+								onAuxClick={(e) => {
+									if (e.button === 1) open(project, true);
+								}}
+								onContextMenu={(e) => {
+									e.preventDefault();
+									// Not the page's own "New project" menu.
+									e.stopPropagation();
+									projectMenu(plugin, project).showAtMouseEvent(e.nativeEvent);
+								}}
+							>
+								<div className="loom-row-main">
+									<Grip onMove={(from, to) => reorder(group, from, to)} />
+									<NameLink className="loom-row-name" text={project.name} onOpen={(newTab) => open(project, newTab)} />
+								</div>
+								<div className="loom-row-rest">
+									<span className="loom-row-desc">{about(project)}</span>
+								</div>
+								<MoreButton menu={() => projectMenu(plugin, project)} />
+							</div>
+						))}
+					</div>
+				</Section>
+			))}
 		</div>
 	);
 }

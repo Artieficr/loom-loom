@@ -1,15 +1,14 @@
-import { App, Menu, Notice, TFile, ViewStateResult, debounce, normalizePath } from 'obsidian';
+import { Menu, Notice, TFile, ViewStateResult, debounce, normalizePath } from 'obsidian';
 import {
 	CSSProperties,
-	MouseEvent as ReactMouseEvent,
 	ReactElement,
 	ReactNode,
 	useEffect,
 	useMemo,
 	useRef,
 	useState,
+	Fragment,
 } from 'react';
-import { createPortal } from 'react-dom';
 import {
 	defaultMemberRole,
 	ENTITY_META,
@@ -36,6 +35,7 @@ import {
 	pcGroupStub,
 	bySeq,
 	seqKey,
+	newEntityTitle,
 } from '../types';
 import {
 	ConfirmModal,
@@ -47,17 +47,15 @@ import {
 	createEntity,
 	createItemCopy,
 	entityNameTaken,
-	dailyNoteLink,
 	deleteEntityNote,
 	followRenameInScript,
 	linkPointsAt,
 	linkText,
 	rewriteLinks,
 	renameEntityRecord,
-	showTypeFilterMenu,
 } from '../project';
-import { managedEntityFileName, managedSessionFileName } from '../naming';
-import { formatLoomDateShort, groupNameOf, isValidDateInput, todayRaw } from '../calendar';
+import { managedEntityFileName } from '../naming';
+import { groupNameOf } from '../calendar';
 import { LoomFileReactView } from './react-view';
 import {
 	EmptyActMessage,
@@ -67,7 +65,6 @@ import {
 	NavRail,
 	SearchableSelect,
 	SuggestInput,
-	QuestTagChip,
 	Truncated,
 	buildEntityLinkNames,
 	buildLinkTargetLabels,
@@ -76,27 +73,45 @@ import {
 	openCreateLinkEntity,
 	openEntityLink,
 	scrollIntoContainer,
-	useCloseOnOutsideClick,
-	useSeqDrag,
 	SectionHeader,
 	SearchNav,
 	MatchStat,
-	AnnotationPanelToggles,
 	PageNav,
 	StartCue,
 	TutorialSpotlight,
+	AddButton,
+	Field,
+	IconButton,
+	MoreButton,
+	NameLink,
+	QuestCard,
+	Section,
+	Tabs,
+	Tag,
+	Toggle,
+	WriterTabs,
+	cx,
+	Grip,
+	showUnder,
+	TypeFilter,
 } from './common';
-import { locationLabel, mainLocationFirst, recordLabel } from '../display';
-import { ConnectedEntities } from './connected-entities';
+import { locationLabel, mainLocationFirst, recordLabel, autoGrowTextarea } from '../display';
 import { StoryDateChip } from './story-date-field';
-import type { LinkOption } from './markdown-field';
 import { MarkdownField, type MarkdownFieldHandle } from './markdown-field';
 import { FountainField, FountainFieldHandle } from './fountain-field';
 import { BranchDraft, BranchOverlay } from './branch-overlay';
 import { extractLinkpath, linkTargetOf, memberEntryLinkpath, parseLinkList, type ProjectDef } from '../indexer';
 import { evaluateEvent, recomputeEventLocks, resolveFresh, waitForMetadataSync } from '../gm-lock';
 import { cascadeDecisionPointSession, decisionPointEventsOf, reconcileSessionBeforeLink } from '../gm-decision-point';
-import { appendLoomList, clearFmKeys, editLoomList, involveInFirstNote, newNoteEntry, setLoomKey, stripFrontmatter, writeFmAt, writeNoteBody } from '../fm';
+import {
+	appendLoomList,
+	clearFmKeys,
+	editLoomList,
+	involveInFirstNote,
+	newNoteEntry,
+	setLoomKey,
+	writeFmAt,
+} from '../fm';
 import { MiniGraph } from './mini-graph';
 import { findMapsFile } from './map-view';
 import { useIndexVersion, usePersistedChoice } from './hooks';
@@ -114,8 +129,7 @@ import {
 	type NavNode,
 	openSceneAtLine,
 	scriptSearchMatches,
-	deleteEntity,
-	deleteEntityMessage,
+	renameEntity,
 } from './script-view';
 import {
 	mutateScriptBuffer,
@@ -129,15 +143,12 @@ import {
 	editBookAndSync,
 	openThisChapter,
 	useBookAnnotations,
-	BookSidePanels,
-	type BookSidePanel,
+	BookPanel,
 	useBookText,
 } from './book-view';
 import {
 	chapterBookText,
 	moveBookChapterToAct,
-	renameBookActTitle,
-	renameBookChapterTitle,
 	replaceBookChapterBody,
 	reorderBookChaptersInAct,
 } from '../prose';
@@ -146,7 +157,9 @@ import {
 	unresolvedCommentRows,
 	useAnnotationHandlers,
 } from './script-notes';
-import { AlternativesBrowserPanel, CommentPopover, CommentsBrowserPanel } from './annotation-popover';
+import { CommentPopover } from './annotation-popover';
+import { OutlineLine } from './outline';
+import { WriterPanel, WriterPanelKind, WriterPanelToggles } from './writer-panel';
 import {
 	moveSceneToSection,
 	reorderScenesInSection,
@@ -161,7 +174,6 @@ import {
 	nextSectionAtLevel,
 	nextTopSectionLine,
 	parseFountain,
-	parseSceneHeading,
 	reorderBranchGroup,
 	sceneBodyLineOffset as computeSceneBodyLineOffset,
 	sceneEndLine,
@@ -185,6 +197,8 @@ import { TutorialPage, TutorialStep, advanceTutorial, currentTutorialStep, tutor
 import type LoomLoomPlugin from '../main';
 import { LocaleKey, article, t, tn } from '../i18n';
 import { entityLabel, entityPlural } from '../types';
+import { Connections, type Linking, NoteText } from './connections';
+import { attendancePcs, entityMenu, setSessionDate, toggleAttendance } from './entity-menu';
 
 /**
  * Entity page: a structured form over an entity's .md file, opened by every
@@ -297,13 +311,6 @@ function useDebouncedFrontmatterField(plugin: LoomLoomPlugin, file: TFile | null
 	);
 }
 
-interface RelationshipDraft {
-	type: string;
-	target: string;
-	/** Transient, never written: narrows the target autocomplete to one entity type. */
-	filter?: EntityType | null;
-}
-
 interface ObjectiveDraft {
 	name: string;
 	/** Linkpath of the session it was finished in; '' while still active. */
@@ -334,45 +341,50 @@ interface SessionNoteDraft {
 const openSessionGraphs = new Set<string>();
 
 
-/** Live-preview markdown note editor for a hub row (whose note has no draft
- *  state): keeps its own value and commits to the owner's frontmatter on idle. */
+/** The browser's own search over what's on the page. */
+const findOnPage = (query: string, backwards = false) => {
+	if (query.trim() === '') return;
+	const win = activeWindow as unknown as {
+		find?: (text: string, matchCase: boolean, backwards: boolean, wrap: boolean) => boolean;
+	};
+	win.find?.(query, false, backwards, true);
+};
+
+/** What a scene, a chapter and an act can be looked at as. */
+type BeatTab = 'write' | 'pages';
+type SceneTab = BeatTab | 'outline';
+type ActTab = 'pages' | 'outline';
+const BEAT_TABS: readonly BeatTab[] = ['write', 'pages'];
+const SCENE_TABS: readonly SceneTab[] = ['write', 'pages', 'outline'];
+const ACT_TABS: readonly ActTab[] = ['pages', 'outline'];
+
+/** A text of some other note's, typed over in place: keeps its own value and
+ *  saves 600ms after typing stops. */
 function HubNoteText({
-	app,
+	linking,
+	exclude,
 	initial,
-	names,
-	linkLabels,
-	ambientSuggestDismissMs,
-	ambientExcludeTarget,
-	onOpenLink,
-	onCreateEntity,
+	placeholder,
 	onCommit,
 }: {
-	app: App;
+	linking: Linking;
+	/** The page's own note, which is never suggested as a link. */
+	exclude?: string;
 	initial: string;
-	names: LinkOption[];
-	linkLabels?: Map<string, string>;
-	ambientSuggestDismissMs?: number;
-	ambientExcludeTarget?: string;
-	onOpenLink: (target: string) => void;
-	onCreateEntity?: (name: string, insert: (linkInsert: string) => void) => void;
+	placeholder?: string;
 	onCommit: (value: string) => void;
 }) {
 	const [value, setValue] = useState(initial);
 	const onCommitRef = useRef(onCommit);
 	onCommitRef.current = onCommit;
-	/** Commits 600ms after typing stops. */
 	const commit = useMemo(() => debounce((v: string) => onCommitRef.current(v), 600, true), []);
 	useEffect(() => setValue(initial), [initial]);
 	return (
 		<MarkdownField
-			app={app}
+			{...linking}
 			value={value}
-			names={names}
-			linkLabels={linkLabels}
-			ambientSuggestDismissMs={ambientSuggestDismissMs}
-			ambientExcludeTarget={ambientExcludeTarget}
-			onOpenLink={onOpenLink}
-			onCreateEntity={onCreateEntity}
+			placeholder={placeholder}
+			ambientExcludeTarget={exclude}
 			onChange={(v) => {
 				setValue(v);
 				commit(v);
@@ -407,6 +419,16 @@ async function renameAliasInLinks(
 	await rewriteLinks(plugin, (m, from) =>
 		m.alias === oldAlias && linkPointsAt(plugin, m.path, from, target.path) ? linkText(m, m.path, newAlias) : null
 	);
+}
+
+/** Scrolls a pages preview to what's printed at or after `line` (a section or a
+ *  branch prints nothing itself): to the element, since a page is much taller
+ *  than its box. */
+function scrollToPrinted(container: HTMLElement | null, pages: { line: number }[][], line: number): void {
+	const printed = pages.flat();
+	const target = printed.find((e) => e.line >= line) ?? printed[printed.length - 1];
+	const el = target ? container?.querySelector(`[data-line="${target.line}"]`) : null;
+	if (container && el) scrollIntoContainer(container, el, 'smooth');
 }
 
 function EntityPage({ view }: { view: EntityView }) {
@@ -454,7 +476,7 @@ function EntityPage({ view }: { view: EntityView }) {
 	 *  otherwise both would be on screen at once, redundant. Tracked via
 	 *  IntersectionObserver rather than a scroll listener, so it costs
 	 *  nothing while the top button is in view (the common case). */
-	const topAddEventBtnRef = useRef<HTMLButtonElement | null>(null);
+	const topAddEventBtnRef = useRef<HTMLElement | null>(null);
 	const [topAddEventBtnVisible, setTopAddEventBtnVisible] = useState(true);
 	useEffect(() => {
 		const el = topAddEventBtnRef.current;
@@ -470,13 +492,13 @@ function EntityPage({ view }: { view: EntityView }) {
 	 *  left unnamed, it's dropped when the page changes. */
 	const [draftNote, setDraftNote] = useState<Record<string, unknown> | null>(null);
 	useEffect(() => setDraftNote(null), [record?.path]);
-	const [chapterEditorMode, setChapterEditorMode] = useState<'editor' | 'preview'>('editor');
+	const [chapterEditorMode, setChapterEditorMode] = useState<BeatTab>('write');
 	const [chapterSearchQuery, setChapterSearchQuery] = useState('');
 	/** Scrolls the tabs row into view on every click — mirrors Script-mode's
 	 *  own `clickActTab`/`scrollTabsIntoView`, even a re-click of the pane
 	 *  already active. */
 	const chapterTabsRef = useRef<HTMLDivElement | null>(null);
-	const clickChapterTab = (next: 'editor' | 'preview') => {
+	const clickChapterTab = (next: BeatTab) => {
 		setChapterEditorMode(next);
 		window.requestAnimationFrame(() => {
 			chapterTabsRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -498,15 +520,6 @@ function EntityPage({ view }: { view: EntityView }) {
 			return Number.isFinite(n) && n >= 0 ? n : null;
 		})()
 	);
-	/** Comments/Alternatives browse-all panel, Chapter's own Preview — a
-	 *  confirmed gap this closes: this page never had one at all (only the
-	 *  disabled placeholder pair), even though Book's identical Preview
-	 *  surface already had a working one. Scoped to just `chapterExcerpt`
-	 *  (not the whole book) — the same "this page's own excerpt only"
-	 *  scope Scene's Fountain-side panel already uses, not Book's
-	 *  whole-document one, since a Chapter page is a single-chapter surface
-	 *  the same way a Scene page is a single-scene one. */
-	const [chapterSidePanel, setChapterSidePanel] = useState<'comments' | 'alt' | null>(null);
 	/** Scopes the browse panel's "jump to this text" DOM lookup to just
 	 *  Chapter's own rendered Preview — mirrors `sceneScriptEditorWrapRef`'s
 	 *  own reasoning (never accidentally match a DIFFERENT field mounted
@@ -515,25 +528,18 @@ function EntityPage({ view }: { view: EntityView }) {
 	/** Act (Prose) page's own Preview/Outline pill + search — sibling of the
 	 *  Chapter section's own state just above, kept separate from
 	 *  `actScriptMode`/`actScriptQuery` (Script-mode Act, a different feature
-	 *  entirely) even though the two never render at once (`bookMode` and
-	 *  `scriptMode` are mutually exclusive per project). No Editor mode —
+	 *  entirely) even though the two never render at once (a writer project
+	 *  has either a script or a book). No Editor mode —
 	 *  Act lost its own editable field, so only Preview/Outline remain. */
-	const [actBookMode, setActBookMode] = useState<'preview' | 'outline'>('preview');
+	const [actBookMode, setActBookMode] = useState<ActTab>('pages');
 	const [actBookQuery, setActBookQuery] = useState('');
 	const actBookTabsRef = useRef<HTMLDivElement | null>(null);
-	const clickActBookTab = (next: 'preview' | 'outline') => {
+	const clickActBookTab = (next: ActTab) => {
 		setActBookMode(next);
 		window.requestAnimationFrame(() => {
 			actBookTabsRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
 		});
 	};
-	/** Comments/Alternatives browse-all panel, Act's own Prose section — same
-	 *  confirmed gap as Chapter's Preview above (only the disabled placeholder
-	 *  pair existed). Scoped per-chapter and concatenated (see the row-list
-	 *  computation below, near `actChapters`) rather than over the whole
-	 *  book — this act's own chapters only, matching the "this page's own
-	 *  content" scope every other browse panel on this file uses. */
-	const [actBookSidePanel, setActBookSidePanel] = useState<BookSidePanel>(null);
 	const actBookPreviewWrapRef = useRef<HTMLDivElement | null>(null);
 	const actBookCommitQueueRef = useRef<Promise<unknown>>(Promise.resolve());
 	/** Serializes this Act page's Outline chapter-reorder edits; a failed run's
@@ -687,8 +693,8 @@ function EntityPage({ view }: { view: EntityView }) {
 	 *  distinct surface from the whole-script one. */
 	const [sceneScriptMode, setSceneScriptMode] = usePersistedChoice(
 		record ? `loom-scene-script-mode:${record.path}` : null,
-		['script', 'pages', 'outline'] as const,
-		'script'
+		SCENE_TABS,
+		'write'
 	);
 	const [sceneScriptQuery, setSceneScriptQuery] = useState('');
 	const [sceneScriptMatchIndex, setSceneScriptMatchIndex] = useState(0);
@@ -942,7 +948,7 @@ function EntityPage({ view }: { view: EntityView }) {
 	 *  Act lost its own editable field, so only Pages/Outline remain. */
 	const [actScriptMode, setActScriptMode] = usePersistedChoice(
 		record ? `loom-act-script-mode:${record.path}` : null,
-		['pages', 'outline'] as const,
+		ACT_TABS,
 		'pages'
 	);
 	const [actScriptQuery, setActScriptQuery] = useState('');
@@ -997,19 +1003,10 @@ function EntityPage({ view }: { view: EntityView }) {
 		ownerDoc.addEventListener('scroll', track, true);
 		return () => ownerDoc.removeEventListener('scroll', track, true);
 	}, [openComment?.id]);
-	/** Same collapsible nav panel as the main Script view, scoped to just this
-	 *  scene's/act's own bounded tree — rendered INSIDE the editor box
-	 *  (`.loom-script-nav-sticky-inset` in styles.css), not stacked above it,
-	 *  so it lives in the box's own spare left margin instead of colliding
-	 *  with the scene-heading caption. */
-	const [sceneNavOpen, setSceneNavOpen] = useState(false);
-	const [actNavOpen, setActNavOpen] = useState(false);
+	/** The panel over the left edge of the page's script or book section: a
+	 *  page only ever has one. */
+	const [panel, setPanel] = useState<WriterPanelKind | null>(null);
 	const writeFm = useFrontmatterWriter(plugin, file);
-
-	const NAV_INSIDE = '.loom-script-nav, .loom-script-nav-toggle';
-	const BUBBLE_MOUSEDOWN = { event: 'mousedown', capture: false } as const;
-	useCloseOnOutsideClick(NAV_INSIDE, sceneNavOpen, () => setSceneNavOpen(false), BUBBLE_MOUSEDOWN);
-	useCloseOnOutsideClick(NAV_INSIDE, actNavOpen, () => setActNavOpen(false), BUBBLE_MOUSEDOWN);
 
 	// `scriptText` is in the dependency list for the same reason the main
 	// Script view's identical effect needs `text`: on the initial-open restore
@@ -1019,7 +1016,7 @@ function EntityPage({ view }: { view: EntityView }) {
 	// the ref instead of unconditionally clearing it lets the effect retry
 	// once `scriptText` arrives, rather than silently dropping the restore.
 	useEffect(() => {
-		if (sceneScriptMode !== 'script') return;
+		if (sceneScriptMode !== 'write') return;
 		const line = pendingSceneScrollLineRef.current;
 		if (line === null) return;
 		const field = sceneScriptEditorRef.current;
@@ -1033,7 +1030,7 @@ function EntityPage({ view }: { view: EntityView }) {
 	// own Preview) navigates here having already seeded
 	// `pendingChapterScrollLineRef` from `localStorage`.
 	useEffect(() => {
-		if (chapterEditorMode !== 'editor') return;
+		if (chapterEditorMode !== 'write') return;
 		const offset = pendingChapterScrollLineRef.current;
 		if (offset === null) return;
 		const field = chapterEditorRef.current;
@@ -1050,50 +1047,13 @@ function EntityPage({ view }: { view: EntityView }) {
 	 *  the popover/highlights the icon directly in Pages instead). */
 	const pendingSceneSelectRangeRef = useRef<{ from: number; to: number } | null>(null);
 	useEffect(() => {
-		if (sceneScriptMode !== 'script') return;
+		if (sceneScriptMode !== 'write') return;
 		const range = pendingSceneSelectRangeRef.current;
 		if (!range) return;
 		pendingSceneSelectRangeRef.current = null;
 		sceneScriptEditorRef.current?.selectRange(range.from, range.to);
 	}, [sceneScriptMode]);
 
-
-	/** Comments/Alternatives browser panels — same overlaid side-panel slot as
-	 *  the nav toggle, one independent pair per Act/Scene section (only
-	 *  one of the two sections is ever mounted at a time, but each keeps its
-	 *  own state rather than sharing script-view.tsx's single `openSidePanel`,
-	 *  since nothing here forces the two sections' panels to be mutually
-	 *  exclusive with each other the way Script/Pages/Outline already are). */
-	const [sceneCommentsPanelOpen, setSceneCommentsPanelOpen] = useState(false);
-	const [sceneAltPanelOpen, setSceneAltPanelOpen] = useState(false);
-	const openSceneSidePanel = (panel: 'nav' | 'comments' | 'alt' | null) => {
-		setSceneNavOpen(panel === 'nav');
-		setSceneCommentsPanelOpen(panel === 'comments');
-		setSceneAltPanelOpen(panel === 'alt');
-	};
-	const [actCommentsPanelOpen, setActCommentsPanelOpen] = useState(false);
-	const [actAltPanelOpen, setActAltPanelOpen] = useState(false);
-	const openActSidePanel = (panel: 'nav' | 'comments' | 'alt' | null) => {
-		setActNavOpen(panel === 'nav');
-		setActCommentsPanelOpen(panel === 'comments');
-		setActAltPanelOpen(panel === 'alt');
-	};
-	const SIDE_INSIDE = '.loom-script-nav, .loom-script-nav-toggle, .loom-script-side-toggles';
-	useCloseOnOutsideClick(
-		SIDE_INSIDE,
-		sceneCommentsPanelOpen || sceneAltPanelOpen,
-		() => openSceneSidePanel(null),
-		BUBBLE_MOUSEDOWN
-	);
-	useCloseOnOutsideClick(SIDE_INSIDE, actCommentsPanelOpen || actAltPanelOpen, () => openActSidePanel(null), BUBBLE_MOUSEDOWN);
-
-	/** Label a record is searched/shown by in free-text draft inputs: the
-	 *  display name — for sessions, their formatted date (their file name is
-	 *  managed and never user-facing). */
-	const draftLabel = (r: EntityRecord) =>
-		roleOf(r.type) === 'anchor'
-			? recordLabel(r, plugin.indexer.getProjectByRoot(r.project) ?? null)
-			: r.name;
 
 	// Drafts are seeded once per file (component is keyed by path) so index
 	// updates triggered by our own saves never clobber what's being typed.
@@ -1143,12 +1103,6 @@ function EntityPage({ view }: { view: EntityView }) {
 		setSceneSub(sceneSubName);
 		setSceneTime(record.sceneTime);
 	}, [record?.path, record?.type, record?.sceneIntExt, record?.sceneTime, sceneMainName, sceneSubName]);
-	const [relationships, setRelationships] = useState<RelationshipDraft[]>(
-		record?.relationships.map((r) => {
-			const target = plugin.indexer.resolve(r.linkpath, record.path);
-			return { type: r.type, target: target ? draftLabel(target) : r.linkpath };
-		}) ?? []
-	);
 	const [sessionNotes, setSessionNotes] = useState<SessionNoteDraft[]>(
 		record?.sessionNotes.map((n, idx) => ({ session: n.session ?? '', text: n.text, places: n.places, involved: n.involved, group: n.group, seq: n.seq, idx })) ?? []
 	);
@@ -1160,18 +1114,6 @@ function EntityPage({ view }: { view: EntityView }) {
 	const [specialConditions, setSpecialConditions] = useState<SpecialConditionGroup[]>(
 		record?.specialConditions ?? []
 	);
-	const [body, setBody] = useState<string | null>(null);
-	/** Live sublocation reorder: rows slide in real time while the grip is
-	 *  held; the row itself is never carried by the cursor. */
-	const [sublocDrag, setSublocDrag] = useState<{ from: number; over: number; dy: number } | null>(
-		null
-	);
-	const sublocDragRef = useRef<{ startY: number; slot: number } | null>(null);
-	const sublocListRef = useRef<HTMLDivElement | null>(null);
-	/** Location page: whether the "Part of region" field is showing its picker. */
-	const [editingRegion, setEditingRegion] = useState(false);
-	/** Characters: a pending "+ Add faction" row awaiting its faction pick. */
-	const [factionDraft, setFactionDraft] = useState(false);
 	/** Pending alias text (committed via + / Enter into native `aliases`). */
 	const [aliasDraft, setAliasDraft] = useState('');
 	/** Session graph section, collapsed by default; remembered per file. */
@@ -1192,31 +1134,8 @@ function EntityPage({ view }: { view: EntityView }) {
 		resolvedThis: true,
 		resolvedPrev: false,
 	});
-	/** Hub row whose action menu (trash / unlink) is slid open, if any. */
-	const [hubMenu, setHubMenu] = useState<string | null>(null);
 	/** Per-hub-row entity-type filter for the Involve picker. */
 	const [hubFilter, setHubFilter] = useState<Record<string, EntityType | null>>({});
-	/** Live reorder of entity lists by loomSeq (session-page events + quests);
-	 *  `group` scopes the slide so only the dragged list moves. */
-	const { drag: seqDrag, rowStyle: seqRowStyle, grip: seqDragGrip } = useSeqDrag();
-	/** Quest-card grid reorder (timeline-style): the grabbed card rides the
-	 *  cursor while the rest stay put; a portalled bar previews the drop slot.
-	 *  `over` is the insertion index among the *other* cards, read from a static
-	 *  rect snapshot so it's immune to any layout shift. */
-	type QuestRect = { path: string; left: number; top: number; width: number; height: number };
-	const [questDrag, setQuestDrag] = useState<{
-		gkey: string;
-		active: string;
-		over: number;
-		dx: number;
-		dy: number;
-	} | null>(null);
-	const questDragRef = useRef<{ startX: number; startY: number; rects: QuestRect[]; over: number } | null>(
-		null
-	);
-	/** Live reorder of the active objectives list (indices within that sublist). */
-	const { drag: objDrag, rowStyle: objDragRowStyle, grip: objDragGrip } = useSeqDrag('data-obj-row');
-
 	// A freshly created note opens before metadataCache has indexed it, so the
 	// record can arrive one tick after mount — seed the drafts then.
 	const seeded = useRef(record !== undefined);
@@ -1226,34 +1145,11 @@ function EntityPage({ view }: { view: EntityView }) {
 		setName(record.name);
 		setReward(record.reward);
 		setDate(record.date?.raw ?? '');
-		setRelationships(
-			record.relationships.map((r) => {
-				const target = plugin.indexer.resolve(r.linkpath, record.path);
-				return { type: r.type, target: target ? draftLabel(target) : r.linkpath };
-			})
-		);
+		setDisplayTitle(record.displayTitle);
 		setSessionNotes(record.sessionNotes.map((n, idx) => ({ session: n.session ?? '', text: n.text, places: n.places, involved: n.involved, group: n.group, seq: n.seq, idx })));
 		setObjectives(record.objectives.map((o) => ({ name: o.name, finishedOn: o.finishedSession ?? '' })));
 		setSpecialConditions(record.specialConditions);
 	}, [record]);
-
-	useEffect(() => {
-		if (!file) return;
-		let cancelled = false;
-		// A rename landing between this read's start and the disk open fails
-		// with ENOENT on the old path; the body is unchanged by a rename, so
-		// keeping the already-loaded one is right.
-		plugin.app.vault
-			.cachedRead(file)
-			.then((data) => {
-				if (!cancelled) setBody(stripFrontmatter(data));
-			})
-			.catch(() => undefined);
-		return () => {
-			cancelled = true;
-		};
-	}, [plugin, file]);
-
 
 	// Link completions offer only this project's entities, searched by their
 	// short (user-entered) name — sessions by their date. Inserted as
@@ -1265,18 +1161,6 @@ function EntityPage({ view }: { view: EntityView }) {
 	const linkLabels = useMemo(
 		() => (project ? buildLinkTargetLabels(plugin, project) : new Map<string, string>()),
 		[plugin, project, version]
-	);
-
-	const saveBody = useMemo(
-		() =>
-			debounce(
-				(value: string) => {
-					if (file) void writeNoteBody(plugin.app, file, value);
-				},
-				600,
-				true
-			),
-		[plugin, file]
 	);
 
 	// Reward supports markdown (links, multiple lines); commits on idle (the
@@ -1355,8 +1239,6 @@ function EntityPage({ view }: { view: EntityView }) {
 	const kindFeatures = features(project?.config);
 	/** Writer/Script: the writing lives in the script, not in note fields. */
 	const scriptMode = kindFeatures.script;
-	/** Writer/Prose: the writing lives in the Book, not in note fields. */
-	const bookMode = kindFeatures.book;
 	// The tutorial takes this page one section at a time, each with a cue to
 	// read and move on from.
 	const tutSectionStep = tutorialPage === 'other' ? null : tutorialStep;
@@ -1405,8 +1287,8 @@ function EntityPage({ view }: { view: EntityView }) {
 	 *  `MarkdownFieldHandle`'s narrower `scrollToPos`-only API, which has no
 	 *  selection/range concept the way Scene's live `FountainField` does). */
 	const jumpToChapterAnnotation = (span: AnnotationSpan) => {
-		setChapterSidePanel(null);
-		setChapterEditorMode('preview');
+		setPanel(null);
+		setChapterEditorMode('pages');
 		window.requestAnimationFrame(() => {
 			const el = chapterPreviewWrapRef.current?.querySelector(`[data-loom-annotation-content="${span.id}"]`);
 			if (!(el instanceof HTMLElement)) return;
@@ -1432,40 +1314,6 @@ function EntityPage({ view }: { view: EntityView }) {
 	const chapterFactionRecords = plugin.indexer.resolveAll(record.chapterFactions, record.path);
 	const chapterItemRecords = plugin.indexer.resolveAll(record.chapterItems, record.path);
 	const chapterMentionedLocationRecords = plugin.indexer.resolveAll(record.chapterMentionedLocations, record.path);
-	type EntityGroups = readonly (readonly [EntityType, EntityRecord[]])[];
-	const sceneEntityGroups: EntityGroups = [
-		['character', sceneCastRecords],
-		['faction', sceneFactionRecords],
-		['location', sceneMentionedLocationRecords],
-		['item', sceneItemRecords],
-	];
-	const chapterEntityGroups: EntityGroups = [
-		['character', chapterCastRecords],
-		['faction', chapterFactionRecords],
-		['location', chapterMentionedLocationRecords],
-		['item', chapterItemRecords],
-	];
-	const noEntities = (groups: EntityGroups) => groups.every(([, rs]) => rs.length === 0);
-	/** The Scene/Chapter page's read-only "Entities in the …" column — one chip
-	 *  group per non-empty type; `null` when there's nothing (the grid goes solo). */
-	const entitiesColumn = (label: string, groups: EntityGroups) =>
-		noEntities(groups) ? null : (
-			<div className="loom-scene-act-right">
-				<span className="loom-field-label">{label}</span>
-				{groups.map(([type, records]) =>
-					records.length === 0 ? null : (
-						<div key={type} className="loom-scene-entity-group">
-							<span className="loom-field-sublabel">{entityPlural(type)}</span>
-							<div className="loom-tag-row">
-								{records.map((r) => (
-									<EntityChip key={r.path} plugin={plugin} record={r} onOpen={() => view.openEntity(r.path)} />
-								))}
-							</div>
-						</div>
-					)
-				)}
-			</div>
-		);
 	const sceneExcerpt = sceneScriptText(scriptText, record.sceneId);
 	/** This scene's own mini nav panel: whatever `##`+ (branch or ordinary)
 	 *  sections exist inside its own line span, using the exact same
@@ -1606,8 +1454,8 @@ function EntityPage({ view }: { view: EntityView }) {
 	/** Always lands in Preview before scrolling — mirrors `Book`'s own
 	 *  `jumpToAnnotation`/Chapter's own `jumpToChapterAnnotation` exactly. */
 	const jumpToActBookAnnotation = (span: AnnotationSpan) => {
-		setActBookSidePanel(null);
-		setActBookMode('preview');
+		setPanel(null);
+		setActBookMode('pages');
 		window.requestAnimationFrame(() => {
 			const el = actBookPreviewWrapRef.current?.querySelector(`[data-loom-annotation-content="${span.id}"]`);
 			if (!(el instanceof HTMLElement)) return;
@@ -1620,9 +1468,6 @@ function EntityPage({ view }: { view: EntityView }) {
 	const vocab = ENTITY_TAGS[record.type];
 	const allTags = [...new Set([...vocab, ...record.loomTags])];
 	const sessions = project ? plugin.indexer.getAll(anchorType, project.root) : [];
-	const targetRecords = project
-		? plugin.indexer.getAll(undefined, project.root).filter((r) => r.type !== 'decisionPoint')
-		: [];
 
 	// This anchor's chronological number: its 1-based position among all the
 	// project's anchors — sessions ordered by date, acts by their manual
@@ -1657,57 +1502,14 @@ function EntityPage({ view }: { view: EntityView }) {
 		});
 	};
 
-	/** Renames the file to its managed name and stores the entered display
-	 *  name (`loomName` + a native alias so [[…]] autocomplete finds it).
-	 *
-	 *  Guarded against re-entry (`commitNameInFlightRef`): the Name input
-	 *  commits on both Enter and blur, and for a Chapter/Act the commit
-	 *  cascades through `editBookAndSync` → `syncActsChapters` (several awaited
-	 *  renames/frontmatter writes); two concurrent runs could race on the same
-	 *  files and drop a rename. */
+	/** The title, typed over: renames the note, or the heading it stands for in
+	 *  the script or the book. Enter and leaving the field both get here, and two
+	 *  runs at once could race over the same files, so one waits out the other. */
 	const commitName = async () => {
 		if (commitNameInFlightRef.current) return;
-		const entered = name.trim();
-		if (entered === '' || entered === record.name || !project) {
-			setName(record.name);
-			return;
-		}
 		commitNameInFlightRef.current = true;
 		try {
-			// A Chapter's title is Book-owned once a Book exists, same reasoning as
-			// an Act's — write the `##` heading and let `syncActsChapters` rename
-			// the note, rather than racing a direct frontmatter rename against it.
-			if (record.type === 'chapter' && bookMode) {
-				await editBookAndSync(plugin, project, (raw) => renameBookChapterTitle(raw, record.chapterId, entered));
-				return;
-			}
-			if (!(await renameEntityRecord(plugin, project, record, entered))) setName(record.name);
-		} finally {
-			commitNameInFlightRef.current = false;
-		}
-	};
-
-	/** Act page's Title field: writes straight into the script's `#`
-	 *  section line — the note itself is updated by the sync that follows,
-	 *  not directly here, so the script stays the one place that authors it.
-	 *  Guarded by the SAME `commitNameInFlightRef` as `commitName` — the
-	 *  Name input's Enter/blur handlers call whichever of the two applies,
-	 *  never both, so sharing one flag is safe and avoids a second ref for
-	 *  the identical race. */
-	const commitActTitle = async () => {
-		if (commitNameInFlightRef.current) return;
-		const entered = name.trim();
-		if (entered === '' || entered === record.name || !project || record.type !== 'act') {
-			setName(record.name);
-			return;
-		}
-		commitNameInFlightRef.current = true;
-		try {
-			if (bookMode) {
-				await editBookAndSync(plugin, project, (raw) => renameBookActTitle(raw, record.actId, entered));
-				return;
-			}
-			await mutateScriptBufferAndFlush(plugin, project, (raw) => renameSectionTitle(raw, record.actId, entered));
+			if (!project || !(await renameEntity(plugin, project, record, name))) setName(record.name);
 		} finally {
 			commitNameInFlightRef.current = false;
 		}
@@ -1757,30 +1559,8 @@ function EntityPage({ view }: { view: EntityView }) {
 		}).open();
 	};
 
-	/** Saves the day this session was played and names its file after it. */
 	const commitDate = async (raw: string) => {
-		const value = raw.trim();
-		if (!isValidDateInput(value)) {
-			new Notice(t('common.invalidDate', { example: todayRaw() }));
-			setDate(record.date?.raw ?? '');
-			return;
-		}
-		writeFm((fm) => {
-			setLoomKey(fm, FM.date, value);
-			// Native-graph link to the day's daily note — see `FM.dailyNote`'s
-			// own doc comment; re-derived on every date edit, not just at
-			// creation, so it never points at the wrong day after a change.
-			const link = value !== '' ? dailyNoteLink(plugin.app, value) : null;
-			setLoomKey(fm, FM.dailyNote, link ?? '');
-		});
-		if (project && value !== '') {
-			const base = managedSessionFileName(project.name, value);
-			const parent = file.parent?.path ?? '';
-			const newPath = normalizePath(parent === '' ? `${base}.md` : `${parent}/${base}.md`);
-			if (newPath !== file.path && !plugin.app.vault.getAbstractFileByPath(newPath)) {
-				await plugin.app.fileManager.renameFile(file, newPath);
-			}
-		}
+		if (!(await setSessionDate(plugin, project, record, raw))) setDate(record.date?.raw ?? '');
 	};
 
 	const commitDisplayTitle = (raw: string = displayTitle) => {
@@ -1817,7 +1597,7 @@ function EntityPage({ view }: { view: EntityView }) {
 	 *  `ConfirmModal` only takes an onConfirm callback, so this wraps its
 	 *  close in a Promise for call sites that need to branch on the answer
 	 *  (aborting an in-flight commit on Cancel) rather than fire-and-forget. */
-	const confirmDialog = (heading: string, detail: string, confirmText: string): Promise<boolean> =>
+	const confirmDialog = (heading: string, detail: string, confirmText: string, danger = true): Promise<boolean> =>
 		new Promise((resolve) => {
 			let confirmed = false;
 			const modal = new ConfirmModal(
@@ -1827,7 +1607,9 @@ function EntityPage({ view }: { view: EntityView }) {
 				() => {
 					confirmed = true;
 				},
-				confirmText
+				confirmText,
+				undefined,
+				danger
 			);
 			const close = modal.onClose.bind(modal);
 			modal.onClose = () => {
@@ -1863,6 +1645,7 @@ function EntityPage({ view }: { view: EntityView }) {
 		if (mainName === '') return;
 		const subName = sub.trim();
 		const mainKey = mainName.toLowerCase();
+		if (mainKey === sceneMainName.trim().toLowerCase() && subName.toLowerCase() === sceneSubName.trim().toLowerCase()) return;
 		const topLevel = plugin.indexer.getAll('location', record.project).filter((r) => r.parentLocation === null);
 
 		/** Null return means the user cancelled a rename confirmation — the
@@ -1884,7 +1667,8 @@ function EntityPage({ view }: { view: EntityView }) {
 					kind === 'sublocation'
 						? t('view.entity.scene.renameSublocationDetail')
 						: t('view.entity.scene.renameLocationDetail'),
-					t('view.list.rename')
+					t('view.list.rename'),
+					false
 				);
 				if (!ok) return null;
 				await renameEntityRecord(plugin, project, current, name);
@@ -1971,7 +1755,8 @@ function EntityPage({ view }: { view: EntityView }) {
 						const ok = await confirmDialog(
 							t('view.entity.scene.renameConfirmTitle', { name: currentSub.name, newName: subName }),
 							t('view.entity.scene.renameSublocationDetail'),
-							t('view.list.rename')
+							t('view.list.rename'),
+							false
 						);
 						if (!ok) {
 							setSceneSub(currentSub.name);
@@ -2038,37 +1823,6 @@ function EntityPage({ view }: { view: EntityView }) {
 		void commitSceneLocation();
 	};
 
-	/** Resolves a draft value — display name or link target — to its record. */
-	const resolveDraftTarget = (value: string): EntityRecord | null => {
-		const trimmed = value.trim();
-		if (trimmed === '') return null;
-		return (
-			targetRecords.find((r) => draftLabel(r) === trimmed || r.name === trimmed) ??
-			plugin.indexer.resolve(trimmed, record.path)
-		);
-	};
-	/** Resolves a picker/draft value (display name or basename) to a link target. */
-	const linkTargetFor = (value: string): string => {
-		const rec = resolveDraftTarget(value);
-		return rec ? linkTargetOf(rec) : value.trim();
-	};
-
-	const commitRelationships = (next: RelationshipDraft[]) => {
-		setRelationships(next);
-		writeFm((fm) => {
-			setLoomKey(
-				fm,
-				FM.relationships,
-				next
-					.filter((r) => r.target.trim() !== '')
-					.map((r) => ({
-						type: r.type.trim() === '' ? 'related' : r.type.trim(),
-						target: `[[${linkTargetFor(r.target)}]]`,
-					}))
-			);
-		});
-	};
-
 	const commitSessionNotes = (next: SessionNoteDraft[]) => {
 		setSessionNotes(next);
 		const asLink = (v: string) => (v.startsWith('[[') ? v : `[[${v}]]`);
@@ -2122,42 +1876,12 @@ function EntityPage({ view }: { view: EntityView }) {
 		);
 	};
 
-	// Objective reorder (active sublist): live sliding modeled on the sublocation
-	// grip. `active`/`resolved` are the two draft partitions; a drop rewrites the
-	// stored list as reordered-actives followed by the resolved ones.
-	const objRowStyle = (i: number) => objDragRowStyle('objectives', i);
-	const objGrip = (i: number, active: ObjectiveDraft[], resolved: ObjectiveDraft[]) =>
-		objDragGrip('objectives', i, active.length, (from, over) =>
-			commitObjectives([...moveItem(active, from, over), ...resolved])
-		);
-
-	// Session attendance: PC characters offered as toggle chips. A PC who died
-	// in an earlier session is no longer offered in sessions after it.
-	const attendancePcs = isSession
-		? plugin.indexer
-				.getAll('character', record.project)
-				.filter((c) => c.loomTags.includes(PC_TAG))
-				.filter((c) => {
-					if (c.alive || !c.deathSession || !record.date) return true;
-					const death = plugin.indexer.resolve(c.deathSession, c.path);
-					if (!death || roleOf(death.type) !== 'anchor' || !death.date) return true;
-					return record.date.sortKey <= death.date.sortKey;
-				})
-				.sort((a, b) => a.name.localeCompare(b.name))
-		: [];
+	const pcs = isSession && project ? attendancePcs(plugin, project, record) : [];
 	const attendingPaths = new Set(
 		record.attendance
 			.map((lp) => plugin.indexer.resolve(lp, record.path)?.path)
 			.filter((p): p is string => p !== undefined)
 	);
-	const toggleAttendance = (c: EntityRecord) => {
-		const next = attendingPaths.has(c.path)
-			? record.attendance.filter((lp) => plugin.indexer.resolve(lp, record.path)?.path !== c.path)
-			: [...record.attendance, linkTargetOf(c)];
-		writeFm((fm) => {
-			setLoomKey(fm, FM.attendance, next.map((n) => `[[${n}]]`));
-		});
-	};
 
 	// Quest fields: giver characters (several), received/outcome sessions, reward.
 	const isQuest = record.type === 'quest';
@@ -2191,9 +1915,7 @@ function EntityPage({ view }: { view: EntityView }) {
 			if (outcome === '') setLoomKey(fm, FM.questOutcomeSession, '');
 		});
 	};
-	const sessionsByDate = sessions
-		.slice()
-		.sort((a, b) => (b.date?.sortKey ?? 0) - (a.date?.sortKey ?? 0));
+	const sessionsNewestFirst = [...sessions].sort((a, b) => (b.date?.sortKey ?? 0) - (a.date?.sortKey ?? 0));
 	// A quest resolves against whatever unit play/writing actually happens
 	// in: Sessions in a Player/GM project (acts/chapters have no date or
 	// single sitting of their own) — but a Scene in Writer/Script or a
@@ -2207,19 +1929,52 @@ function EntityPage({ view }: { view: EntityView }) {
 		.sort((a, b) =>
 			seqOrdered ? (seqKey(a)) - (seqKey(b)) : (b.date?.sortKey ?? 0) - (a.date?.sortKey ?? 0)
 		);
-	const sessionChip = (s: EntityRecord, clear: () => void, removeLabel = t('view.entity.common.clearSession')) => (
-		<div className="loom-tag-row">
-			<EntityChip
-				plugin={plugin}
-				record={s}
-				label={recordLabel(s, project)}
-				onOpen={() => view.openEntity(s.path)}
-				onRemove={clear}
-				removeLabel={removeLabel}
-			/>
+	// --- What the page's fields are made of --------------------------------------
+	/** What this page's own note is linked by. */
+	const selfTarget = linkTargetOf(record);
+	const linking: Linking = {
+		app: plugin.app,
+		names: linkNames,
+		linkLabels,
+		ambientSuggestDismissMs: plugin.settings.ambientLinkSuggestDismissMs,
+		onOpenLink: openLinkTarget,
+		onCreateEntity: createLinkEntity,
+	};
+	const byName = (records: EntityRecord[]) => [...records].sort((a, b) => a.name.localeCompare(b.name));
+	const labelOf = (r: EntityRecord) => (r.type === 'location' ? locationLabel(r, plugin) : recordLabel(r, project));
+	const tagLabel = (tag: string) =>
+		record.type === 'quest' ? t(`settings.entities.questTagNames.${tag}` as LocaleKey) : tag;
+	const plainChip = (r: EntityRecord) => (
+		<EntityChip key={r.path} plugin={plugin} record={r} onOpen={() => view.openEntity(r.path)} />
+	);
+	/** Chips that can be taken off, then the field that adds more. */
+	const chipRow = (
+		records: EntityRecord[],
+		o: { onRemove: (r: EntityRecord) => void; removeLabel: string; add?: ReactNode }
+	) => (
+		<div className="loom-chips">
+			{records.map((r) => (
+				<EntityChip
+					key={r.path}
+					plugin={plugin}
+					record={r}
+					label={labelOf(r)}
+					onOpen={() => view.openEntity(r.path)}
+					onRemove={() => o.onRemove(r)}
+					removeLabel={o.removeLabel}
+				/>
+			))}
+			{o.add}
 		</div>
 	);
-	/** A session/scene anchor field: the chip when set, else a picker + create. */
+	/** Chips under the chip they belong to, on a thread of their own. */
+	const nested = (parent: EntityRecord, children: ReactNode) => (
+		<div key={parent.path} className="loom-nest">
+			{plainChip(parent)}
+			<div className="loom-nest-items">{children}</div>
+		</div>
+	);
+	/** One note, picked: its chip, or until there is one a field to pick or make it. */
 	const anchorPicker = (
 		current: EntityRecord | null,
 		onPick: (target: string) => void,
@@ -2227,19 +1982,21 @@ function EntityPage({ view }: { view: EntityView }) {
 		placeholder: string,
 		options: EntityRecord[],
 		createType: EntityType,
-		removeLabel?: string
+		removeLabel = t('view.entity.common.clearSession'),
+		icon?: string
 	) =>
 		current ? (
-			sessionChip(current, onClear, removeLabel)
+			chipRow([current], { onRemove: onClear, removeLabel })
 		) : (
 			<SearchableSelect
+				quiet
+				icon={icon}
 				placeholder={placeholder}
-				options={options.map((s) => ({ value: linkTargetOf(s), label: recordLabel(s, project) }))}
+				options={options.map((r) => ({ value: linkTargetOf(r), label: labelOf(r) }))}
 				onPick={onPick}
 				action={createAction(plugin, createType, project, { onCreated: (created) => onPick(created.basename) })}
 			/>
 		);
-
 	// Locations: `parentLocation` makes this a sublocation — dedicated logic,
 	// deliberately not a relationship. Any location can hold sublocations of
 	// its own (nesting); the parent picker excludes the location itself and
@@ -2270,33 +2027,6 @@ function EntityPage({ view }: { view: EntityView }) {
 		writeFm((fm) => {
 			setLoomKey(fm, FM.sublocationOrder, ordered.map((s) => `[[${linkTargetOf(s)}]]`));
 		});
-	};
-	const sublocSlotHeight = (): number => {
-		const list = sublocListRef.current;
-		if (!list || list.children.length < 2) return 28;
-		const a = list.children[0] as HTMLElement;
-		const b = list.children[1] as HTMLElement;
-		return b.offsetTop - a.offsetTop || 28;
-	};
-	/** Slots a non-dragged row `i` slides to open/close the gap. The dragged
-	 *  row itself rides the cursor (raw dy) instead — see the row style. */
-	const sublocShift = (i: number): number => {
-		if (!sublocDrag) return 0;
-		const { from, over } = sublocDrag;
-		if (i === from) return 0;
-		if (from < i && i <= over) return -1;
-		if (over <= i && i < from) return 1;
-		return 0;
-	};
-	const endSublocDrag = (commit: boolean) => {
-		sublocDragRef.current = null;
-		const drag = sublocDrag;
-		setSublocDrag(null);
-		if (!commit || !drag || drag.from === drag.over) return;
-		const next = [...sublocations];
-		const [moved] = next.splice(drag.from, 1);
-		next.splice(drag.over, 0, moved);
-		writeSublocationOrder(next);
 	};
 	/** Makes a sublocation a main location of its own — the ✕ on its parent's
 	 *  Sublocations list or on its own "Sublocation of" chip. */
@@ -2622,12 +2352,12 @@ function EntityPage({ view }: { view: EntityView }) {
 		return { list, placeholder: t(placeholderKey) };
 	};
 	/** Opens the "+ Add a condition"/"+ Add an alternative set" type-pick menu. */
-	const openConditionTypeMenu = (e: ReactMouseEvent, onPick: (type: SpecialConditionType) => void) => {
+	const openConditionTypeMenu = (button: HTMLElement, onPick: (type: SpecialConditionType) => void) => {
 		const menu = new Menu();
 		for (const type of SPECIAL_CONDITION_TYPES) {
 			menu.addItem((item) => item.setTitle(conditionTypeLabel(type)).onClick(() => onPick(type)));
 		}
-		menu.showAtMouseEvent(e.nativeEvent);
+		showUnder(menu, button);
 	};
 	/** Human-readable text for one `loomEventLockReasons` entry — resolves a
 	 *  condition reason's target name fresh from the index rather than storing
@@ -2929,12 +2659,6 @@ function EntityPage({ view }: { view: EntityView }) {
 			void plugin.saveSettings();
 			plugin.indexer.refreshViews();
 		};
-		const orderToggle = (
-			<button className="loom-rel-add loom-order-toggle" onClick={toggleNotesOrder}>
-				<Icon name={newestFirst ? 'arrow-up-wide-narrow' : 'arrow-down-narrow-wide'} />
-				{newestFirst ? t('view.entity.events.newOnTop') : t('view.entity.events.newOnBottom')}
-			</button>
-		);
 
 		// Items section (character/location): an ordered `loomItems` list of item
 		// links, each editable inline (name renames the item, description writes
@@ -3001,19 +2725,23 @@ function EntityPage({ view }: { view: EntityView }) {
 		};
 		const removeItem = (item: EntityRecord) =>
 			setItemLinks(itemRecords.filter((r) => r.path !== item.path).map((r) => `[[${linkTargetOf(r)}]]`));
-		// A character-specific copy of the row's item: a new item note owned by
-		// this character (`record`). It replaces the original in this page's list
-		// and opens for editing its alternative description.
-		const makeItemCopy = async (item: EntityRecord) => {
+		/** Gives `owner` a copy of `item` of their own, in its place among what
+		 *  they carry, and opens it. A copy of a copy is of the original. */
+		const makeItemCopy = async (item: EntityRecord, owner: EntityRecord) => {
 			if (!project) return;
-			const original = item.itemOrigin
-				? plugin.indexer.resolve(item.itemOrigin, item.path) ?? item
-				: item;
+			const original = item.itemOrigin ? plugin.indexer.resolve(item.itemOrigin, item.path) ?? item : item;
 			try {
-				const copy = await createItemCopy(plugin, project, original, record);
-				setItemLinks(
-					itemRecords.map((r) => (r.path === item.path ? `[[${copy.basename}]]` : `[[${linkTargetOf(r)}]]`))
+				const copy = await createItemCopy(plugin, project, original, owner);
+				const link = `[[${copy.basename}]]`;
+				await writeFmAt(plugin.app, owner.path, (fm) =>
+					editLoomList(fm, FM.items, (arr) => {
+						const isItem = (x: unknown) =>
+							typeof x === 'string' && plugin.indexer.resolve(extractLinkpath(x) ?? '', owner.path)?.path === item.path;
+						return arr.some(isItem) ? arr.map((x) => (isItem(x) ? link : x)) : [...arr, link];
+					})
 				);
+				const ownerFile = plugin.app.vault.getFileByPath(owner.path);
+				if (ownerFile) triggerEventLockRecompute(ownerFile);
 				view.openEntity(copy.path);
 			} catch (e) {
 				console.error('Loom Loom: failed to create character-specific item', e);
@@ -3092,53 +2820,6 @@ function EntityPage({ view }: { view: EntityView }) {
 				}
 			);
 		};
-		// A plain chip per item. The chip opens the item's page (renaming and
-		// description editing live there); right-click offers Delete and — on a
-		// character page, for a non-copy item — "Replace with a character
-		// specific copy"; the chip's ✕ unlinks it. Not drag-reorderable.
-		const itemRow = (item: EntityRecord) => {
-			// A character-specific copy's name is derived (original + owner), so
-			// it can't be re-copied — the copy action is omitted for it.
-			const rowIsCopy = item.itemOrigin !== null;
-			const openItemMenu = (e: ReactMouseEvent) => {
-				e.preventDefault();
-				const menu = new Menu();
-				if (record.type === 'character' && !rowIsCopy) {
-					menu.addItem((mi) =>
-						mi
-							.setTitle(t('view.entity.items.replaceWithCopy'))
-							.setIcon('layers-2')
-							.onClick(() => void makeItemCopy(item))
-					);
-				}
-				menu.addItem((mi) =>
-					mi
-						.setTitle(t('view.entity.items.deleteThisItem'))
-						.setIcon('trash-2')
-						.onClick(() =>
-							new ConfirmModal(
-								plugin.app,
-								t('view.list.deleteConfirmTitle', { name: item.name }),
-								t('view.list.deleteMessageGeneral'),
-								() => void deleteEntityNote(plugin, item),
-								t('project.common.delete')
-							).open()
-						)
-				);
-				menu.showAtMouseEvent(e.nativeEvent);
-			};
-			return (
-				<span key={item.path} onContextMenu={openItemMenu}>
-					<EntityChip
-						plugin={plugin}
-						record={item}
-						onOpen={() => view.openEntity(item.path)}
-						onRemove={() => removeItem(item)}
-						removeLabel={t('view.entity.items.removeFromPage')}
-					/>
-				</span>
-			);
-		};
 	/** Rewrites `member`'s entry in `faction`'s members list (role/location). */
 	const setMembershipField = (
 		faction: EntityRecord,
@@ -3173,35 +2854,6 @@ function EntityPage({ view }: { view: EntityView }) {
 			})
 		);
 	};
-	/** A membership's "at [location]" cell — the location chip (✕ clears it)
-	 *  or a picker. Shared by a character's Faction(s) rows and a faction's
-	 *  Members rows. */
-	const memberLocationCell = (faction: EntityRecord, member: EntityRecord, location: EntityRecord | null) => (
-		<div className="loom-member-loc">
-			{location ? (
-				<EntityChip
-					plugin={plugin}
-					record={location}
-					onOpen={() => view.openEntity(location.path)}
-					onRemove={() => setMembershipField(faction, member, { location: null })}
-					removeLabel={t('view.entity.faction.clearLocation')}
-				/>
-			) : (
-				<SearchableSelect
-					placeholder={t('common.notSpecified')}
-					options={membershipLocations
-						.slice()
-						.sort((a, b) => a.name.localeCompare(b.name))
-						.map((l) => ({ value: linkTargetOf(l), label: locationLabel(l, plugin) }))}
-					onPick={(name) => setMembershipField(faction, member, { location: name })}
-					action={createAction(plugin, 'location', project, {
-						onCreated: (created) => setMembershipField(faction, member, { location: created.basename }),
-					})}
-				/>
-			)}
-		</div>
-	);
-
 	const writeOwnerNotes = (owner: EntityRecord, apply: (arr: unknown[]) => void) => {
 		if (owner.path === DRAFT_EVENT_PATH) {
 			setDraftNote((n) => {
@@ -3218,240 +2870,67 @@ function EntityPage({ view }: { view: EntityView }) {
 	};
 
 
-	/** A removable row of entity chips, each opening its own page. */
-	const chipRow = (
-		records: EntityRecord[],
-		onRemove: (r: EntityRecord) => void,
-		removeLabel: string,
-		labelOf?: (r: EntityRecord) => string
-	) =>
-		records.length > 0 ? (
-			<div className="loom-tag-row">
-				{records.map((r) => (
-					<EntityChip
-						key={r.path}
-						plugin={plugin}
-						record={r}
-						label={labelOf?.(r)}
-						onOpen={() => view.openEntity(r.path)}
-						onRemove={() => onRemove(r)}
-						removeLabel={removeLabel}
-					/>
-				))}
-			</div>
-		) : null;
-
 	// --- loomSeq drag-reorder (session-page events + quests) ------------------
-	// Order lives in each entity's `loomSeq`, shared with the timeline, so a drop
-	// re-stamps the whole list and re-indexing re-sorts every view that reads it.
+	// Order lives in each entity's `loomSeq`, shared with the timeline.
 	const writeRecordSeq = (path: string, seq: number) => {
-		if (path === DRAFT_EVENT_PATH) {
-			setDraftNote((n) => n && { ...n, seq });
-			return;
-		}
 		plugin.indexer.patchRecord(path, { seq });
 		writeFmAt(plugin.app, path, (fm) => setLoomKey(fm, FM.seq, seq)).catch((e) => {
 			console.error('Loom Loom: failed to save order', e);
 			new Notice(t('view.entity.common.orderSaveFailed'));
 		});
 	};
-	/** The 6-dot grab handle placed before an entry's title. Default order home
-	 *  is each record's loomSeq; callers with their own stored order (a page's
-	 *  item list, or a script to rewrite) pass `onCommit` — it also gets the one
-	 *  record that moved, since a script rewrite only relocates that block. */
-	const seqGrip = (
-		group: string,
-		i: number,
-		records: EntityRecord[],
-		onCommit?: (reordered: EntityRecord[], moved: EntityRecord) => void
-	) =>
-		seqDragGrip(group, i, records.length, (from, over) => {
-			const next = moveItem(records, from, over);
-			if (onCommit) onCommit(next, records[from]);
-			else {
-				const base = Date.now();
-				next.forEach((r, j) => writeRecordSeq(r.path, base + j));
-			}
+	const writeOrder = (next: EntityRecord[]) => {
+		if (!next.some((r) => r.path === DRAFT_EVENT_PATH)) {
+			dealOrder(plugin, next);
+			return;
+		}
+		// The event being named has no stamp to deal yet: all get new ones.
+		const base = Date.now();
+		next.forEach((r, i) => {
+			if (r.path === DRAFT_EVENT_PATH) setDraftNote((n) => n && { ...n, seq: base + i });
+			else writeRecordSeq(r.path, base + i);
 		});
-	/** Like `seqGrip`, but over a plain item count — the Scene page's Outline
-	 *  drags branch SECTIONS, which have no backing entity. */
-	const branchGrip = (group: string, i: number, length: number, onCommit: (from: number, over: number) => void) =>
-		seqDragGrip(group, i, length, onCommit, 34);
-	/**
-	 * The Scene page's own Outline: this scene's branch structure
-	 * (`sceneOutlineTree`, bounded to just this scene's line span and
-	 * numbered against `sceneExcerptParsed` so `sceneOutlinePageRange` lines
-	 * up), rendered with the SAME row shape the Script view's and Act
-	 * page's own Outlines use (`.loom-writer-outline-row` grip/caret placeholder
-	 * + num placeholder + title + dashed leader + page-range count, each row
-	 * wrapped in a `.loom-writer-outline-act`-shaped box so children hang
-	 * off the shared `.loom-writer-outline-children` nesting rail) rather than
-	 * the read-only nav panel's plain `loom-script-nav-branchpoint` labels.
-	 * Only a `branchPoint`'s own children — the branches sharing that ONE
-	 * decision point's identifier — are draggable (`reorderBranchGroup`,
-	 * scoped to that identifier so a branch can never land under a different
-	 * one); the decision point's own header row and a plain untagged nested
-	 * section are both static, same as the Title page / page-break rows in
-	 * the main Script view's Outline.
-	 */
-	const renderSceneOutlineItem = (item: NavItem): ReactElement => {
-		if (item.kind === 'scene') {
-			// Never actually reached — `sceneOutlineTree` is bounded to one
-			// scene's own span, so a nested 'scene' item can't appear here.
-			return <div key={`sc-${item.scene.line}`} />;
-		}
-		if (item.kind === 'section') {
-			const hasChildren = item.node.items.length > 0;
-			return (
-				<div key={`sec-${item.node.line}`} className="loom-writer-outline-act">
-					<div className="loom-writer-outline-row">
-						<span className="loom-subloc-grip-static" aria-hidden="true" />
-						<span className="loom-row-caret" aria-hidden="true" />
-						<span className="loom-writer-row-num" aria-hidden="true" />
-						<span className="loom-script-scene-head">{item.node.title}</span>
-						<span className="loom-writer-outline-leader loom-writer-outline-leader-dashed" aria-hidden="true" />
-						<span className="loom-writer-row-count">{t('view.entity.script.pageAbbrev', { range: sceneOutlinePageRange(item.node) })}</span>
-					</div>
-					{hasChildren ? (
-						<div className="loom-writer-outline-children">
-							{item.node.items.map((child) => renderSceneOutlineItem(child))}
-						</div>
-					) : null}
-				</div>
-			);
-		}
-		const group = `branch:${item.id}`;
-		const branches = item.items.filter(
-			(x): x is Extract<NavItem, { kind: 'section' }> => x.kind === 'section'
+	};
+	/** The handle of a row of `records`, which are kept in the timeline's order
+	 *  unless `onCommit` says otherwise. */
+	const seqGrip = (records: EntityRecord[], onCommit: (reordered: EntityRecord[]) => void = writeOrder) => (
+		<Grip onMove={(from, to) => onCommit(moveItem(records, from, to))} />
+	);
+	/** A line of a scene's Outline: a choice, with its branches under it, or a
+	 *  part of the scene, with its own parts. Only branches move, and only among
+	 *  those of the same choice. */
+	const sceneOutlineLine = (item: NavItem): ReactElement | null => {
+		if (item.kind === 'scene') return null;
+		const part = (node: NavNode, grip?: ReactElement, num?: number) => (
+			<div key={node.loomId ?? node.line} data-seq-row={grip && ''}>
+				<OutlineLine
+					grip={grip}
+					num={num}
+					name={node.title}
+					end={t('view.entity.script.pageAbbrev', { range: sceneOutlinePageRange(node) })}
+				/>
+				{node.items.length > 0 ? (
+					<div className="loom-writer-outline-children">{node.items.map(sceneOutlineLine)}</div>
+				) : null}
+			</div>
+		);
+		if (item.kind === 'section') return part(item.node);
+		const branches = item.items.flatMap((x) => (x.kind === 'section' ? x.node : []));
+		const grip = (
+			<Grip
+				onMove={(from, to) => {
+					const ids = moveItem(branches, from, to).flatMap((node) => node.loomId ?? []);
+					if (project) void mutateScriptBufferAndFlush(plugin, project, (raw) => reorderBranchGroup(raw, item.id, ids));
+				}}
+			/>
 		);
 		return (
-			<div key={`bp-${item.id}`} className="loom-writer-outline-act">
-				<div className="loom-writer-outline-row">
-					<span className="loom-subloc-grip-static" aria-hidden="true" />
-					<span className="loom-row-caret" aria-hidden="true" />
-					<span className="loom-writer-row-num" aria-hidden="true" />
-					<span className="loom-writer-outline-pagebreak-label">
-						<Icon name="git-branch" /> {item.id}
-					</span>
-					<span className="loom-writer-outline-leader loom-writer-outline-leader-dashed" aria-hidden="true" />
-					<span className="loom-writer-row-count">
-						{tn('view.entity.script.branchCount', branches.length)}
-					</span>
-				</div>
-				<div
-					className={
-						seqDrag?.group === group
-							? 'loom-subloc-list loom-subloc-dragging loom-writer-outline-children'
-							: 'loom-subloc-list loom-writer-outline-children'
-					}
-				>
-					{branches.map((b, i) => {
-						const grabbed = seqDrag?.group === group && seqDrag.from === i;
-						const hasChildren = b.node.items.length > 0;
-						return (
-							<div
-								key={b.node.loomId ?? b.node.line}
-								className={
-									grabbed
-										? 'loom-writer-outline-act loom-subloc-row-slide loom-subloc-row-dragging'
-										: 'loom-writer-outline-act loom-subloc-row-slide'
-								}
-								style={seqRowStyle(group, i)}
-								data-seq-row=""
-							>
-								<div className="loom-writer-outline-row">
-									{branchGrip(group, i, branches.length, (from, over) => {
-										if (!project) return;
-										const ids = branches
-											.map((x) => x.node.loomId)
-											.filter((id): id is string => id !== null);
-										const next = [...ids];
-										const [moved] = next.splice(from, 1);
-										next.splice(over, 0, moved);
-										void mutateScriptBufferAndFlush(plugin, project, (raw) => reorderBranchGroup(raw, item.id, next));
-									})}
-									<span className="loom-row-caret" aria-hidden="true" />
-									<span className="loom-writer-row-num">{i + 1}</span>
-									<span className="loom-script-scene-head">{b.node.title}</span>
-									<span className="loom-writer-outline-leader loom-writer-outline-leader-dashed" aria-hidden="true" />
-									<span className="loom-writer-row-count">{t('view.entity.script.pageAbbrev', { range: sceneOutlinePageRange(b.node) })}</span>
-								</div>
-								{hasChildren ? (
-									<div className="loom-writer-outline-children">
-										{b.node.items.map((grandchild) => renderSceneOutlineItem(grandchild))}
-									</div>
-								) : null}
-							</div>
-						);
-					})}
-				</div>
+			<div key={`choice-${item.id}`}>
+				<OutlineLine icon="git-branch" name={item.id} end={tn('view.entity.script.branchCount', branches.length)} />
+				<div className="loom-writer-outline-children">{branches.map((node, i) => part(node, grip, i + 1))}</div>
 			</div>
 		);
 	};
-	/** Grip for the quest-card grid (timeline-style). The grabbed card rides the
-	 *  cursor; the drop slot is the reading-order index (grid read as one
-	 *  continuous row) counted from a static rect snapshot. */
-	const questGrip = (gkey: string, path: string, records: EntityRecord[]) => (
-		<span
-			className="loom-subloc-grip"
-			onPointerDown={(e) => {
-				e.preventDefault();
-				e.currentTarget.setPointerCapture(e.pointerId);
-				const card = e.currentTarget.closest('[data-quest-card]');
-				const cards = card?.parentElement
-					? [...card.parentElement.querySelectorAll(':scope > [data-quest-card]')]
-					: [];
-				const rects: QuestRect[] = cards.map((c) => {
-					const b = c.getBoundingClientRect();
-					return { path: c.getAttribute('data-quest-path') ?? '', left: b.left, top: b.top, width: b.width, height: b.height };
-				});
-				const activeIdx = rects.findIndex((r) => r.path === path);
-				const over = Math.max(0, activeIdx);
-				questDragRef.current = { startX: e.clientX, startY: e.clientY, rects, over };
-				setQuestDrag({ gkey, active: path, over, dx: 0, dy: 0 });
-			}}
-			onPointerMove={(e) => {
-				const start = questDragRef.current;
-				if (!start) return;
-				const dx = e.clientX - start.startX;
-				const dy = e.clientY - start.startY;
-				const self = start.rects.find((r) => r.path === path);
-				const rowH = self?.height ?? 120;
-				// Grid read as one continuous row: count the other cards (row-major)
-				// whose center the cursor has passed → linear insertion index.
-				let over = 0;
-				for (const r of start.rects) {
-					if (r.path === path) continue;
-					const cx = r.left + r.width / 2;
-					const cy = r.top + r.height / 2;
-					const sameRow = Math.abs(cy - e.clientY) <= rowH * 0.5;
-					if (cy < e.clientY - rowH * 0.5 || (sameRow && cx < e.clientX)) over++;
-				}
-				start.over = over;
-				setQuestDrag((cur) =>
-					cur && cur.gkey === gkey && (cur.over !== over || cur.dx !== dx || cur.dy !== dy)
-						? { ...cur, over, dx, dy }
-						: cur
-				);
-			}}
-			onPointerUp={() => {
-				const ref = questDragRef.current;
-				questDragRef.current = null;
-				setQuestDrag(null);
-				if (!ref) return;
-				const rest = records.map((r) => r.path).filter((p) => p !== path);
-				rest.splice(Math.max(0, Math.min(rest.length, ref.over)), 0, path);
-				const base = Date.now();
-				rest.forEach((p, i) => writeRecordSeq(p, base + i));
-			}}
-			onPointerCancel={() => {
-				questDragRef.current = null;
-				setQuestDrag(null);
-			}}
-		>
-			<Icon name="grip-vertical" />
-		</span>
-	);
 
 	// Session pages are hubs: every note in the project pinned to this session,
 	// editable here (writes go to the owning note's file), plus quest states
@@ -3551,169 +3030,6 @@ function EntityPage({ view }: { view: EntityView }) {
 					origin: { type: view.getViewType(), state: view.getState() },
 				})
 		: undefined;
-	/** A note's Involve column — picker (Group entry + type filter) over its
-	 *  chips — shared by this page's own notes and other entities' notes.
-	 *  "Already on the note" compares resolved files, so a path-form or
-	 *  differently-cased link still counts as taken. Callers store `add`ed
-	 *  names in their own link format. */
-	const involveColumn = (o: {
-		filterKey: string;
-		sourcePath: string;
-		involved: string[];
-		group: string[];
-		session: EntityRecord | null;
-		add: (names: string[], toGroup: boolean) => void;
-		clearGroup: () => void;
-		remove: (lp: string, target: EntityRecord | null) => void;
-	}) => {
-		const chips = o.involved
-			.map((lp) => ({ lp, target: plugin.indexer.resolve(lp, o.sourcePath) }))
-			.sort(
-				(a, b) =>
-					(a.target ? ENTITY_TYPES.indexOf(a.target.type) : 99) -
-						(b.target ? ENTITY_TYPES.indexOf(b.target.type) : 99) ||
-					(a.target?.name ?? a.lp).localeCompare(b.target?.name ?? b.lp)
-			);
-		const taken = new Set(
-			[...o.involved, ...o.group]
-				.map((lp) => plugin.indexer.resolve(lp, o.sourcePath)?.path)
-				.filter((p): p is string => p !== undefined)
-		);
-		const missingPcs = groupPcs.filter((c) => !taken.has(c.path));
-		const filter = hubFilter[o.filterKey];
-		return (
-			<div className="loom-hub-col">
-				<div className="loom-hub-involve">
-					<SearchableSelect
-						placeholder={t('view.entity.sessionNotes.involvePlaceholder')}
-						options={[
-							...groupOption(missingPcs.length, filter),
-							...involveTargets
-								.filter((c) => !taken.has(c.path) && (!filter || c.type === filter))
-								.map((c) => ({ value: linkTargetOf(c), label: c.name })),
-						]}
-						onPick={(name) =>
-							// The Group entry snapshots the current party into the group list.
-							name === PC_GROUP_VALUE ? o.add(missingPcs.map(linkTargetOf), true) : o.add([name], false)
-						}
-						action={
-							project
-								? {
-										label: t('view.entity.sessionNotes.createNewEntityAction'),
-										onPick: () =>
-											new EntityTypeSuggestModal(plugin, (type) =>
-												new CreateEntityModal(plugin, type, project, {
-													// A quest created here inherits the note's session as
-													// its "Received in session".
-													...(o.session && roleOf(o.session.type) === 'anchor'
-														? { receivedSession: o.session }
-														: {}),
-													onCreated: (created) => o.add([created.basename], false),
-												}).open(),
-												project,
-												['decisionPoint']
-											).open(),
-									}
-								: undefined
-						}
-					/>
-					<button
-						className="loom-rel-filter"
-						aria-label={t('project.createEntity.filterByType')}
-						onClick={(e) =>
-							showTypeFilterMenu(
-								e.nativeEvent,
-								projectTypes(project?.config).filter(isInvolvableType),
-								filter ?? null,
-								(type) => setHubFilter({ ...hubFilter, [o.filterKey]: type })
-							)
-						}
-					>
-						<Icon name={filter ? ENTITY_META[filter].icon : 'filter'} />
-					</button>
-				</div>
-				{chips.length > 0 || o.group.length > 0 ? (
-					<div className="loom-tag-row">
-						{o.group.length > 0 ? (
-							<EntityChip
-								plugin={plugin}
-								record={project ? pcGroupStub(project.root, groupName) : null}
-								label={groupName}
-								onOpen={openGroupPage}
-								onRemove={o.clearGroup}
-								removeLabel={t('view.entity.common.removeTheGroup')}
-							/>
-						) : null}
-						{chips.map(({ lp, target }, ii) => (
-							<EntityChip
-								key={lp + String(ii)}
-								plugin={plugin}
-								record={target}
-								label={target?.name ?? lp}
-								onOpen={target ? () => view.openEntity(target.path) : undefined}
-								onRemove={() => o.remove(lp, target)}
-								removeLabel={t('view.entity.common.removeInvolvedEntity')}
-							/>
-						))}
-					</div>
-				) : null}
-			</div>
-		);
-	};
-	/** A note's Location column — picker over its place chips. */
-	const placesColumn = (
-		locs: { key: string; target: EntityRecord | null; remove: () => void }[],
-		add: (name: string) => void
-	) => (
-		<div className="loom-hub-col">
-			<div className="loom-hub-location">
-				<SearchableSelect
-					placeholder={t('view.entity.common.locationPlaceholder')}
-					options={(project ? plugin.indexer.getAll('location', project.root) : [])
-						.filter((l) => !locs.some((q) => q.target?.path === l.path))
-						.sort(mainLocationFirst)
-						.map((l) => ({ value: linkTargetOf(l), label: locationLabel(l, plugin) }))}
-					onPick={add}
-					action={
-						project
-							? {
-									label: t('view.entity.sessionNotes.createNewLocationAction'),
-									onPick: () =>
-										new CreateEntityModal(plugin, 'location', project, {
-											onCreated: (created) => add(created.basename),
-										}).open(),
-								}
-							: undefined
-					}
-				/>
-			</div>
-			{locs.length > 0 ? (
-				<div className="loom-tag-row">
-					{locs.map(({ key, target, remove }) => (
-						<EntityChip
-							key={key}
-							plugin={plugin}
-							record={target}
-							label={target ? locationLabel(target, plugin) : key}
-							onOpen={target ? () => view.openEntity(target.path) : undefined}
-							onRemove={remove}
-							removeLabel={t('view.entity.common.removeLocation')}
-						/>
-					))}
-				</div>
-			) : null}
-		</div>
-	);
-	const writeOwnerRels =(owner: EntityRecord, apply: (rels: unknown[]) => unknown[]) =>
-		editFmList(owner.path, FM.relationships, apply);
-	/** Renames another entity in place (hub rows). */
-	const renameEntity = (owner: EntityRecord, raw: string) => {
-		if (!project) return;
-		renameEntityRecord(plugin, project, owner, raw).catch((e) => {
-			console.error('Loom Loom: failed to rename entity', e);
-			new Notice(t('view.entity.common.renameFailed'));
-		});
-	};
 	/** Saves the session page's draft event row, with whatever was already
 	 *  filled in on it. A name that's already an event pins that existing
 	 *  event to this session. */
@@ -3861,3375 +3177,2335 @@ function EntityPage({ view }: { view: EntityView }) {
 		});
 	};
 
-	// Relationship rows group under a subheader per target entity type; targets
-	// that don't resolve to a project entity (including still-empty new rows)
-	// stay at the bottom, ungrouped. A subheader only exists once it has rows.
-	const relEntries = relationships.map((rel, i) => ({
-		rel,
-		i,
-		entityType: resolveDraftTarget(rel.target)?.type ?? null,
-	}));
-
-	const setRowFilter = (i: number, filter: EntityType | null) => {
-		const next = [...relationships];
-		next[i] = { ...next[i], filter };
-		setRelationships(next);
+	// --- The page's head: where it belongs, its name and its other names --------
+	const asPlainNote = (menu: Menu) =>
+		menu.addItem((i) =>
+			i
+				.setTitle(t('view.entity.notEntity.openAsMarkdown'))
+				.setIcon('file-type')
+				.onClick(() => view.navigateTo('markdown', { file: file.path }))
+		);
+	const leave = () => {
+		if (view.origin) view.navigateTo(view.origin.type, view.origin.state);
+		else if (project) view.navigateTo(VIEW_LIST, { project: project.root, entityType: record.type });
 	};
-
-	const openRelFilterMenu = (e: ReactMouseEvent<HTMLButtonElement>, i: number) => {
-		showTypeFilterMenu(e.nativeEvent, ENTITY_TYPES, relationships[i]?.filter ?? null, (type) => setRowFilter(i, type));
-	};
-
-	const relRow = (rel: RelationshipDraft, i: number) => (
-		<div key={i} className="loom-rel-row">
-			<input
-				type="text"
-				className="loom-rel-type"
-				placeholder={t('project.addRelationship.identifier')}
-				value={rel.type}
-				onChange={(e) => {
-					const next = [...relationships];
-					next[i] = { ...rel, type: e.target.value };
-					setRelationships(next);
-				}}
-				onBlur={() => commitRelationships(relationships)}
-			/>
-			<div className="loom-rel-targetbox">
-				<SuggestInput
-				className="loom-rel-target"
-				placeholder={rel.filter ? t('view.entity.relationships.targetPlaceholderTyped', { label: entityLabel(rel.filter) }) : t('project.addRelationship.targetPlaceholder')}
-				value={rel.target}
-				options={[
-					...(groupPcs.length > 0 && (!rel.filter || rel.filter === 'character' || rel.filter === 'faction')
-						? [groupName]
-						: []),
-					...targetRecords
-						.filter((r) => !rel.filter || r.type === rel.filter)
-						.map((r) => draftLabel(r))
-						.sort((a, b) => a.localeCompare(b)),
-				]}
-				onChange={(v) => {
-					const next = [...relationships];
-					next[i] = { ...rel, target: v };
-					setRelationships(next);
-				}}
-				onPick={(v) => {
-					const next = [...relationships];
-					if (v === groupName) {
-						// The virtual Group: this draft row becomes one relationship
-						// of the same type per PC not already targeted by another row.
-						const taken = new Set(relationships.filter((_, j) => j !== i).map((r) => r.target.trim()));
-						const rows = groupPcs
-							.filter((c) => !taken.has(draftLabel(c)))
-							.map((c) => ({ ...rel, target: draftLabel(c) }));
-						if (rows.length === 0) return;
-						next.splice(i, 1, ...rows);
-					} else {
-						next[i] = { ...rel, target: v };
-					}
-					commitRelationships(next);
-				}}
-				onBlur={() => commitRelationships(relationships)}
-				action={
-					project
-						? {
-								label: t('view.entity.sessionNotes.createNewEntityAction'),
-								onPick: () =>
-									new EntityTypeSuggestModal(plugin, (type) =>
-										new CreateEntityModal(plugin, type, project, {
-											onCreated: (created) => {
-												// Show the entity's display NAME in the field (not
-												// its managed file name), while writing the link at
-												// the correct basename — the index may not have the
-												// new file yet, so display-name resolution would fail.
-												const prefix = `${project.name} ${ENTITY_META[type].label} `;
-												const display = created.basename.startsWith(prefix)
-													? created.basename.slice(prefix.length)
-													: created.basename;
-												const next = relationships.map((r, j) =>
-													j === i ? { ...rel, target: display } : r
-												);
-												setRelationships(next);
-												writeFm((fm) => {
-													setLoomKey(
-														fm,
-														FM.relationships,
-														next
-															.filter((r) => r.target.trim() !== '')
-															.map((r) => ({
-																type: r.type.trim() === '' ? 'related' : r.type.trim(),
-																target: `[[${
-																	r === next[i] ? created.basename : linkTargetFor(r.target)
-																}]]`,
-															}))
-													);
-												});
-											},
-										}).open(),
-										project,
-										['decisionPoint']
-									).open(),
-							}
-						: undefined
-				}
-			/>
+	const header = (
+		<div className="loom-page-head">
+			{view.origin ? (
 				<button
-				className="loom-rel-filter"
-				aria-label={t('project.createEntity.filterByType')}
-				onClick={(e) => openRelFilterMenu(e, i)}
-			>
-				<Icon name={rel.filter ? ENTITY_META[rel.filter].icon : 'filter'} />
-			</button>
-			</div>
+					className="clickable-icon loom-link"
+					onClick={leave}
+					data-tutorial-target={tutorialStep === 'graphBack' ? '' : undefined}
+				>
+					<Icon name="arrow-left" />
+					{t('view.entity.common.back')}
+				</button>
+			) : null}
+			{tutorialStep === 'graphBack' && view.origin ? <StartCue side="left" text={t('tutorial.graphBack')} /> : null}
 			<button
-				className="loom-nav-btn"
-				aria-label={t('view.entity.relationships.removeRelationship')}
+				className="clickable-icon loom-link loom-page-type"
+				style={{ '--chip': plugin.settings.nodeColors[record.type] } as CSSProperties}
+				disabled={!project}
 				onClick={() => {
-					const remove = () => commitRelationships(relationships.filter((_, j) => j !== i));
-					// A still-empty new row goes silently; a filled one asks first.
-					if (rel.target.trim() === '') remove();
-					else {
-						new ConfirmModal(
-							plugin.app,
-							t('view.entity.relationships.removeConfirmTitle'),
-							t('view.entity.relationships.removeConfirmDetail', {
-								type: rel.type.trim() === '' ? t('view.entity.relationships.relatedFallback') : rel.type.trim(),
-								target: rel.target.trim(),
-							}),
-							remove,
-							t('common.remove')
-						).open();
-					}
+					if (project) view.navigateTo(VIEW_LIST, { project: project.root, entityType: record.type });
 				}}
 			>
-				✕
+				<Icon name={ENTITY_META[record.type].icon} />
+				{entityPlural(record.type)}
 			</button>
+			<div className="loom-shell-spacer" />
+			{project ? <MoreButton menu={() => entityMenu(plugin, project, record, asPlainNote, leave)} /> : null}
 		</div>
 	);
 
-	// One session-scoped note: session picker on the left (chip once picked),
-	// note text on the right. Picking the session commits immediately, which is
-	// what connects the entity to it; the text commits on blur like other fields.
-	// The picker column is narrow, so dates always use the compact form here.
-	const shortSessionLabel = (s: EntityRecord) =>
-		s.date ? formatLoomDateShort(s.date) : s.name;
-	const sessionNoteRow = (note: SessionNoteDraft, i: number) => {
-		const picked =
-			note.session.trim() !== '' ? plugin.indexer.resolve(note.session.trim(), record.path) : null;
-		// Quests and events carry a per-note location in the note's own `places`
-		// (picked right of Involve). Legacy event-level `location` relationships
-		// are still shown (and removable) so older notes don't lose their place.
-		const hasNoteLocation = record.type === 'quest' || isBeat;
-		const noteLocs: { key: string; target: EntityRecord | null; remove: () => void }[] = hasNoteLocation
-			? [
-					...note.places
-						.map((lp) => ({
-							key: 'p:' + lp,
-							target: plugin.indexer.resolve(lp, record.path),
-							remove: () => setNote({ places: note.places.filter((v) => v !== lp) }, true),
-						}))
-						.filter((e) => e.target?.type === 'location'),
-					...relationships
-						.map((rel, ri) => ({ rel, ri, target: resolveDraftTarget(rel.target) }))
-						.filter((e) => e.rel.type.trim().toLowerCase() === 'location' && e.target?.type === 'location')
-						.map(({ rel, ri, target }) => ({
-							key: 'r:' + rel.target + String(ri),
-							target,
-							remove: () => commitRelationships(relationships.filter((_, j) => j !== ri)),
-						})),
-				]
-			: [];
-		// A session already carrying a note isn't offered again.
-		const takenSessions = new Set(
-			sessionNotes
-				.filter((_, j) => j !== i)
-				.map((n) =>
-					n.session.trim() !== '' ? plugin.indexer.resolve(n.session.trim(), record.path)?.path : undefined
-				)
-				.filter((p): p is string => p !== undefined)
-		);
-		const setNote = (patch: Partial<SessionNoteDraft>, commit: boolean) => {
-			const next = [...sessionNotes];
-			next[i] = { ...note, ...patch };
-			if (commit) commitSessionNotes(next);
-			else setSessionNotes(next);
-		};
-		return (
-			<div key={i} className="loom-note-row" onBlur={() => commitSessionNotes(sessionNotes)}>
-				<div className="loom-note-head">
-				<div className="loom-note-session">
-					{picked && roleOf(picked.type) === 'anchor' ? (
-						<div className="loom-tag-row">
+	/** The name, typed over where it stands. An act's or a chapter's is its
+	 *  heading in the script or book, and is written there. */
+	const nameTitle = (
+		<textarea
+			className="loom-quiet loom-title"
+			rows={1}
+			ref={(el) => autoGrowTextarea(el)}
+			aria-label={t(
+				scriptNamed
+					? 'view.entity.common.titleLabel'
+					: record.type === 'character'
+						? 'view.entity.common.characterNameLabel'
+						: 'view.entity.common.nameLabel'
+			)}
+			value={name}
+			onChange={(e) => setName(e.target.value.replace(/\s*\n\s*/g, ' '))}
+			onBlur={() => void commitName()}
+			onKeyDown={(e) => {
+				if (e.key !== 'Enter') return;
+				e.preventDefault();
+				e.currentTarget.blur();
+			}}
+		/>
+	);
+	/** A scene's heading in its parts, always in capitals and written straight
+	 *  into the script: these fields ARE the heading. INT./EXT. takes only a
+	 *  prefix, with the new-scene dialog's keys, and keeps a heading's own odd
+	 *  one listed until it's changed. Retyping a linked location's name renames
+	 *  that place everywhere; a name nothing has makes a new one. */
+	const sceneHeadingTitle = () => (
+		<>
+			<div className="loom-scene-heading-fields">
+				{/* The same dropdown as the new-scene dialog, with the same
+				    keys (the project's script language's prefixes). A heading
+				    with some other prefix (or none) keeps it listed until
+				    changed. */}
+				<select
+					className="dropdown loom-scene-heading-intext"
+					aria-label={t('view.entity.scene.prefixLabel')}
+					value={sceneIntExt}
+					onChange={(e) => commitSceneIntExt(e.target.value)}
+					onKeyDown={(e) => {
+						const prefix = e.ctrlKey || e.metaKey || e.altKey ? null : headingPrefixForKey(e.key, scriptLanguage);
+						if (!prefix) return;
+						e.preventDefault();
+						commitSceneIntExt(prefix);
+					}}
+					data-tutorial-target={tutLit('sceneHeading')}
+				>
+					{headingPrefixes(scriptLanguage).includes(sceneIntExt) ? null : (
+						<option value={sceneIntExt}>{sceneIntExt || '—'}</option>
+					)}
+					{headingPrefixes(scriptLanguage).map((p) => (
+						<option key={p} value={p}>
+							{p}
+						</option>
+					))}
+				</select>
+				<SuggestInput
+					className="loom-scene-heading-location"
+					placeholder={entityLabel('location')}
+					value={sceneMain}
+					freeText
+					upperCase
+					tutorialTarget={tutSectionStep === 'sceneHeading'}
+					options={plugin.indexer
+						.getAll('location', record.project)
+						.filter((r) => r.parentLocation === null)
+						.map((r) => r.name)}
+					onChange={setSceneMain}
+					onPick={(v) => {
+						setSceneMain(v);
+						void commitSceneLocation(v, sceneSub);
+					}}
+					onBlur={() => void commitSceneLocation()}
+				/>
+				<SuggestInput
+					className="loom-scene-heading-location"
+					placeholder={t('project.createEntity.sublocationOptional')}
+					value={sceneSub}
+					freeText
+					upperCase
+					tutorialTarget={tutSectionStep === 'sceneHeading'}
+					options={(() => {
+						const mainRecord = plugin.indexer
+							.getAll('location', record.project)
+							.find((r) => r.parentLocation === null && r.name.trim().toLowerCase() === sceneMain.trim().toLowerCase());
+						if (!mainRecord) return [];
+						return plugin.indexer
+							.getAll('location', record.project)
+							.filter(
+								(r) =>
+									r.parentLocation !== null &&
+									plugin.indexer.resolve(r.parentLocation, r.path)?.path === mainRecord.path
+							)
+							.map((r) => r.name);
+					})()}
+					onChange={setSceneSub}
+					onPick={(v) => {
+						setSceneSub(v);
+						void commitSceneLocation(sceneMain, v);
+					}}
+					onBlur={commitSceneSubBlur}
+				/>
+				<input
+					type="text"
+					className="loom-scene-heading-time"
+					data-tutorial-target={tutLit('sceneHeading')}
+					placeholder={t('project.createEntity.timePlaceholder')}
+					value={sceneTime.toUpperCase()}
+					onChange={(e) => setSceneTime(e.target.value.toUpperCase())}
+					onBlur={() => commitSceneTime()}
+					onKeyDown={(e) => {
+						if (e.key === 'Enter') commitSceneTime();
+					}}
+				/>
+			</div>
+			{tutCue('sceneHeading', t('tutorial.sceneHeading'), true)}
+		</>
+	);
+
+	/** A session's day: the picker lies over the whole of it. */
+	const dateTitle = () => (
+		<div className="loom-title-date">
+			<span className="loom-title">{recordLabel(record, project)}</span>
+			<Icon name="calendar" />
+			<input
+				type="date"
+				aria-label={t('view.list.changeDate')}
+				value={date}
+				onClick={(e) => e.currentTarget.showPicker()}
+				onChange={(e) => {
+					setDate(e.target.value);
+					void commitDate(e.target.value);
+				}}
+			/>
+		</div>
+	);
+	const takesAliases = !isSession && !isItemCopy && record.type !== 'scene';
+	const titleBlock = (
+		<div className="loom-page-title">
+			<div className="loom-title-row">
+				{record.type === 'scene' ? (
+					sceneHeadingTitle()
+				) : record.type === 'session' ? (
+					dateTitle()
+				) : isItemCopy ? (
+					<span className="loom-title">{record.name}</span>
+				) : (
+					nameTitle
+				)}
+				{isSession && sessionNumber > 0 ? (
+					<span className="loom-title-aside">
+						{t(record.type === 'act' ? 'view.entity.common.actNumber' : 'view.entity.common.sessionNumber', {
+							n: sessionNumber,
+						})}
+					</span>
+				) : null}
+			</div>
+			<div className="loom-chips loom-page-meta">
+				{project && (isSession || isBeat) ? (
+					<StoryDateChip key={record.path} plugin={plugin} project={project} record={record} />
+				) : null}
+				{takesAliases ? (
+					<>
+						{record.aliases.map((alias) => (
 							<EntityChip
+								key={alias}
 								plugin={plugin}
-								record={picked}
-								label={shortSessionLabel(picked)}
-								onOpen={() => view.openEntity(picked.path)}
-								onRemove={() => setNote({ session: '' }, true)}
-								removeLabel={t('view.entity.common.clearSession')}
+								record={null}
+								label={alias}
+								onOpen={() => renameAlias(alias)}
+								onRemove={() => removeAlias(alias)}
+								removeLabel={t('view.entity.common.removeAlias')}
+							/>
+						))}
+						<div className="loom-combo loom-quiet">
+							<Icon name="plus" />
+							<input
+								type="text"
+								placeholder={t('view.entity.common.addAliasPlaceholder')}
+								value={aliasDraft}
+								onChange={(e) => setAliasDraft(e.target.value)}
+								onKeyDown={(e) => {
+									if (e.key === 'Enter') addAlias();
+								}}
+								onBlur={addAlias}
 							/>
 						</div>
-					) : (
-						<SearchableSelect
-							placeholder={t('view.entity.sessionNotes.pickSession')}
-							options={sessionsByDate
-								.filter((s) => s.path !== record.path && !takenSessions.has(s.path))
-								.map((s) => ({ value: linkTargetOf(s), label: shortSessionLabel(s) }))}
-							onPick={(name) => setNote({ session: name }, true)}
-							action={
-								createAction(plugin, anchorType, project, {
-									onCreated: (created) => setNote({ session: created.basename }, true),
-								})
-							}
-						/>
-					)}
-				</div>
-				{involveColumn({
-					filterKey: 'row:' + String(i),
-					sourcePath: record.path,
-					involved: note.involved,
-					group: note.group,
-					session: picked,
-					add: (names, toGroup) =>
-						setNote(toGroup ? { group: [...note.group, ...names] } : { involved: [...note.involved, ...names] }, true),
-					clearGroup: () => setNote({ group: [] }, true),
-					remove: (lp) => setNote({ involved: note.involved.filter((v) => v !== lp) }, true),
-				})}
-				{hasNoteLocation
-					? placesColumn(noteLocs, (name) => setNote({ places: [...note.places, name] }, true))
-					: null}
-								<button
-					className="loom-nav-btn loom-note-remove loom-entity-delete"
-					aria-label={t('view.entity.sessionNotes.deleteNote')}
-					onClick={() => {
-						const remove = () => commitSessionNotes(sessionNotes.filter((_, j) => j !== i));
-						// Only a note that actually holds text needs a confirmation.
-						if (note.text.trim() === '') remove();
-						else {
-							new ConfirmModal(
-								plugin.app,
-								t('view.entity.sessionNotes.deleteConfirmTitle'),
-								t('view.entity.sessionNotes.deleteConfirmDetail'),
-								remove,
-								t('project.common.delete')
-							).open();
-						}
-					}}
-				>
-					<Icon name="trash-2" />
-				</button>
-				</div>
-			{isLocation ? (
-					<div className="loom-tag-row">
-						{note.places.map((pl, pi) => {
-							const placeRec = plugin.indexer.resolve(pl, record.path);
-							return (
-								<EntityChip
-									key={pl}
-									plugin={plugin}
-									record={placeRec}
-									label={placeRec ? locationLabel(placeRec, plugin) : pl}
-									onRemove={() => setNote({ places: note.places.filter((_, j) => j !== pi) }, true)}
-									removeLabel={t('view.entity.common.removePlace')}
-								/>
-							);
-						})}
-						<SearchableSelect
-							placeholder={t('view.entity.common.addPlacePlaceholder')}
-							options={projectLocations
-								.filter((l) => l.path !== record.path && !note.places.includes(linkTargetOf(l)))
-								.sort(mainLocationFirst)
-								.map((l) => ({ value: linkTargetOf(l), label: locationLabel(l, plugin) }))}
-							onPick={(name) => setNote({ places: [...note.places, name] }, true)}
-							action={
-								createAction(plugin, 'location', project, {
-									onCreated: (created) =>
-										setNote({ places: [...note.places, created.basename] }, true),
-								})
-							}
-						/>
-					</div>
-				
-				) : null}
-				<div className="loom-note-text">
-					<MarkdownField
-						app={plugin.app}
-						value={note.text}
-						names={linkNames} linkLabels={linkLabels} ambientSuggestDismissMs={plugin.settings.ambientLinkSuggestDismissMs} ambientExcludeTarget={record ? linkTargetOf(record) : undefined}
-						onOpenLink={openLinkTarget}
-						onCreateEntity={createLinkEntity}
-						onChange={(v) => setNote({ text: v }, false)}
-					/>
-				</div>
-			</div>
-		);
-	};
-
-	// One hub-style row for an entity's session note: editable name + actions,
-	// then an Involve column and a Location column (each picker with its chips
-	// right below), then the note text. Shared by session pages (every note
-	// pinned to the session) and character pages (events involving the
-	// character, nested under per-session group chips). Removing the page's
-	// own character from involved warns first: the event disappears from the
-	// page with it.
-	const hubEntryRow = (
-		en: LocNoteEntry,
-		grip?: ReactNode,
-		style?: CSSProperties,
-		dragging?: boolean,
-		index?: number
-	) => {
-		const menuKey = en.owner.path + String(en.idx);
-		const draft = en.owner.path === DRAFT_EVENT_PATH;
-		// A note's location(s) live per-note in `places`; legacy event-level
-		// `location` relationships are still shown/removable for older notes.
-		const locs: { key: string; target: EntityRecord | null; remove: () => void }[] = [
-			...en.places
-				.map((lp) => ({
-					key: 'p:' + lp,
-					target: plugin.indexer.resolve(lp, en.owner.path),
-					remove: () =>
-						writeEntryPlaces(en, (list) =>
-							list.filter((x) => !(typeof x === 'string' && extractLinkpath(x) === lp))
-						),
-				}))
-				.filter((e) => e.target?.type === 'location'),
-			...en.owner.relationships
-				.map((rel) => ({ rel, target: plugin.indexer.resolve(rel.linkpath, en.owner.path) }))
-				.filter((e) => e.rel.type.trim().toLowerCase() === 'location' && e.target?.type === 'location')
-				.map(({ rel, target }) => ({
-					key: 'r:' + rel.linkpath,
-					target,
-					remove: () =>
-						writeOwnerRels(en.owner, (rels) => {
-							const i = rels.findIndex(
-								(r) =>
-									typeof r === 'object' &&
-									r !== null &&
-									(r as { target?: unknown }).target === rel.targetRaw &&
-									(r as { type?: unknown }).type === rel.type
-							);
-							if (i >= 0) rels.splice(i, 1);
-							return rels;
-						}),
-				})),
-		];
-		return (
-			<div
-				key={menuKey}
-				className={dragging ? 'loom-locnote loom-locnote-dragging' : 'loom-locnote'}
-				style={style}
-				{...(grip ? { 'data-seq-row': '', 'data-seq-index': index } : {})}
-			>
-				{grip}
-				<div className="loom-locnote-body">
-				<div className="loom-locnote-head">
-					<input
-						type="text"
-						className="loom-hub-name"
-						defaultValue={en.owner.name}
-						autoFocus={draft}
-						onBlur={(e) => (draft ? void commitDraftEvent(e.target.value) : renameEntity(en.owner, e.target.value))}
-						onKeyDown={(e) => {
-							if (e.key !== 'Enter') return;
-							if (draft) e.currentTarget.blur();
-							else renameEntity(en.owner, e.currentTarget.value);
-						}}
-					/>
-					{draft ? null : (
-						<button
-							className="loom-nav-btn"
-							aria-label={t('view.entity.common.openPage')}
-							onClick={() => view.openEntity(en.owner.path)}
-						>
-							→
-						</button>
-					)}
-					<div className="loom-shell-spacer" />
-					{draft ? (
-						<button
-							className="loom-nav-btn"
-							aria-label={t('view.entity.common.removeFromNote')}
-							onClick={() => setDraftNote(null)}
-						>
-							✕
-						</button>
-					) : (
-					<>
-					<div
-						className={
-							hubMenu === menuKey ? 'loom-hub-actions loom-hub-actions-open' : 'loom-hub-actions'
-						}
-					>
-						<button
-							className="loom-nav-btn loom-entity-delete"
-							aria-label={t('view.entity.common.deleteThisEntity')}
-							onClick={() =>
-								new ConfirmModal(
-									plugin.app,
-									t('view.list.deleteConfirmTitle', { name: en.owner.name }),
-									t('view.list.deleteMessageGeneral'),
-									() => void deleteEntityNote(plugin, en.owner),
-									t('project.common.delete')
-								).open()
-							}
-						>
-							<Icon name="trash-2" />
-						</button>
-						{isSession ? (
-							// Session page: unpin the note from THIS session (clears its
-							// session link) — the note itself stays, just dateless.
-							<button
-								className="loom-nav-btn"
-								aria-label={t('view.entity.common.removeFromNote')}
-								onClick={() =>
-									new ConfirmModal(
-										plugin.app,
-										t('view.entity.events.removeFromSessionTitle'),
-										t('view.entity.events.removeFromSessionDetail'),
-										() =>
-											writeOwnerNotes(en.owner, (arr) => {
-												const item = arr[en.idx];
-												if (typeof item === 'object' && item !== null)
-													(item as { session?: unknown }).session = '';
-											}),
-										t('common.remove')
-									).open()
-								}
-							>
-								✕
-							</button>
-						) : (
-							// Entity page: drop this page's entity from the note — from the
-							// note's `involved`, or its `places` for a location page — so the
-							// event stops showing here while the note itself survives.
-							<button
-								className="loom-nav-btn"
-								aria-label={t('view.entity.common.removeFromNote')}
-								onClick={() =>
-									new ConfirmModal(
-										plugin.app,
-										t('view.entity.events.removeFromNoteTitle'),
-										t('view.entity.events.removeFromNoteDetail', { name: record.name, owner: en.owner.name }),
-										() => {
-											if (isLocation) {
-												writeEntryPlaces(en, (list) =>
-													list.filter((x) => {
-														if (typeof x !== 'string') return true;
-														const loc = plugin.indexer.resolve(extractLinkpath(x) ?? '', en.owner.path);
-														return !(loc && (loc.path === record.path || descendsFromThis(loc)));
-													})
-												);
-											} else {
-												// One write covering both lists — the entity may be in the
-												// note directly or via the group snapshot.
-												const strip = (list: unknown[]) =>
-													list.filter(
-														(x) =>
-															!(
-																typeof x === 'string' &&
-																plugin.indexer.resolve(extractLinkpath(x) ?? '', en.owner.path)?.path ===
-																	record.path
-															)
-													);
-												writeOwnerNotes(en.owner, (arr) => {
-													const item = arr[en.idx];
-													if (typeof item !== 'object' || item === null) return;
-													const it = item as { involved?: unknown; group?: unknown };
-													if (Array.isArray(it.involved)) it.involved = strip(it.involved);
-													if (Array.isArray(it.group)) {
-														const g = strip(it.group);
-														if (g.length > 0) it.group = g;
-														else delete it.group;
-													}
-												});
-											}
-									},
-									t('common.remove')
-								).open()
-							}
-						>
-								✕
-							</button>
-						)}
-					</div>
-					<button
-						className="loom-nav-btn"
-						aria-label={hubMenu === menuKey ? t('view.entity.common.closeActions') : t('view.entity.common.showActions')}
-						onClick={() => setHubMenu(hubMenu === menuKey ? null : menuKey)}
-					>
-						{hubMenu === menuKey ? '>' : '<'}
-					</button>
 					</>
-					)}
-				</div>
-				<div className="loom-hub-involve-row loom-hub-location-row">
-					{involveColumn({
-						filterKey: menuKey,
-						sourcePath: en.owner.path,
-						involved: en.involved,
-						group: en.group,
-						session: en.session ? plugin.indexer.resolve(en.session, en.owner.path) : null,
-						add: (names, toGroup) =>
-							(toGroup ? writeEntryGroup : writeEntryInvolved)(en, (list) => [
-								...list,
-								...names.map((n) => `[[${n}]]`),
-							]),
-						clearGroup: () => writeEntryGroup(en, () => []),
-						remove: (lp, target) => {
-							const doRemove = () =>
-								writeEntryInvolved(en, (list) => {
-									const ri = list.findIndex((r) => typeof r === 'string' && extractLinkpath(r) === lp);
-									if (ri >= 0) list.splice(ri, 1);
-									return list;
-								});
-							// Removing the page's own character unlists the event from
-							// this page — warn before it vanishes.
-							if (target && target.path === record.path) {
-								new ConfirmModal(
-									plugin.app,
-									t('view.entity.events.removeFromInvolvedTitle'),
-									t('view.entity.events.removeFromNoteDetail', { name: target.name, owner: en.owner.name }),
-									doRemove,
-									t('common.remove')
-								).open();
-							} else doRemove();
-						},
-					})}
-					{placesColumn(
-						locs.map((l) => ({
-							...l,
-							// Removing the place that surfaces this event here — this location
-							// OR a descendant shown by ancestor propagation — unlists the
-							// event from this page. Warn either way.
-							remove:
-								isLocation && l.target && (l.target.path === record.path || descendsFromThis(l.target))
-									? () =>
-											new ConfirmModal(
-												plugin.app,
-												t('view.entity.events.removeFromLocationTitle'),
-												t('view.entity.events.removeFromNoteDetail', {
-													name: l.target?.name ?? '',
-													owner: en.owner.name,
-												}),
-												l.remove,
-												t('common.remove')
-											).open()
-									: l.remove,
-						})),
-						(name) => writeEntryPlaces(en, (list) => [...list, `[[${name}]]`])
-					)}
-				</div>
-				<div className="loom-note-text">
-					<HubNoteText
-						app={plugin.app}
-						initial={en.text}
-						names={linkNames} linkLabels={linkLabels} ambientSuggestDismissMs={plugin.settings.ambientLinkSuggestDismissMs} ambientExcludeTarget={record ? linkTargetOf(record) : undefined}
-						onOpenLink={openLinkTarget}
-						onCreateEntity={createLinkEntity}
-						onCommit={(v) =>
-							writeOwnerNotes(en.owner, (arr) => {
-								const item = arr[en.idx];
-								if (typeof item === 'object' && item !== null) {
-									(item as { text?: unknown }).text = v;
-								}
-							})
-						}
-					/>
-				</div>
-				</div>
+				) : null}
 			</div>
-		);
-	};
+		</div>
+	);
 
-	// Events hub — rendered near the top on most entity pages, but pushed below
-	// the location-only sections (Factions/Items/Sublocations) on a location
-	// page. Not in a writer project: it pins entities to an event's session
-	// notes by hand, and scenes have none — what a scene involves comes from
-	// the script (a location page lists its scenes from there instead).
-	const eventsSection =
-		showsEvents && project && project.config.kind !== 'writer' ? (
-			<div className="loom-field loom-field-sep">
-				<span className="loom-field-label">{entityPlural(beatType)}</span>
-				<div className="loom-hub-add-row">
-					<SearchableSelect
-						placeholder={t('view.list.addBeatTitle', {
-							article: article(beatLabel),
-							beat: beatLabel,
-						}) + '…'}
-						options={plugin.indexer
-							.getAll(beatType, record.project)
-							.filter((ev) => !pageEventEntries.some((e) => e.owner.path === ev.path))
-							.sort((a, b) => a.name.localeCompare(b.name))
-							.map((ev) => ({ value: linkTargetOf(ev), label: ev.name }))}
-						onPick={(linkTarget) => {
-							const ev = plugin.indexer.resolve(linkTarget, record.path);
-							if (ev) addExistingEventToPage(ev);
-						}}
-						action={createAction(plugin, beatType, project, {
-							...(isLocation
-								? { defaultPlace: linkTargetOf(record) }
-								: { defaultInvolved: [linkTargetOf(record)] }),
-							onCreated: () => {},
-						})}
+	// --- Fields every type of page picks from ----------------------------------
+	const parentField = isLocation ? (
+		<Field label={t('project.createEntity.sublocationOf')}>
+			{anchorPicker(
+				parentLocation,
+				makeSublocationOf,
+				() => releaseSublocation(record),
+				t('view.entity.location.pickParentPlaceholder'),
+				parentCandidates,
+				'location',
+				t('view.entity.location.detachSublocation')
+			)}
+		</Field>
+	) : null;
+	/** A sublocation is in its parent's region: shown here, set there. */
+	const regionField =
+		isLocation && (!isSublocationPage || currentRegion) ? (
+			<Field label={t('project.createEntity.partOfRegion')}>
+				{isSublocationPage || (record.region && !currentRegion) ? (
+					<div className="loom-chips">
+						<EntityChip
+							plugin={plugin}
+							record={currentRegion}
+							label={currentRegion?.name ?? record.region ?? ''}
+							onOpen={currentRegion ? () => view.openEntity(currentRegion.path) : undefined}
+							onRemove={isSublocationPage ? undefined : clearLocationRegion}
+						/>
+					</div>
+				) : (
+					anchorPicker(
+						currentRegion,
+						setLocationRegion,
+						clearLocationRegion,
+						t('view.list.pickRegion'),
+						byName(regions),
+						'region',
+						t('view.entity.location.clearRegion')
+					)
+				)}
+			</Field>
+		) : null;
+	/** A character's own copy of an item: what it's a copy of, and whose. */
+	const copyFields = isItemCopy ? (
+		<>
+			<Field label={t('view.entity.items.copyOf')}>
+				<div className="loom-chips">
+					<EntityChip
+						plugin={plugin}
+						record={copyOriginal}
+						label={copyOriginal?.name ?? record.itemOrigin ?? ''}
+						onOpen={copyOriginal ? () => view.openEntity(copyOriginal.path) : undefined}
 					/>
-					{orderToggle}
 				</div>
-				{pageEventGroups.map((g) => {
-					// Events within a session group are drag-reorderable (loomSeq,
-					// shared with the session page); the slide is scoped to the group,
-					// so it never crosses sessions.
-					const gkey = 'pgevents-' + (g.session?.path ?? 'none');
-					const owners = g.entries.map((e) => e.owner);
-					return (
-						<div key={g.session?.path ?? 'none'} className="loom-locnote-group loom-char-event-group">
-							<div className="loom-tag-row loom-event-group-session">
-								{g.session ? (
-									<EntityChip
-										plugin={plugin}
-										record={g.session}
-										label={shortSessionLabel(g.session)}
-										onOpen={() => g.session && view.openEntity(g.session.path)}
-									/>
-								) : (
-									<EntityChip plugin={plugin} record={null} label={t('view.entity.events.noSession')} />
-								)}
-							</div>
-							<div
-								className={
-									seqDrag?.group === gkey ? 'loom-event-nest loom-subloc-dragging' : 'loom-event-nest'
-								}
-							>
-								{g.entries.map((en, i) =>
-									hubEntryRow(
-										en,
-										seqGrip(gkey, i, owners),
-										seqRowStyle(gkey, i),
-										seqDrag?.group === gkey && seqDrag.from === i,
-										i
-									)
-								)}
-							</div>
+			</Field>
+			{copyOwner ? (
+				<Field label={t('view.entity.items.madeFor')}>
+					<div className="loom-chips">{plainChip(copyOwner)}</div>
+				</Field>
+			) : null}
+		</>
+	) : null;
+	/** The act's title as it's printed: the exported PDF centres it. */
+	const displayTitleField =
+		record.type === 'act' && scriptMode ? (
+			<Field label={t('project.createEntity.displayTitle.name')} info={t('project.createEntity.displayTitle.desc')}>
+				<input
+					type="text"
+					aria-label={t('project.createEntity.displayTitle.name')}
+					placeholder={record.name}
+					value={displayTitle}
+					onChange={(e) => setDisplayTitle(e.target.value)}
+					onBlur={() => void commitDisplayTitle()}
+					onKeyDown={(e) => {
+						if (e.key === 'Enter') void commitDisplayTitle();
+					}}
+				/>
+			</Field>
+		) : null;
+	const attendanceField =
+		isSession && kindFeatures.attendance ? (
+			<Field label={t('view.entity.common.attendance')} lit={tutLit('sessionAttendance')}>
+				{pcs.length > 0 ? (
+					<div className="loom-chips">
+						{pcs.map((c) => (
+							<Toggle
+								key={c.path}
+								label={c.name}
+								on={attendingPaths.has(c.path)}
+								onClick={() => toggleAttendance(plugin, record, c)}
+							/>
+						))}
+					</div>
+				) : (
+					<>
+						<div className="loom-none">{t('view.entity.common.noPcCharacters')}</div>
+						<div className="loom-chips">
+							<SearchableSelect
+								quiet
+								placeholder={t('view.group.addPlaceholder')}
+								options={byName(plugin.indexer.getAll('character', record.project)).map((c) => ({
+									value: c.path,
+									label: c.name,
+								}))}
+								onPick={(path) => {
+									const c = plugin.indexer.get(path);
+									if (!c) return;
+									void writeFmAt(plugin.app, path, (fm) => setLoomKey(fm, FM.tags, [...c.loomTags, PC_TAG]));
+									toggleAttendance(plugin, record, c);
+								}}
+								action={createAction(plugin, 'character', project, { tag: PC_TAG, onCreated: () => undefined })}
+							/>
 						</div>
-					);
-				})}
-			</div>
+					</>
+				)}
+				{tutCue('sessionAttendance', t('tutorial.sessionAttendance'))}
+			</Field>
+		) : null;
+	const notesSection = (
+		<Section title={t('project.notes')} className="loom-page-notes" lit={tutLit('locationNotes')}>
+			<NoteText plugin={plugin} path={record.path} linking={linking} />
+			{/* A character's copy of an item keeps the original's Notes to
+			    hand, folded away under its own. */}
+			{isItemCopy && copyOriginal && copyOriginal.notes !== '' ? (
+				<details className="loom-orig-desc">
+					<summary>{t('view.entity.items.originalNotes')}</summary>
+					<MarkdownField {...linking} value={copyOriginal.notes} onChange={() => undefined} readOnly />
+				</details>
+			) : null}
+			{tutCue('locationNotes', t('tutorial.locationNotes'))}
+		</Section>
+	);
+	const tagsField =
+		allTags.length > 0 ? (
+			<Field label={t('view.entity.common.tags')}>
+				<div className="loom-chips">
+					{allTags.map((tag) => (
+						<Toggle key={tag} label={tagLabel(tag)} on={record.loomTags.includes(tag)} onClick={() => toggleTag(tag)} />
+					))}
+				</div>
+			</Field>
 		) : null;
 
-	// Items hub — on a character page it sits right after the Faction(s) section;
-	// on a location page it stays in the Factions → Items → Sublocations chain.
-	const itemsSection =
-		showsItems && project ? (
-			<div className="loom-field loom-field-sep">
-				<span className="loom-field-label">{entityPlural('item')}</span>
-				<div className="loom-hub-add-row">
+	// --- Quests as they stood then, on a session's, scene's or chapter's page --
+	const questPageLabel = isBeat ? beatLabel : anchorLabel;
+	const questGroups = (['active', 'resolvedThis', 'resolvedPrev'] as const).map((state) => {
+		const endedAt = (q: EntityRecord) => {
+			const out = q.questOutcomeSession ? plugin.indexer.resolve(q.questOutcomeSession, q.path) : null;
+			return (out ? anchorPositionKey(out) : null) ?? 0;
+		};
+		const all = sessionQuests.filter((q) => q.state === state).map((q) => q.quest);
+		// Active ones stand in their own order; finished ones newest first, the
+		// earlier of them only as far as the setting goes.
+		if (state === 'active') return { state, quests: all, total: all.length };
+		const limit = plugin.settings.sessionResolvedQuests;
+		const sorted = all.sort((a, b) => endedAt(b) - endedAt(a));
+		return {
+			state,
+			quests: state === 'resolvedPrev' && limit > 0 ? sorted.slice(0, limit) : sorted,
+			total: sorted.length,
+		};
+	});
+	const questsSection =
+		questSectionVisible && project ? (
+			<Section
+				title={entityPlural('quest')}
+				action={
+					// Only what a quest is received in can hand it over: an act can't.
+					roleOf(record.type) === questAnchorRole ? (
+						<AddButton
+							label={newEntityTitle('quest')}
+							onClick={() =>
+								new CreateEntityModal(plugin, 'quest', project, {
+									receivedSession: record,
+									onCreated: () => undefined,
+								}).open()
+							}
+						/>
+					) : null
+				}
+			>
+				{questGroups.map(({ state, quests, total }) =>
+					quests.length === 0 ? null : (
+						<div key={state} className="loom-group">
+							<SectionHeader
+								open={questsOpen[state]}
+								onToggle={() => setQuestsOpen({ ...questsOpen, [state]: !questsOpen[state] })}
+								label={
+									state === 'active'
+										? t('view.list.active')
+										: state === 'resolvedThis'
+											? t('view.entity.quests.resolvedThis', { page: questPageLabel.toLowerCase() })
+											: t('view.entity.quests.resolvedPreviously')
+								}
+								count={
+									total > quests.length
+										? t('view.entity.quests.countOfTotal', { count: quests.length, total })
+										: quests.length
+								}
+							/>
+							{questsOpen[state] ? (
+								<div className="loom-cards">
+									{quests.map((quest) => (
+										<QuestCard
+											key={quest.path}
+											plugin={plugin}
+											project={project}
+											quest={quest}
+											onOpen={(path) => view.openEntity(path)}
+											here={{ path: record.path, label: questPageLabel.toLowerCase() }}
+											status={state !== 'active'}
+											grip={state === 'active' && quests.length > 1 ? seqGrip(quests) : null}
+											menu={() => entityMenu(plugin, project, quest)}
+											data-seq-row=""
+										/>
+									))}
+								</div>
+							) : null}
+						</div>
+					)
+				)}
+				{sessionQuests.length === 0 ? <div className="loom-none">{t('view.entity.quests.none')}</div> : null}
+			</Section>
+		) : null;
+
+	// --- A quest's own fields ---------------------------------------------------
+	const questAnchorLabel = (questAnchorRole === 'beat' ? beatLabel : anchorLabel).toLowerCase();
+	const questSessionPicker = (current: EntityRecord | null, key: 'questReceived' | 'questOutcomeSession') =>
+		anchorPicker(
+			current && roleOf(current.type) === questAnchorRole ? current : null,
+			(name) => setQuestSession(key, name),
+			() => setQuestSession(key, null),
+			t('project.createEntity.pickAnchor', { anchor: questAnchorLabel }),
+			questAnchorsSorted,
+			questAnchorType
+		);
+	const questGiverNames = questGiverRecords.map((g) => linkTargetOf(g));
+	const questFields =
+		isQuest && project ? (
+			<>
+				<Field label={t('view.entity.quests.outcomeSelectLabel')}>
+					<Tabs
+						label={t('view.entity.quests.outcomeSelectLabel')}
+						value={record.questOutcome}
+						options={[
+							{ id: '', label: t('view.list.active') },
+							...QUEST_OUTCOMES.map((id) => ({ id, label: questOutcomeLabel(id) })),
+						]}
+						onPick={setQuestOutcome}
+					/>
+				</Field>
+				{record.questOutcome !== '' ? (
+					<Field
+						label={t('view.entity.quests.outcomeInAnchor', {
+							outcome: questOutcomeLabel(record.questOutcome),
+							anchor: questAnchorLabel,
+						})}
+					>
+						{questSessionPicker(questOutcomeSession, 'questOutcomeSession')}
+					</Field>
+				) : null}
+				<Field label={t('view.entity.quests.receivedIn', { anchor: questAnchorLabel })}>
+					{questSessionPicker(questReceived, 'questReceived')}
+				</Field>
+				<Field label={t('view.entity.quests.questGiversLabel')}>
+					{chipRow(questGiverRecords, {
+						onRemove: (c) => writeQuestGivers(questGiverNames.filter((n) => n !== linkTargetOf(c))),
+						removeLabel: t('view.entity.quests.removeQuestGiver'),
+						add: (
+							<SearchableSelect
+								quiet
+								placeholder={t('project.createEntity.addQuestGiver')}
+								options={byName(characters)
+									.filter((c) => !questGiverRecords.some((g) => g.path === c.path))
+									.map((c) => ({ value: linkTargetOf(c), label: c.name }))}
+								onPick={(target) => writeQuestGivers([...questGiverNames, target])}
+								action={createAction(plugin, 'character', project, {
+									onCreated: (created) => writeQuestGivers([...questGiverNames, created.basename]),
+								})}
+							/>
+						),
+					})}
+				</Field>
+				<Field label={t('project.createEntity.reward')} className="loom-quiet-text">
+					<MarkdownField
+						{...linking}
+						value={reward}
+						ambientExcludeTarget={selfTarget}
+						placeholder={t('view.entity.quests.rewardPlaceholder')}
+						onChange={(v) => {
+							setReward(v);
+							saveReward(v);
+						}}
+					/>
+				</Field>
+			</>
+		) : null;
+
+	// --- A character's fate -----------------------------------------------------
+	const lifecycleField =
+		showsLifecycle || isPc ? (
+			<Field label={t('view.entity.event.statusLabel')}>
+				<div className="loom-chips">
+					{showsLifecycle ? (
+						<Toggle label={t('view.entity.common.alive')} on={record.alive} onClick={() => setAlive(!record.alive)} />
+					) : null}
+					{isPc ? (
+						<>
+							<Toggle label={t('view.list.active')} on={record.active} onClick={() => setActive(!record.active)} />
+							<InfoIcon text={t('view.entity.common.activeTooltip')} />
+						</>
+					) : null}
+				</div>
+			</Field>
+		) : null;
+	const deathField =
+		showsLifecycle && !record.alive ? (
+			<Field label={t('view.entity.common.deathSession')}>
+				{anchorPicker(
+					deathSession && roleOf(deathSession.type) === 'anchor' ? deathSession : null,
+					setDeathSession,
+					() => setDeathSession(null),
+					t('project.createEntity.pickSession'),
+					sessionsNewestFirst,
+					anchorType,
+					t('view.entity.common.clearDeathSession')
+				)}
+			</Field>
+		) : null;
+
+	// --- The session's or act's own corner of the graph -------------------------
+	const graphSection =
+		isSession && project && plugin.indexer.getConnections(record.path).length > 0 ? (
+			<Section
+				title={t('view.entity.common.anchorGraph', { anchor: entityLabel(anchorType) })}
+				innerRef={graphSectionRef}
+				open={graphOpen}
+				onToggle={() => {
+					setGraphOpen(!graphOpen);
+					if (graphOpen) return;
+					// Opened, it goes to the top of the page: the graph needs the room.
+					window.setTimeout(() => {
+						const el = graphSectionRef.current;
+						const scroller = el?.closest('.loom-entity');
+						if (el && scroller instanceof HTMLElement) scrollIntoContainer(scroller, el, 'smooth');
+					});
+				}}
+			>
+				<MiniGraph
+					plugin={plugin}
+					project={project}
+					focusId={record.path}
+					version={version}
+					onOpen={(path) => view.openEntity(path)}
+					onCollapse={() => setGraphOpen(false)}
+				/>
+			</Section>
+		) : null;
+
+	// --- What a quest asks for, who is in a faction, what someone carries ------
+	const objectivesSection = (() => {
+		if (!isQuest) return null;
+		const rows = objectives.map((o, idx) => ({ o, idx }));
+		const active = rows.filter((r) => r.o.finishedOn === '');
+		const resolved = rows.filter((r) => r.o.finishedOn !== '');
+		const change = (idx: number, patch: Partial<ObjectiveDraft>) =>
+			commitObjectives(objectives.map((o, j) => (j === idx ? { ...o, ...patch } : o)));
+		const row = ({ o, idx }: (typeof rows)[number]) => {
+			const done = o.finishedOn !== '';
+			const finished = done ? plugin.indexer.resolve(o.finishedOn, record.path) : null;
+			return (
+				<div key={idx} className="loom-obj-row" data-seq-row="">
+					{done ? (
+						<Icon name="circle-check" />
+					) : (
+						// Kept as the active ones in their order, then the finished ones.
+						<Grip
+							onMove={(from, to) =>
+								commitObjectives([...moveItem(active, from, to), ...resolved].map((r) => r.o))
+							}
+						/>
+					)}
+					<div className="loom-obj-name loom-quiet-text">
+						<HubNoteText
+							linking={linking}
+							exclude={selfTarget}
+							placeholder={t('view.entity.quests.objectivePlaceholder')}
+							initial={o.name}
+							onCommit={(name) => change(idx, { name })}
+						/>
+					</div>
+					{anchorPicker(
+						finished && roleOf(finished.type) === questAnchorRole ? finished : null,
+						(finishedOn) => change(idx, { finishedOn }),
+						() => change(idx, { finishedOn: '' }),
+						// "in" a scene, "on" a session's day.
+						t(isWriterProject ? 'view.entity.quests.finishedIn' : 'view.entity.quests.finishedOn'),
+						questAnchorsSorted,
+						questAnchorType,
+						undefined,
+						'circle-check'
+					)}
+					<IconButton
+						icon="x"
+						label={t('view.entity.quests.removeObjective')}
+						onClick={() => commitObjectives(objectives.filter((_, j) => j !== idx))}
+					/>
+				</div>
+			);
+		};
+		return (
+			<Section
+				title={t('view.entity.quests.objectives')}
+				count={active.length}
+				action={
+					<AddButton
+						label={t('view.entity.quests.addObjective')}
+						onClick={() => setObjectives([...objectives, { name: '', finishedOn: '' }])}
+					/>
+				}
+			>
+				{active.length > 0 ? (
+					<div className="loom-obj-list">{active.map(row)}</div>
+				) : null}
+				{resolved.length > 0 ? (
+					<div className="loom-group">
+						<SectionHeader label={t('view.entity.quests.resolvedHeading')} count={resolved.length} />
+						<div className="loom-obj-list">{resolved.map(row)}</div>
+					</div>
+				) : null}
+				{rows.length === 0 ? <div className="loom-none">{t('view.entity.quests.noObjectives')}</div> : null}
+			</Section>
+		);
+	})();
+
+	// A membership reads as a sentence from both sides: "[who] is [role] at
+	// [place]" on the faction's page, "[role] of [faction] at [place]" on the
+	// character's.
+	const memberRole = (faction: EntityRecord, member: EntityRecord, role: string) => (
+		<input
+			type="text"
+			className="loom-quiet loom-role"
+			aria-label={t('view.entity.faction.role')}
+			placeholder={t('project.createEntity.memberPlaceholder')}
+			defaultValue={role}
+			onBlur={(e) => {
+				if (e.target.value.trim() !== role) setMembershipField(faction, member, { role: e.target.value });
+			}}
+			onKeyDown={(e) => {
+				if (e.key === 'Enter') e.currentTarget.blur();
+			}}
+		/>
+	);
+	const memberPlace = (faction: EntityRecord, member: EntityRecord, location: EntityRecord | null) =>
+		location ? (
+			<>
+				<span className="loom-none">{t('project.createEntity.atLabel')}</span>
+				<EntityChip
+					plugin={plugin}
+					record={location}
+					onOpen={() => view.openEntity(location.path)}
+					onRemove={() => setMembershipField(faction, member, { location: null })}
+					removeLabel={t('view.entity.faction.clearLocation')}
+				/>
+			</>
+		) : (
+			<SearchableSelect
+				quiet
+				placeholder={t('view.entity.common.addPlacePlaceholder')}
+				options={byName(membershipLocations).map((l) => ({ value: linkTargetOf(l), label: locationLabel(l, plugin) }))}
+				onPick={(name) => setMembershipField(faction, member, { location: name })}
+				action={createAction(plugin, 'location', project, {
+					onCreated: (created) => setMembershipField(faction, member, { location: created.basename }),
+				})}
+			/>
+		);
+	const endMembership = (faction: EntityRecord, member: EntityRecord) =>
+		new ConfirmModal(
+			plugin.app,
+			t('view.entity.faction.removeMembershipTitle'),
+			t('view.entity.faction.removeMembershipDetail', { name: member.name, faction: faction.name }),
+			() => removeMemberEntry(faction, member),
+			t('common.remove')
+		).open();
+	const newMembers = projectCharacters.filter((c) => !memberRecords.some((m) => m.path === c.path));
+	const newGroupMembers = groupPcs.filter((c) => !memberRecords.some((m) => m.path === c.path));
+	const addMembers = (targets: string[]) =>
+		editMembersOf(record, (arr) => [...arr, ...targets.map((n) => `[[${n}]]`)]);
+	const membersSection =
+		record.type === 'faction' ? (
+			<Section
+				title={t('view.entity.faction.members')}
+				count={factionMemberRows.length}
+				action={
 					<SearchableSelect
+						quiet
+						placeholder={`${t('view.list.addMember')}…`}
+						options={[
+							...groupOption(newGroupMembers.length, null),
+							...byName(newMembers).map((c) => ({ value: linkTargetOf(c), label: c.name })),
+						]}
+						onPick={(name) => addMembers(name === PC_GROUP_VALUE ? newGroupMembers.map(linkTargetOf) : [name])}
+						action={createAction(plugin, 'character', project, {
+							onCreated: (created) => addMembers([created.basename]),
+						})}
+					/>
+				}
+			>
+				{factionMemberRows.map((m) => (
+					<div key={`${m.character.path}:${m.role}`} className="loom-chips">
+						<EntityChip
+							plugin={plugin}
+							record={m.character}
+							onOpen={() => view.openEntity(m.character.path)}
+							onRemove={() => endMembership(record, m.character)}
+							removeLabel={t('view.entity.faction.removeMember')}
+						/>
+						<span className="loom-none">{t('project.createEntity.isLabel')}</span>
+						{memberRole(record, m.character, m.role)}
+						{memberPlace(record, m.character, m.location)}
+					</div>
+				))}
+				{factionMemberRows.length === 0 ? (
+					<div className="loom-none">{t('view.entity.faction.noMembers')}</div>
+				) : null}
+			</Section>
+		) : null;
+	const factionsField =
+		record.type === 'character' ? (
+			<Field label={membershipRows.length > 1 ? entityPlural('faction') : entityLabel('faction')}>
+				{membershipRows.map((m) => (
+					<div key={`${m.faction.path}:${m.role}`} className="loom-chips">
+						{memberRole(m.faction, record, m.role)}
+						<span className="loom-none">{t('project.createEntity.ofLabel')}</span>
+						<EntityChip
+							plugin={plugin}
+							record={m.faction}
+							onOpen={() => view.openEntity(m.faction.path)}
+							onRemove={() => endMembership(m.faction, record)}
+							removeLabel={t('view.entity.faction.removeMembership')}
+						/>
+						{memberPlace(m.faction, record, m.location)}
+					</div>
+				))}
+				<SearchableSelect
+					quiet
+					placeholder={`${t('view.list.addFaction')}…`}
+					options={byName(projectFactions)
+						.filter((f) => !membershipRows.some((m) => m.faction.path === f.path))
+						.map((f) => ({ value: f.path, label: f.name }))}
+					onPick={(path) => editFmList(path, FM.members, (arr) => [...arr, `[[${selfTarget}]]`])}
+					action={createAction(plugin, 'faction', project, {
+						// By its path: a fresh faction isn't in the index yet.
+						onCreated: (created) => editFmList(created.path, FM.members, (arr) => [...arr, `[[${selfTarget}]]`]),
+					})}
+				/>
+			</Field>
+		) : null;
+
+	const itemsField =
+		showsItems && project ? (
+			<Field label={entityPlural('item')}>
+				<div className="loom-chips">
+					{itemRecords.map((item) => (
+						<EntityChip
+							key={item.path}
+							plugin={plugin}
+							record={item}
+							onOpen={() => view.openEntity(item.path)}
+							onRemove={() => removeItem(item)}
+							removeLabel={t('view.entity.items.removeFromPage')}
+							here={
+								record.type === 'character' && item.itemOrigin === null
+									? (menu) =>
+											menu.addItem((i) =>
+												i
+													.setTitle(t('view.entity.items.replaceWithCopy'))
+													.setIcon('layers-2')
+													.onClick(() => void makeItemCopy(item, record))
+											)
+									: undefined
+							}
+						/>
+					))}
+					<SearchableSelect
+						quiet
 						placeholder={t('view.entity.items.addItemPlaceholder')}
-						options={plugin.indexer
-							.getAll('item', project.root)
+						options={byName(plugin.indexer.getAll('item', project.root))
 							.filter((it) => !itemRecords.some((r) => r.path === it.path))
-							.sort((a, b) => a.name.localeCompare(b.name))
 							.map((it) => ({ value: linkTargetOf(it), label: it.name }))}
-						onPick={(linkTarget) => addItemLink(linkTarget)}
+						onPick={addItemLink}
 						action={createAction(plugin, 'item', project, {
 							onCreated: (created) => addItemLink(created.basename),
 						})}
 					/>
 				</div>
-				{itemRecords.length > 0 ? (
-					<div className="loom-tag-row">{itemRecords.map((item) => itemRow(item))}</div>
-				) : null}
 				{inheritedGroups.length > 0 ? (
-					<div className="loom-inherited-items">
-						<span className="loom-field-sublabel">{t('view.entity.items.itemsInSublocations')}</span>
-						{inheritedGroups.map((g) => (
-							<div key={g.holder.path} className="loom-locnote-group loom-char-event-group">
-								<div className="loom-tag-row loom-event-group-session">
-									<EntityChip
-										plugin={plugin}
-										record={g.holder}
-										label={recordLabel(g.holder, project)}
-										onOpen={() => view.openEntity(g.holder.path)}
-									/>
-								</div>
-								<div className="loom-event-nest loom-locfac-nest">
-									{g.items.map((item) => (
-										<span key={item.path} className="loom-locfac-member">
-											<EntityChip plugin={plugin} record={item} onOpen={() => view.openEntity(item.path)} />
-										</span>
-									))}
-								</div>
-							</div>
-						))}
-					</div>
+					<Field label={t('view.entity.items.itemsInSublocations')}>
+						{inheritedGroups.map((g) =>
+							nested(g.holder, <div className="loom-chips">{g.items.map(plainChip)}</div>)
+						)}
+					</Field>
 				) : null}
-			</div>
+			</Field>
+		) : null;
+	/** An item someone carries can be told apart from everyone else's: a copy of
+	 *  its own, with its own Notes. */
+	const ownCopyField =
+		record.type === 'item' && !isItemCopy && holderCharacters.length > 0 ? (
+			<Field label={t('view.entity.items.ownCopy')} info={t('view.entity.items.ownCopyInfo')}>
+				<SearchableSelect
+					quiet
+					icon="layers-2"
+					placeholder={t('view.entity.items.ownCopyPlaceholder')}
+					options={byName(holderCharacters).map((c) => ({ value: c.path, label: c.name }))}
+					onPick={(path) => {
+						const owner = holderCharacters.find((c) => c.path === path);
+						if (owner) void makeItemCopy(record, owner);
+					}}
+				/>
+			</Field>
 		) : null;
 
-	return (
-		<div className="loom-entity-row">
-			<TutorialSpotlight plugin={plugin} project={project} />
-			{project ? <NavRail navigator={view} project={project} tutorialPage={tutorialPageNow} /> : null}
-			<div className="loom-entity">
-			<div className="loom-entity-header">
-				{/* Greyed out when there is nowhere to return (e.g. the page
-				    was opened right after creating the entity). */}
-				<button
-					className="loom-nav-btn"
-					disabled={!view.origin}
-					onClick={() => {
-						const origin = view.origin;
-						if (origin) view.navigateTo(origin.type, origin.state);
-					}}
-					data-tutorial-target={tutorialStep === 'graphBack' && view.origin ? '' : undefined}
-				>
-					← {t('view.entity.common.back')}
-				</button>
-				{tutorialStep === 'graphBack' && view.origin ? (
-					<StartCue side="left" text={t('tutorial.graphBack')} />
+	// --- What happened: an event's card, wherever it's listed -------------------
+	/** Who's in a note, and a field that adds more. "Already in it" compares the
+	 *  notes links lead to, so a path or another spelling still counts; `add`
+	 *  gets bare names, each caller stores links its own way. */
+	const involvedChips = (o: {
+		filterKey: string;
+		sourcePath: string;
+		involved: string[];
+		group: string[];
+		session: EntityRecord | null;
+		add: (names: string[], toGroup: boolean) => void;
+		clearGroup: () => void;
+		remove: (lp: string, target: EntityRecord | null) => void;
+	}) => {
+		const typeRank = (r: EntityRecord | null) => (r ? ENTITY_TYPES.indexOf(r.type) : ENTITY_TYPES.length);
+		const chips = o.involved
+			.map((lp) => ({ lp, target: plugin.indexer.resolve(lp, o.sourcePath) }))
+			.sort(
+				(a, b) =>
+					typeRank(a.target) - typeRank(b.target) || (a.target?.name ?? a.lp).localeCompare(b.target?.name ?? b.lp)
+			);
+		const taken = new Set([...o.involved, ...o.group].map((lp) => plugin.indexer.resolve(lp, o.sourcePath)?.path));
+		const missingPcs = groupPcs.filter((c) => !taken.has(c.path));
+		const filter = hubFilter[o.filterKey] ?? null;
+		return (
+			<div className="loom-chips">
+				{o.group.length > 0 ? (
+					<EntityChip
+						plugin={plugin}
+						record={project ? pcGroupStub(project.root, groupName) : null}
+						label={groupName}
+						onOpen={openGroupPage}
+						onRemove={o.clearGroup}
+						removeLabel={t('view.entity.common.removeTheGroup')}
+					/>
 				) : null}
-			<span
-					className="loom-chip"
-					style={{
-						background: plugin.settings.nodeColors[record.type] + '40',
-						border: `1px solid ${plugin.settings.nodeColors[record.type]}`,
-					}}
-				>
-					{entityLabel(record.type)}
-				</span>
-				{project && (isSession || isBeat) ? (
-					<StoryDateChip key={record.path} plugin={plugin} project={project} record={record} />
-				) : null}
-				<div className="loom-shell-spacer" />
-			<button
-					className="loom-rel-filter"
-					aria-label={t('view.entity.notEntity.openAsMarkdown')}
-					onClick={() => view.navigateTo('markdown', { file: file.path })}
-				>
-					<Icon name="file-type" />
-				</button>
-			<button
-					className="loom-rel-filter loom-entity-delete"
-					aria-label={t('project.common.delete')}
-					onClick={() =>
-						new ConfirmModal(
-							plugin.app,
-							t('view.list.deleteConfirmTitle', { name: recordLabel(record, project) }),
-							project ? deleteEntityMessage(project, record) : t('view.list.deleteMessageGeneral'),
-							() => {
-								// Leave the page first so the view never sits on a
-								// trashed file, then delete.
-								const origin = view.origin;
-								if (origin) view.navigateTo(origin.type, origin.state);
-								else if (project) {
-									view.navigateTo(VIEW_LIST, { project: project.root, entityType: record.type });
-								}
-								void (project ? deleteEntity(plugin, project, record) : deleteEntityNote(plugin, record));
-							},
-							t('project.common.delete')
-						).open()
-					}
-				>
-					<Icon name="trash-2" />
-				</button>
+				{chips.map(({ lp, target }, i) => (
+					<EntityChip
+						key={lp + String(i)}
+						plugin={plugin}
+						record={target}
+						label={target?.name ?? lp}
+						onOpen={target ? () => view.openEntity(target.path) : undefined}
+						onRemove={() => o.remove(lp, target)}
+						removeLabel={t('view.entity.common.removeInvolvedEntity')}
+					/>
+				))}
+				<div className="loom-sec-add">
+					<SearchableSelect
+						quiet
+						placeholder={t('view.entity.sessionNotes.involvePlaceholder')}
+						options={[
+							...groupOption(missingPcs.length, filter),
+							...involveTargets
+								.filter((c) => !taken.has(c.path) && (!filter || c.type === filter))
+								.map((c) => ({ value: linkTargetOf(c), label: c.name, hint: entityLabel(c.type) })),
+						]}
+						// The Group stands for the party as it is today.
+						onPick={(name) =>
+							name === PC_GROUP_VALUE ? o.add(missingPcs.map(linkTargetOf), true) : o.add([name], false)
+						}
+						action={
+							project
+								? {
+										label: t('view.entity.sessionNotes.createNewEntityAction'),
+										named: true,
+										onPick: (typed) =>
+											new EntityTypeSuggestModal(
+												plugin,
+												(type) =>
+													new CreateEntityModal(plugin, type, project, {
+														initialName: typed,
+														// A quest made here was received in this session.
+														...(o.session && roleOf(o.session.type) === 'anchor' ? { receivedSession: o.session } : {}),
+														onCreated: (created) => o.add([created.basename], false),
+													}).open(),
+												project,
+												['decisionPoint']
+											).open(),
+									}
+								: undefined
+						}
+					/>
+					<TypeFilter
+						types={projectTypes(project?.config).filter(isInvolvableType)}
+						current={filter}
+						among={involveTargets.length}
+						onPick={(type) => setHubFilter({ ...hubFilter, [o.filterKey]: type })}
+					/>
+				</div>
 			</div>
-
-			{/* A character-specific item copy has no editable name — it shows the
-			    original item and the owning character as chips instead. */}
-			{isItemCopy ? (
-				<div className="loom-field">
-					<span className="loom-field-label">{entityLabel('item')}</span>
-					<div className="loom-tag-row">
-						{copyOriginal ? (
-							<EntityChip
-								plugin={plugin}
-								record={copyOriginal}
-								onOpen={() => view.openEntity(copyOriginal.path)}
-							/>
-						) : (
-							<span>{record.itemOrigin}</span>
-						)}
-						{copyOwner ? (
-							<EntityChip
-								plugin={plugin}
-								record={copyOwner}
-								onOpen={() => view.openEntity(copyOwner.path)}
-							/>
-						) : null}
-					</div>
-				</div>
-			) : null}
-
-			{!isSession && !isItemCopy && record.type !== 'scene' ? (
-				<div className="loom-field">
-					<div className="loom-name-alias-row">
-						<label className="loom-name-col">
-							{/* Acts (and scenes, on their own modular heading editor)
-							    are named by the script — their `#` section / scene
-							    heading is the source of truth. That's about not
-							    authoring a RIVAL copy of the text, not about the field
-							    being read-only: an Act page edit here writes straight
-							    into the script's `#` line (`renameSectionTitle`), and the
-							    sync round-trips it back into this same field — modularly
-							    editable everywhere, same as the rest of the plugin.
-							    Labeled "Title" rather than "Name" when it's script-owned,
-							    since that's what pairs with the act's editable
-							    "Display title" below. A Character's own name gets a
-							    dedicated label ("Имя" in Russian) — the generic Name
-							    label ("Название") is grammatically a thing's name, not
-							    a person's. */}
-							<span className="loom-field-label">
-								{scriptNamed
-									? t('view.entity.common.titleLabel')
-									: t(
-											record.type === 'character'
-												? 'view.entity.common.characterNameLabel'
-												: 'view.entity.common.nameLabel'
-										)}
-							</span>
-							<input
-								type="text"
-								value={name}
-								onChange={(e) => setName(e.target.value)}
-								onBlur={() => void (record.type === 'act' ? commitActTitle() : commitName())}
-								onKeyDown={(e) => {
-									if (e.key === 'Enter') void (record.type === 'act' ? commitActTitle() : commitName());
-								}}
-							/>
-						</label>
-						<div className="loom-alias-col">
-							<span className="loom-field-label">{t('view.entity.common.aliases')}</span>
-							<div className="loom-alias-box">
-								<input
-									type="text"
-									placeholder={t('view.list.addAlias')}
-									value={aliasDraft}
-									onChange={(e) => setAliasDraft(e.target.value)}
-									onKeyDown={(e) => {
-										if (e.key === 'Enter') addAlias();
-									}}
-								/>
-								<button className="loom-rel-filter loom-alias-add" aria-label={t('view.list.addAlias')} onClick={addAlias}>
-									<Icon name="plus" />
-								</button>
-							</div>
-						</div>
-					</div>
-					{record.aliases.length > 0 ? (
-						<div className="loom-tag-row">
-							{record.aliases.map((alias) => (
-								<EntityChip
-									key={alias}
-									plugin={plugin}
-									record={null}
-									label={alias}
-									onOpen={() => renameAlias(alias)}
-									onRemove={() => removeAlias(alias)}
-									removeLabel={t('view.entity.common.removeAlias')}
-								/>
-							))}
-						</div>
-					) : null}
-				</div>
-			) : null}
-
-			{/* A scene's heading, broken into its modular parts instead of one
-			    freeform line: INT./EXT. (every prefix always listed; only a
-			    prefix is accepted, anything else reverts), Location and
-			    Sublocation (free text with existing-location suggestions; Enter
-			    keeps the typed text unless a suggestion was arrowed to, and
-			    retyping an ALREADY-linked one renames that entity everywhere,
-			    same as any other Name field, rather than creating a duplicate;
-			    a name matching nothing creates a fresh location/sublocation),
-			    and Time (plain free text). All four are always capitals and write
-			    straight back into the script heading — this field group IS the
-			    heading. */}
-			{record.type === 'scene' ? (
-				<div className="loom-field">
-					<span className="loom-field-label">{t('view.entity.scene.headingLabel')}</span>
-					<div className="loom-scene-heading-fields">
-						{/* The same dropdown as the new-scene dialog, with the same
-						    keys (the project's script language's prefixes). A heading
-						    with some other prefix (or none) keeps it listed until
-						    changed. */}
-						<select
-							className="dropdown loom-scene-heading-intext"
-							value={sceneIntExt}
-							onChange={(e) => commitSceneIntExt(e.target.value)}
-							onKeyDown={(e) => {
-								const prefix = e.ctrlKey || e.metaKey || e.altKey ? null : headingPrefixForKey(e.key, scriptLanguage);
-								if (!prefix) return;
-								e.preventDefault();
-								commitSceneIntExt(prefix);
-							}}
-							data-tutorial-target={tutLit('sceneHeading')}
-						>
-							{headingPrefixes(scriptLanguage).includes(sceneIntExt) ? null : (
-								<option value={sceneIntExt}>{sceneIntExt || '—'}</option>
-							)}
-							{headingPrefixes(scriptLanguage).map((p) => (
-								<option key={p} value={p}>
-									{p}
-								</option>
-							))}
-						</select>
-						<SuggestInput
-							className="loom-scene-heading-location"
-							placeholder={entityLabel('location')}
-							value={sceneMain}
-							freeText
-							upperCase
-							tutorialTarget={tutSectionStep === 'sceneHeading'}
-							options={plugin.indexer
-								.getAll('location', record.project)
-								.filter((r) => r.parentLocation === null)
-								.map((r) => r.name)}
-							onChange={setSceneMain}
-							onPick={(v) => {
-								setSceneMain(v);
-								void commitSceneLocation(v, sceneSub);
-							}}
-							onBlur={() => void commitSceneLocation()}
-						/>
-						<SuggestInput
-							className="loom-scene-heading-location"
-							placeholder={t('project.createEntity.sublocationOptional')}
-							value={sceneSub}
-							freeText
-							upperCase
-							tutorialTarget={tutSectionStep === 'sceneHeading'}
-							options={(() => {
-								const mainRecord = plugin.indexer
-									.getAll('location', record.project)
-									.find((r) => r.parentLocation === null && r.name.trim().toLowerCase() === sceneMain.trim().toLowerCase());
-								if (!mainRecord) return [];
-								return plugin.indexer
-									.getAll('location', record.project)
-									.filter(
-										(r) =>
-											r.parentLocation !== null &&
-											plugin.indexer.resolve(r.parentLocation, r.path)?.path === mainRecord.path
-									)
-									.map((r) => r.name);
-							})()}
-							onChange={setSceneSub}
-							onPick={(v) => {
-								setSceneSub(v);
-								void commitSceneLocation(sceneMain, v);
-							}}
-							onBlur={commitSceneSubBlur}
-						/>
+		);
+	};
+	/** Where a note happened. */
+	const placeChips = (
+		sourcePath: string,
+		places: string[],
+		add: (name: string) => void,
+		remove: (lp: string, target: EntityRecord | null) => void
+	) => {
+		const set = places.map((lp) => ({ lp, target: plugin.indexer.resolve(lp, sourcePath) }));
+		return (
+			<div className="loom-chips">
+				{set.map(({ lp, target }) => (
+					<EntityChip
+						key={lp}
+						plugin={plugin}
+						record={target}
+						label={target ? locationLabel(target, plugin) : lp}
+						onOpen={target ? () => view.openEntity(target.path) : undefined}
+						onRemove={() => remove(lp, target)}
+						removeLabel={t('view.entity.common.removeLocation')}
+					/>
+				))}
+				<SearchableSelect
+					quiet
+					placeholder={t('view.entity.common.addPlacePlaceholder')}
+					options={(project ? plugin.indexer.getAll('location', project.root) : [])
+						.filter((l) => !set.some((p) => p.target?.path === l.path))
+						.sort(mainLocationFirst)
+						.map((l) => ({ value: linkTargetOf(l), label: locationLabel(l, plugin) }))}
+					onPick={add}
+					action={createAction(plugin, 'location', project, { onCreated: (created) => add(created.basename) })}
+				/>
+			</div>
+		);
+	};
+	const whoAndWhere = (who: ReactNode, where: ReactNode) => (
+		<dl className="loom-facts">
+			<dt>{t('view.entity.events.involved')}</dt>
+			<dd>{who}</dd>
+			<dt>{t('view.entity.events.where')}</dt>
+			<dd>{where}</dd>
+		</dl>
+	);
+	const confirmRemoval = (title: LocaleKey, detail: string, remove: () => void) =>
+		new ConfirmModal(plugin.app, t(title), detail, remove, t('common.remove')).open();
+	/** Takes the event off this page: unpinned from the session, or without this
+	 *  page's own entity. The event itself stays. */
+	const removeFromPage = (en: LocNoteEntry) => {
+		if (isSession) {
+			confirmRemoval('view.entity.events.removeFromSessionTitle', t('view.entity.events.removeFromSessionDetail'), () =>
+				writeOwnerNotes(en.owner, (arr) => {
+					const item = arr[en.idx];
+					if (typeof item === 'object' && item !== null) (item as { session?: unknown }).session = '';
+				})
+			);
+			return;
+		}
+		const isHere = (x: unknown) => {
+			const target = typeof x === 'string' ? plugin.indexer.resolve(extractLinkpath(x) ?? '', en.owner.path) : null;
+			return target != null && (target.path === record.path || (isLocation && descendsFromThis(target)));
+		};
+		confirmRemoval(
+			'view.entity.events.removeFromNoteTitle',
+			t('view.entity.events.removeFromNoteDetail', { name: record.name, owner: en.owner.name }),
+			() =>
+				writeOwnerNotes(en.owner, (arr) => {
+					const item = arr[en.idx];
+					if (typeof item !== 'object' || item === null) return;
+					const note = item as Record<string, unknown>;
+					// It can be in the note by itself or with the Group: one write for both.
+					for (const key of isLocation ? ['places'] : ['involved', 'group']) {
+						const list = note[key];
+						if (!Array.isArray(list)) continue;
+						const rest = list.filter((x) => !isHere(x));
+						if (key === 'group' && rest.length === 0) delete note.group;
+						else note[key] = rest;
+					}
+				})
+		);
+	};
+	/** `list`: the cards it can be dragged among. */
+	const eventCard = (en: LocNoteEntry, list?: EntityRecord[]) => {
+		if (!project) return null;
+		const { owner } = en;
+		const key = owner.path + String(en.idx);
+		const draft = owner.path === DRAFT_EVENT_PATH;
+		const menu = () =>
+			entityMenu(plugin, project, owner, (m) => {
+				// A region has its places' events: they leave with the place.
+				if (isRegion) return;
+				m.addItem((i) =>
+					i
+						.setTitle(t(isSession ? 'view.entity.events.removeFromSession' : 'view.entity.items.removeFromPage'))
+						.setIcon('x')
+						.onClick(() => removeFromPage(en))
+				);
+			});
+		return (
+			<div key={key} className="loom-card loom-event" data-seq-row="">
+				<div
+					className="loom-card-head"
+					onContextMenu={(e) => {
+						if (draft) return;
+						e.preventDefault();
+						menu().showAtMouseEvent(e.nativeEvent);
+					}}
+				>
+					{list && list.length > 1 ? seqGrip(list) : null}
+					{draft ? (
 						<input
 							type="text"
-							className="loom-scene-heading-time"
-							data-tutorial-target={tutLit('sceneHeading')}
-							placeholder={t('project.createEntity.timePlaceholder')}
-							value={sceneTime.toUpperCase()}
-							onChange={(e) => setSceneTime(e.target.value.toUpperCase())}
-							onBlur={() => commitSceneTime()}
+							className="loom-card-name"
+							aria-label={t('view.entity.common.nameLabel')}
+							placeholder={t('view.entity.events.namePlaceholder')}
+							autoFocus
+							onBlur={(e) => void commitDraftEvent(e.target.value)}
 							onKeyDown={(e) => {
-								if (e.key === 'Enter') commitSceneTime();
+								if (e.key === 'Enter') e.currentTarget.blur();
 							}}
 						/>
-					</div>
-					{tutCue('sceneHeading', t('tutorial.sceneHeading'), true)}
-					<span className="loom-field-hint">
-						{(sceneIntExt.trim() !== '' ? `${sceneIntExt.trim()} ` : '') +
-							joinLocationSub(sceneMain || '…', sceneSub) +
-							(sceneTime.trim() !== '' ? ` - ${sceneTime.trim()}` : '')}
-					</span>
-				</div>
-			) : null}
-
-			{/* Sublocation of: picking a parent nests this location, the chip's ✕
-			    makes it a main location again. */}
-			{isLocation ? (
-				<div className="loom-field">
-					<span className="loom-field-label">{t('project.createEntity.sublocationOf')}</span>
-					{anchorPicker(
-						parentLocation,
-						makeSublocationOf,
-						() => releaseSublocation(record),
-						t('view.entity.location.pickParentPlaceholder'),
-						parentCandidates,
-						'location',
-						t('view.entity.location.detachSublocation')
-					)}
-				</div>
-			) : null}
-
-			{/* Part of region — a grouping layer above locations, shown right after
-			    "Sublocation of". A sublocation shows this READ-ONLY, inherited
-			    from whichever main location it ultimately sits under — it never
-			    picks its own (see `currentRegion`'s own doc comment for why). */}
-			{isSublocationPage ? (
-				<div className="loom-field">
-					<span className="loom-field-label">{t('project.createEntity.partOfRegion')}</span>
-					{/* `.loom-field` is a column flex container (`align-items: stretch`
-					    by default), which is what was stretching a bare chip to the
-					    full field width — `.loom-region-pick` (a ROW flex container,
-					    same wrapper the editable picker below already uses) makes the
-					    chip a row item instead, shrink-wrapping to its own text. */}
-					<div className="loom-region-pick">
-						{currentRegion ? (
-							<EntityChip
-								plugin={plugin}
-								record={currentRegion}
-								onOpen={() => view.openEntity(currentRegion.path)}
-							/>
-						) : (
-							<span className="loom-field-hint">{t('common.notSpecified')}</span>
-						)}
-					</div>
-				</div>
-			) : isLocation ? (
-				<div className="loom-field">
-					<span className="loom-field-label">{t('project.createEntity.partOfRegion')}</span>
-					{!record.region || editingRegion ? (
-						<div className="loom-region-pick">
-							<SearchableSelect
-								key={`${record.region ?? ''}:${editingRegion}`}
-								placeholder={t('common.notSpecified')}
-								options={regions
-									.map((r) => ({ value: linkTargetOf(r), label: r.name }))
-									.sort((a, b) => a.label.localeCompare(b.label))}
-								initialQuery={editingRegion ? currentRegion?.name ?? '' : ''}
-								action={
-									createAction(plugin, 'region', project, {
-										onCreated: (created) => {
-											setLocationRegion(created.basename);
-											setEditingRegion(false);
-										},
-									})
-								}
-								onPick={(target) => {
-									setLocationRegion(target);
-									setEditingRegion(false);
-								}}
-							/>
-							{editingRegion ? (
-								<button
-									className="loom-rel-filter"
-									aria-label={t('view.entity.location.clearRegion')}
-									onClick={() => {
-										clearLocationRegion();
-										setEditingRegion(false);
-									}}
-								>
-									<Icon name="eraser" />
-								</button>
-							) : null}
-						</div>
 					) : (
-						<div className="loom-region-pick">
-							<EntityChip
-								plugin={plugin}
-								record={currentRegion}
-								label={currentRegion?.name ?? record.region}
-								onOpen={() => currentRegion && view.openEntity(currentRegion.path)}
-							/>
-							<button
-								className="loom-rel-filter"
-								aria-label={t('view.entity.location.changeRegion')}
-								onClick={() => setEditingRegion(true)}
-							>
-								<Icon name="square-pen" />
-							</button>
-						</div>
+						<NameLink text={recordLabel(owner, project)} onOpen={(newTab) => view.openEntity(owner.path, newTab)} />
 					)}
-				</div>
-			) : null}
-
-			{record.type === 'session' ? (
-				<label className="loom-field">
-					<span className="loom-field-label loom-field-label-row">
-						{t('project.createEntity.date')}
-						{sessionNumber > 0 ? (
-							<span className="loom-session-number">{t('view.entity.common.sessionNumber', { n: sessionNumber })}</span>
-						) : null}
-					</span>
-					<input
-						type="date"
-						value={date}
-						onChange={(e) => {
-							setDate(e.target.value);
-							void commitDate(e.target.value);
-						}}
-					/>
-				</label>
-			) : null}
-
-			{record.type === 'act' ? (
-				<label className="loom-field">
-					<span className="loom-field-label loom-field-label-row">
-						{t('view.entity.common.titleLabel')}
-						{sessionNumber > 0 ? (
-							<span className="loom-session-number">{t('view.entity.common.actNumber', { n: sessionNumber })}</span>
-						) : null}
-					</span>
-					{/* The script's `# section` line — editing it writes straight into
-					    the script (`renameSectionTitle`); the note's own name/file are
-					    then reflected back by the sync that follows. Acts don't
-					    render the generic Name field above (they take the `isSession`
-					    branch of the page shell), so this is the ONLY place the title
-					    is exposed and edited. */}
-					<input
-						type="text"
-						value={name}
-						onChange={(e) => setName(e.target.value)}
-						onBlur={() => void commitActTitle()}
-						onKeyDown={(e) => {
-							if (e.key === 'Enter') void commitActTitle();
-						}}
-					/>
-				</label>
-			) : null}
-
-			{/* Display title is a printed-page concept (the exported PDF's
-			    centered-bold marker) — meaningless with no script to print,
-			    so Prose Acts don't get this field at all. */}
-			{record.type === 'act' && scriptMode ? (
-				<label className="loom-field">
-					<span className="loom-field-label">{t('project.createEntity.displayTitle.name')}</span>
-					<input
-						type="text"
-						placeholder={record.name}
-						value={displayTitle}
-						onChange={(e) => setDisplayTitle(e.target.value)}
-						onBlur={() => void commitDisplayTitle()}
-						onKeyDown={(e) => {
-							if (e.key === 'Enter') void commitDisplayTitle();
-						}}
-					/>
-				</label>
-			) : null}
-
-			{isSession && kindFeatures.attendance ? (
-				<div className="loom-field" data-tutorial-target={tutLit('sessionAttendance')}>
-					<span className="loom-field-label">{t('view.entity.common.attendance')}</span>
-					{tutCue('sessionAttendance', t('tutorial.sessionAttendance'))}
-					{attendancePcs.length > 0 ? (
-						<div className="loom-tag-row">
-							{attendancePcs.map((c) => (
-								<button
-									key={c.path}
-									className={attendingPaths.has(c.path) ? 'loom-chip loom-chip-on' : 'loom-chip'}
-									onClick={() => toggleAttendance(c)}
-								>
-									{c.name}
-								</button>
-							))}
-						</div>
-					) : (
-						<div className="loom-attendance-empty">{t('view.entity.common.noPcCharacters')}</div>
-					)}
-				</div>
-			) : null}
-
-			{/* Anchors (Session, Act) take their Notes here, under the
-			    title/date fields and attendance, instead of the generic body
-			    section further down, which sits below the Events hub. */}
-			{isSession ? (
-				<div className="loom-field loom-field-body">
-					<span className="loom-field-label">{t('project.notes')}</span>
-					<MarkdownField
-						app={plugin.app}
-						value={body ?? ''}
-						names={linkNames} linkLabels={linkLabels} ambientSuggestDismissMs={plugin.settings.ambientLinkSuggestDismissMs} ambientExcludeTarget={record ? linkTargetOf(record) : undefined}
-						onOpenLink={openLinkTarget}
-						onCreateEntity={createLinkEntity}
-						placeholder={t('view.entity.common.notesPlaceholder')}
-						onChange={(v) => {
-							setBody(v);
-							saveBody(v);
-						}}
-					/>
-				</div>
-			) : null}
-
-
-			{questSectionVisible ? (
-				<div className="loom-field loom-field-sep">
-					<span className="loom-field-label">{entityPlural('quest')}</span>
-					{(['active', 'resolvedThis', 'resolvedPrev'] as const).map((state) => {
-						const outcomeKey = (q: EntityRecord) => {
-							const out = q.questOutcomeSession ? plugin.indexer.resolve(q.questOutcomeSession, q.path) : null;
-							return (out ? anchorPositionKey(out) : null) ?? 0;
-						};
-						// Active: manual loomSeq order (from sessionQuests). Resolved
-						// groups: most recently finished on top (by outcome position),
-						// no reorder — and "Resolved previously" is capped by the setting.
-						const limit = plugin.settings.sessionResolvedQuests;
-						const list =
-							state === 'active'
-								? sessionQuests.filter((q) => q.state === state)
-								: (() => {
-										const sorted = sessionQuests
-											.filter((q) => q.state === state)
-											.slice()
-											.sort((a, b) => outcomeKey(b.quest) - outcomeKey(a.quest));
-										return state === 'resolvedPrev' && limit > 0 ? sorted.slice(0, limit) : sorted;
-									})();
-						const total = sessionQuests.filter((q) => q.state === state).length;
-						const open = questsOpen[state];
-						const gkey = 'quest-' + state;
-						const reorderable = state === 'active';
-						const questRecords = list.map((x) => x.quest);
-						const pageLabel = record.type === 'scene' ? beatLabel : anchorLabel;
-						const heading =
-							state === 'active'
-								? t('view.list.active')
-								: state === 'resolvedThis'
-									? t('view.entity.quests.resolvedThis', { page: pageLabel })
-									: t('view.entity.quests.resolvedPreviously');
-						return (
-							<div key={state} className="loom-section">
-								<SectionHeader
-									open={open}
-									onToggle={() => setQuestsOpen({ ...questsOpen, [state]: !open })}
-									label={heading}
-									count={
-										state === 'resolvedPrev' && limit > 0 && total > list.length
-											? t('view.entity.quests.countOfTotal', { count: list.length, total })
-											: list.length
-									}
-								/>
-								{open
-									? (
-									<div className="loom-quest-cards">
-									{list.map(({ quest }) => {
-											const givers = plugin.indexer.resolveAll(quest.questGivers, quest.path)
-												.filter((r) => r.type === 'character');
-											const received =
-												quest.questReceived !== null
-													? plugin.indexer.resolve(quest.questReceived, quest.path)
-													: null;
-											const outcomeSes =
-												quest.questOutcomeSession !== null
-													? plugin.indexer.resolve(quest.questOutcomeSession, quest.path)
-													: null;
-											const grabbed = questDrag?.gkey === gkey && questDrag.active === quest.path;
-											return (
-												<div
-													key={quest.path}
-													className={grabbed ? 'loom-quest-card loom-quest-card-grabbed' : 'loom-quest-card'}
-													style={
-														grabbed
-															? { transform: `translate(${questDrag.dx}px, ${questDrag.dy}px)` }
-															: undefined
-													}
-													data-quest-card=""
-													data-quest-path={quest.path}
-												>
-													<div className="loom-quest-card-titlerow">
-														{reorderable ? questGrip(gkey, quest.path, questRecords) : null}
-														<button
-															className="loom-subloc-link loom-quest-card-title"
-															onClick={() => view.openEntity(quest.path)}
-														>
-															<Truncated className="loom-clip" text={quest.name} />
-														</button>
-													</div>
-													<div className="loom-quest-card-row">
-														<span className="loom-quest-card-label">
-															{givers.length > 1 ? t('view.list.questGivers') : t('view.list.questGiver')}
-														</span>
-<span className="loom-quest-card-value">														{givers.length > 0 ? (
-															givers.map((g) => (
-																<button
-																	key={g.path}
-																	className="loom-subloc-link"
-																onClick={() => view.openEntity(g.path)}
-																>
-																	<Truncated className="loom-clip" text={g.name} />
-																</button>
-															))
-														) : (
-															<span>—</span>
-														)}</span>
-													</div>
-													<div className="loom-quest-card-row">
-													<span className="loom-quest-card-label">{isWriterProject ? t('view.list.receivedIn') : t('view.list.receivedOn')}</span>
-<span className="loom-quest-card-value">														{received && roleOf(received.type) === questAnchorRole ? (
-															received.path === record.path ? (
-																<span>{t('view.entity.quests.thisPage', { page: pageLabel })}</span>
-															) : (
-																<button
-																	className="loom-subloc-link"
-																	onClick={() => view.openEntity(received.path)}
-																>
-																	<Truncated className="loom-clip" text={shortSessionLabel(received)} />
-																</button>
-															)
-														) : (
-															<span>—</span>
-														)}</span>
-													</div>
-													{quest.loomTags.length > 0 ? (
-														<div className="loom-quest-card-row">
-															<span className="loom-quest-card-label">
-																{quest.loomTags.length > 1 ? t('view.list.tagsLabel') : t('view.list.tagLabel')}
-															</span>
-															<span className="loom-quest-card-value">
-																{quest.loomTags.map((t) => (
-																	<QuestTagChip key={t} plugin={plugin} tag={t} />
-																))}
-															</span>
-														</div>
-													) : null}
-
-													{state !== 'active' ? (
-														<>
-															<div className="loom-quest-card-row">
-															<span className="loom-quest-card-label">{isWriterProject ? t('view.list.completedIn') : t('view.list.completedOn')}</span>
-<span className="loom-quest-card-value">																{outcomeSes && roleOf(outcomeSes.type) === questAnchorRole ? (
-																	outcomeSes.path === record.path ? (
-																		<span>{t('view.entity.quests.thisPage', { page: pageLabel })}</span>
-																	) : (
-																		<button
-																			className="loom-subloc-link"
-																			onClick={() => view.openEntity(outcomeSes.path)}
-																		>
-																			<Truncated className="loom-clip" text={shortSessionLabel(outcomeSes)} />
-																		</button>
-																	)
-																) : (
-																	<span>—</span>
-																)}</span>
-															</div>
-															<div className="loom-quest-card-row">
-																<span className="loom-quest-card-label">{t('view.entity.quests.outcomeLabel')}</span>
-<span className="loom-quest-card-value">																<span>
-																	{quest.questOutcome !== '' ? questOutcomeLabel(quest.questOutcome) : '—'}
-																</span></span>
-															</div>
-														</>
-													) : null}
-													<div className="loom-quest-card-row">
-													<span className="loom-quest-card-label">{t('view.entity.quests.rewardLabel')}</span>
-<span className="loom-quest-card-value">														<Truncated
-															className="loom-clip"
-															text={quest.reward !== '' ? quest.reward : t('common.notSpecified')}
-														/></span>
-													</div>
-												</div>
-											);
-										})}
-									</div>
-								) : null}
-							</div>
-						);
-					})}
-					{/* Drop-slot preview: a bar at the insertion point (grid read as one
-					    continuous row), portalled so it's never clipped. */}
-					{questDrag && questDragRef.current
-						? (() => {
-								const rects = questDragRef.current.rects.filter((r) => r.path !== questDrag.active);
-								if (rects.length === 0) return null;
-								const over = Math.max(0, Math.min(rects.length, questDrag.over));
-								const bar =
-									over < rects.length
-										? { left: rects[over].left - 4, top: rects[over].top, height: rects[over].height }
-										: {
-												left: rects[rects.length - 1].left + rects[rects.length - 1].width + 4,
-												top: rects[rects.length - 1].top,
-												height: rects[rects.length - 1].height,
-											};
-								return createPortal(
-									<div
-										className="loom-quest-drop"
-										style={{ left: bar.left, top: bar.top, height: bar.height }}
-									/>,
-									activeDocument.body
-								);
-							})()
-						: null}
-				</div>
-			) : null}
-
-			{/* Quest fields: givers left of a full-height separator; session/outcome
-			    row + reward right of it. The separator stretches with whichever
-			    side grows (wrapping giver chips, multi-line reward). */}
-			{isQuest ? (
-				<div className="loom-quest-grid">
-					<div className="loom-field loom-quest-givers">
-						<span className="loom-field-label">{t('view.entity.quests.questGiversLabel')}</span>
-						<SearchableSelect
-							placeholder={t('project.createEntity.addQuestGiver')}
-							options={characters
-								.filter((c) => !questGiverRecords.some((g) => g.path === c.path))
-								.sort((a, b) => a.name.localeCompare(b.name))
-								.map((c) => ({ value: linkTargetOf(c), label: c.name }))}
-							onPick={(target) => writeQuestGivers([...questGiverRecords.map((g) => linkTargetOf(g)), target])}
-							action={
-								createAction(plugin, 'character', project, {
-									onCreated: (created) =>
-										writeQuestGivers([...questGiverRecords.map((g) => linkTargetOf(g)), created.basename]),
-								})
-							}
-						/>
-						{chipRow(
-							questGiverRecords,
-							(c) => writeQuestGivers(questGiverRecords.filter((o) => o.path !== c.path).map((o) => o.name)),
-							t('view.entity.quests.removeQuestGiver')
-						)}
-					</div>
-					<div className="loom-quest-right">
-						<div className="loom-quest-sessions">
-							<div className="loom-field">
-								<span className="loom-field-label">{t('view.entity.quests.receivedIn', { anchor: questAnchorRole === 'beat' ? beatLabel : anchorLabel })}</span>
-								{anchorPicker(
-									questReceived && roleOf(questReceived.type) === questAnchorRole ? questReceived : null,
-									(name) => setQuestSession('questReceived', name),
-									() => setQuestSession('questReceived', null),
-									t('project.createEntity.pickAnchor', { anchor: questAnchorRole === 'beat' ? beatLabel : anchorLabel }),
-									questAnchorsSorted,
-									questAnchorType
-								)}
-							</div>
-							{record.questOutcome !== '' ? (
-								<div className="loom-field">
-									<span className="loom-field-label">
-										{t('view.entity.quests.outcomeInAnchor', {
-											outcome: questOutcomeLabel(record.questOutcome),
-											anchor: questAnchorRole === 'beat' ? beatLabel : anchorLabel,
-										})}
-									</span>
-									{anchorPicker(
-										questOutcomeSession && roleOf(questOutcomeSession.type) === questAnchorRole
-											? questOutcomeSession
-											: null,
-										(name) => setQuestSession('questOutcomeSession', name),
-										() => setQuestSession('questOutcomeSession', null),
-										t('project.createEntity.pickAnchor', { anchor: questAnchorRole === 'beat' ? beatLabel : anchorLabel }),
-										questAnchorsSorted,
-										questAnchorType
-									)}
-								</div>
-							) : null}
-							<label className="loom-field">
-								<span className="loom-field-label">{t('view.entity.quests.outcomeSelectLabel')}</span>
-								<select value={record.questOutcome} onChange={(e) => setQuestOutcome(e.target.value)}>
-									<option value="">{t('view.list.active')}</option>
-									{QUEST_OUTCOMES.map((o) => (
-										<option key={o} value={o}>
-											{questOutcomeLabel(o)}
-										</option>
-									))}
-								</select>
-							</label>
-						</div>
-						<div className="loom-field">
-							<span className="loom-field-label">{t('project.createEntity.reward')}</span>
-							<MarkdownField
-								app={plugin.app}
-								value={reward}
-								names={linkNames} linkLabels={linkLabels} ambientSuggestDismissMs={plugin.settings.ambientLinkSuggestDismissMs} ambientExcludeTarget={record ? linkTargetOf(record) : undefined}
-								placeholder={t('common.notSpecified')}
-								onOpenLink={openLinkTarget}
-								onCreateEntity={createLinkEntity}
-								onChange={(v) => {
-									setReward(v);
-									saveReward(v);
-								}}
-							/>
-						</div>
-					</div>
-				</div>
-			) : null}
-
-		{/* Alive / Active / death session — characters (and PCs); everything
-		    else a page used to keep in a description lives in its Notes. */}
-		{showsLifecycle || isPc ? (
-			<div className={isSession ? 'loom-field loom-field-sep' : 'loom-field'}>
-				{showsLifecycle ? (
-					<label className="loom-check">
-						<input type="checkbox" checked={record.alive} onChange={(e) => setAlive(e.target.checked)} />
-						{t('view.entity.common.alive')}
-					</label>
-				) : null}
-				{isPc ? (
-					<div className="loom-check-with-info">
-						<label className="loom-check">
-							<input
-								type="checkbox"
-								checked={record.active}
-								onChange={(e) => setActive(e.target.checked)}
-							/>
-							{t('view.list.active')}
-						</label>
-						<InfoIcon text={t('view.entity.common.activeTooltip')} />
-					</div>
-				) : null}
-				{showsLifecycle && !record.alive ? (
-					<div className="loom-death-row">
-						<span className="loom-field-label">{t('view.entity.common.deathSession')}</span>
-						{anchorPicker(
-							deathSession && roleOf(deathSession.type) === 'anchor' ? deathSession : null,
-							(name) => setDeathSession(name),
-							() => setDeathSession(null),
-							t('project.createEntity.pickSession'),
-							sessions.slice().sort((a, b) => (b.date?.sortKey ?? 0) - (a.date?.sortKey ?? 0)),
-							anchorType,
-							t('view.entity.common.clearDeathSession')
-						)}
-					</div>
-				) : null}
-			</div>
-		) : null}
-
-		{isSession && project ? (
-				<div className="loom-field loom-graph-under" ref={graphSectionRef}>
-					<SectionHeader
-						open={graphOpen}
-						onToggle={() => {
-							setGraphOpen(!graphOpen);
-							if (graphOpen) return;
-							// Opening scrolls the section to the top of the page — the
-							// graph gets the most room there. Deferred until it's rendered.
-							window.setTimeout(() => {
-								const el = graphSectionRef.current;
-								const scroller = el?.closest('.loom-entity');
-								if (el && scroller instanceof HTMLElement) scrollIntoContainer(scroller, el, 'smooth');
-							});
-						}}
-						label={t('view.entity.common.anchorGraph', { anchor: entityLabel(anchorType) })}
-					/>
-					{graphOpen ? (
-						<MiniGraph
-							plugin={plugin}
-							project={project}
-							focusId={record.path}
-							version={version}
-						onOpen={(path) => view.openEntity(path)}
-							onCollapse={() => setGraphOpen(false)}
-						/>
+					<div className="loom-shell-spacer" />
+					{!draft && owner.type === 'event' && kindFeatures.eventPlanning ? (
+						<Tag icon={owner.eventKind === 'locked' ? 'lock' : undefined} label={eventStatusLabel(owner.eventKind)} />
 					) : null}
+					{draft ? (
+						<IconButton icon="x" label={t('project.common.cancel')} onClick={() => setDraftNote(null)} />
+					) : (
+						<MoreButton menu={menu} />
+					)}
 				</div>
-			) : null}
-
-			{record.type === 'act' && scriptMode && project ? (
-				<div className="loom-field loom-field-sep">
-					<span className="loom-field-label">{t('common.scriptLabel')}</span>
-					{actExcerpt !== null
-						? (() => {
-								// Same box-local placement as the Scene page's own panel —
-								// lives inside the editor box's left margin via a sticky
-								// wrapper scoped to the box's own scroll, not the page's.
-								const actNavPanel =
-									actNavTree && actNavTree.items.length > 0 ? (
-										<div className="loom-script-nav-sticky loom-script-nav-sticky-inset">
-											<button
-												className="loom-script-nav-toggle"
-												aria-label={actNavOpen ? t('view.entity.script.hideNavigation') : t('view.entity.script.showNavigation')}
-												onClick={() => openActSidePanel(actNavOpen ? null : 'nav')}
-											>
-												<Icon name={actNavOpen ? 'panel-left-close' : 'panel-left-open'} />
-											</button>
-											{actNavOpen ? (
-												<aside className="loom-script-nav">
-													<div className="loom-script-nav-head">
-														{t('view.entity.script.navigate')}
-														<button
-															className="loom-rel-filter"
-															aria-label={t('view.entity.script.hideNavigation')}
-															onClick={() => setActNavOpen(false)}
-														>
-															<Icon name="chevron-left" />
-														</button>
-													</div>
-													{actNavTree.items.map((item) =>
-														renderNavTreeItem(item, 1, (line) => {
-															// `line` is an ABSOLUTE line in the whole script (from
-															// `buildNavTree`) — back out to a line relative to this
-															// act's own excerpt (which starts at the act's own `#`
-															// line) to match `actBodyPages`' own numbering.
-															const excerptLine = line - (actNavSection?.line ?? 0);
-															// Jumping to the PAGE's own top isn't precise enough —
-															// a page can run much taller than the visible box, so
-															// the target line could still sit far below the fold
-															// after landing on the right page. Every rendered `<p>`
-															// carries its own `data-line`, so find the specific
-															// element at (or just after — sections/branches don't
-															// render their own paragraph, only the printed marker
-															// that follows them) this line and scroll straight to
-															// IT. Not `scrollIntoView` — see the search-match jump
-															// above for why (cascades through every scrollable
-															// ancestor, including the whole entity page).
-															const flatEls = actBodyPages.flat();
-															const target = flatEls.find((e) => e.line >= excerptLine) ?? flatEls[flatEls.length - 1];
-															const container = actScriptPagesRef.current;
-															const targetEl = target
-																? container?.querySelector(`[data-line="${target.line}"]`)
-																: null;
-															if (container && targetEl) scrollIntoContainer(container, targetEl, 'smooth');
-														})
-													)}
-												</aside>
-											) : null}
-										</div>
-									) : null;
-								const actAnnotationSpans = findAnnotationSpans(actExcerpt);
-								const actMatches = scriptSearchMatches(actDraft, actAnnotationSpans, scriptNotes, actScriptQuery);
-								const gotoActMatch = (index: number) => {
-									if (actMatches.length === 0) return;
-									const next =
-										((index % actMatches.length) + actMatches.length) % actMatches.length;
-									setActScriptMatchIndex(next);
-									const m = actMatches[next];
-									if (m.kind === 'text') {
-										setOpenComment(null);
-										setHighlightedAnnotationId(null);
-										// Only TEXT matches render as a `<mark>` — the Nth one in
-										// DOM order is the Nth TEXT match strictly, not the Nth
-										// match overall (comment/alt matches interleaved before it
-										// in document order don't produce a mark at all).
-										const textIndex = actMatches.slice(0, next).filter((x) => x.kind === 'text').length;
-										window.requestAnimationFrame(() => {
-											const container = actScriptPagesRef.current;
-											const mark = container?.querySelectorAll('mark')[textIndex];
-											if (!container || !mark) return;
-											scrollIntoContainer(container, mark, 'smooth', 'center');
-										});
-										return;
-									}
-									const span = actAnnotationSpans.find((s) => s.id === m.id);
-									if (!span) return;
-									setHighlightedAnnotationId(m.kind === 'altOption' ? m.id : null);
-									window.requestAnimationFrame(() => {
-										const container = actScriptPagesRef.current;
-										const icon = container?.querySelector(`[data-loom-annotation-id="${m.id}"]`);
-										if (!container || !(icon instanceof HTMLElement)) return;
-										scrollIntoContainer(container, icon, 'smooth');
-										if (m.kind === 'comment') handleOpenComment(m.id, icon.getBoundingClientRect());
-									});
-								};
-								/** Outline is a plain swap either direction — a management
-								 *  list, not a reading position to preserve — mirroring the
-								 *  main Script view's own `switchMode`. */
-								const switchActMode = (next: 'pages' | 'outline') => {
-									if (next !== actScriptMode) setActScriptMode(next);
-								};
-								/** Comments/Alternatives browser panels, scoped to just this
-								 *  act's own excerpt — `findAnnotationSpans(actDraft)` rather
-								 *  than the whole script, since `actDraft` (heading stripped) is
-								 *  the same disk-derived excerpt `PagesPreviewBody` renders
-								 *  below, so a span's offsets already line up with its own
-								 *  `data-loom-annotation-id` lookup with no line-math conversion
-								 *  needed (unlike the nav tree above, which is built from the
-								 *  whole document and has to convert absolute lines back to
-								 *  excerpt-relative ones). Marker ids are globally unique
-								 *  regardless of which slice of the script they're scanned from,
-								 *  so `scriptNotes` lookups by id still resolve correctly. */
-								const actUnresolvedCommentRows = unresolvedCommentRows(actDraft, scriptNotes.comments);
-								const actUndecidedAltRows = undecidedAltRows(actDraft, scriptNotes.altText);
-								const jumpToActAnnotation = (span: AnnotationSpan) => {
-									openActSidePanel(null);
-									switchActMode('pages');
-									window.requestAnimationFrame(() => {
-										const container = actScriptPagesRef.current;
-										const icon = container?.querySelector(`[data-loom-annotation-id="${span.id}"]`);
-										if (!container || !(icon instanceof HTMLElement)) return;
-										scrollIntoContainer(container, icon, 'smooth');
-										if (span.kind === 'comment') {
-											setOpenComment(null);
-											handleOpenComment(span.id, icon.getBoundingClientRect());
-										} else {
-											setOpenComment(null);
-											setHighlightedAnnotationId(span.id);
-										}
-									});
-								};
-								// Same box-local sticky slot as `actNavPanel` above, just
-								// rendered only while open (no permanent toggle button of its
-								// own inside the slot -- the toolbar's standalone icon buttons
-								// are that toggle). Only one of nav/comments/alt is ever open
-								// at a time (`openActSidePanel`), so these never actually
-								// stack visibly even though all three can be present in the
-								// tree.
-								const actCommentsAside = actCommentsPanelOpen ? (
-									<div className="loom-script-nav-sticky loom-script-nav-sticky-inset">
-										<CommentsBrowserPanel
-											rows={actUnresolvedCommentRows}
-											onJump={jumpToActAnnotation}
-											onClose={() => setActCommentsPanelOpen(false)}
-										/>
-									</div>
-								) : null;
-								const actAltAside = actAltPanelOpen ? (
-									<div className="loom-script-nav-sticky loom-script-nav-sticky-inset">
-										<AlternativesBrowserPanel
-											rows={actUndecidedAltRows}
-											onJump={jumpToActAnnotation}
-											onClose={() => setActAltPanelOpen(false)}
-										/>
-									</div>
-								) : null;
-								/** Scrolls the section into view on every tab click, even a
-								 *  re-click of the pane already active — mirrors the main
-								 *  Script view's `clickTab`/`scrollTabsIntoView`, so working
-								 *  in this section from wherever the page happens to be
-								 *  scrolled is one click away. Switches mode FIRST and scrolls
-								 *  on the next frame, after the new pane has actually laid
-								 *  out — scrolling before the switch used the OLD content's
-								 *  height, and Outline is usually much shorter than Script/
-								 *  Pages, so the browser clamped the resulting out-of-range
-								 *  scroll position back up the page once the content shrank,
-								 *  landing well above the tabs instead of on them. */
-								const clickActTab = (next: 'pages' | 'outline') => {
-									switchActMode(next);
-									window.requestAnimationFrame(() => {
-										actScriptTabsRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-									});
-								};
-								/** Pages preview's right-click "Open this scene" — `line` is
-								 *  relative to THIS ACT's own excerpt (`actExcerpt`, fed as
-								 *  `PagesPreviewBody`'s `rawText`), so it's converted to an
-								 *  absolute script line first (the inverse of the nav panel's
-								 *  own conversion above) before resolving via `sceneAtLine`
-								 *  and handing off to the target Scene page — mirrors
-								 *  script-view.tsx's own `openThisScene` exactly, just with
-								 *  this extra excerpt-to-absolute step. */
-								const openThisSceneFromAct = (line: number) => {
-									if (!scriptParsed || !actNavSection) return;
-									openSceneAtLine(plugin, view, record.project, scriptParsed, scriptText, line + actNavSection.line);
-								};
-								return (
-									<>
-										<div className="loom-writer-tabs" ref={actScriptTabsRef}>
-											<button
-												className="loom-rel-filter"
-												aria-label={t('view.entity.script.focusToolbar')}
-												onClick={() =>
-													actScriptTabsRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
-												}
-											>
-												<Icon name="focus" />
-											</button>
-											{actScriptMode !== 'outline' ? (
-												<>
-											<SearchNav
-												placeholder={t('view.entity.script.searchThisAct')}
-												query={actScriptQuery}
-												onQuery={(q) => {
-													setActScriptQuery(q);
-													setActScriptMatchIndex(0);
-												}}
-												onEnter={(e) => {
-													e.preventDefault();
-													gotoActMatch(
-														e.shiftKey ? actScriptMatchIndex - 1 : actScriptMatchIndex + 1
-													);
-												}}
-												matchCount={actMatches.length}
-												onPrev={() => gotoActMatch(actScriptMatchIndex - 1)}
-												onNext={() => gotoActMatch(actScriptMatchIndex + 1)}
-											/>
-											<AnnotationPanelToggles open={actCommentsPanelOpen ? 'comments' : actAltPanelOpen ? 'alt' : null} onToggle={openActSidePanel} />
-											</>
-											) : (
-												<button className="loom-writer-outline-btn" onClick={() => clickActTab('pages')}>
-													{t('view.entity.script.preview')}
-												</button>
-											)}
-											{actScriptMode !== 'outline' ? (
-												<MatchStat query={actScriptQuery} count={actMatches.length} index={actScriptMatchIndex} />
-											) : null}
-											<div className="loom-shell-spacer" />
-											{/* Deliberately NOT part of the pill Script-mode Act's own
-											    Script/Pages toggle used to be — same reasoning as the
-											    main Script view's own standalone Outline button
-											    (`.loom-writer-outline-btn`). */}
-											<button
-												className={
-													actScriptMode === 'outline'
-														? 'loom-writer-outline-btn loom-seg-on'
-														: 'loom-writer-outline-btn'
-												}
-												onClick={() => clickActTab('outline')}
-											>
-												{t('view.entity.script.outline')}
-											</button>
-											{actScriptMode !== 'pages' ? (
-												<button
-													className="loom-rel-add"
-													onClick={() => {
-														if (!project) return;
-														new CreateEntityModal(plugin, 'scene', project, { defaultAct: record }).open();
-													}}
-												>
-													{t('view.entity.script.newSceneAction')}
-												</button>
-											) : actScenes.length > 0 && actBodyPages.length > 0 ? (
-												<PageNav
-													current={Math.min(actPage, actBodyPages.length)}
-													count={actBodyPages.length}
-													onGo={(target) => {
-														setActPage(target);
-														const container = actScriptPagesRef.current;
-														const el = container?.querySelector(`[data-page="${target}"]`);
-														if (container && el instanceof HTMLElement) scrollIntoContainer(container, el, 'smooth');
-													}}
-												/>
-											) : null}
-										</div>
-										{actScriptMode !== 'outline' ? (
-											<div
-												className="loom-screenplay loom-scene-pages"
-												ref={actScriptPagesRef}
-												// The page readout follows manual scrolling too: the page
-												// whose top has passed a third of the way down is current.
-												onScroll={(e) => {
-													const el = e.currentTarget;
-													const threshold = el.getBoundingClientRect().top + el.clientHeight / 3;
-													let current = 1;
-													for (const node of el.querySelectorAll<HTMLElement>('[data-page]')) {
-														if (node.getBoundingClientRect().top <= threshold) current = Number(node.dataset.page);
-													}
-													if (current !== actPage) setActPage(current);
-												}}
-											>
-												{actNavPanel}
-												{actCommentsAside}
-												{actAltAside}
-												{actScenes.length === 0 ? (
-													<div className="loom-writer-empty">{t('view.entity.script.noScenesInAct')}</div>
-												) : (
-													<PagesPreviewBody
-														pages={actBodyPages}
-														startPageNumber={null}
-														query={actScriptQuery}
-														rawText={actExcerpt}
-														comments={scriptNotes.comments}
-														altText={scriptNotes.altText}
-														onOpenComment={handleOpenComment}
-														onCycleAlt={handleCycleAlt}
-														onOpenAltMenu={handleOpenAltMenu}
-														onOpenScene={openThisSceneFromAct}
-														highlightedAnnotationId={highlightedAnnotationId}
-													/>
-												)}
-											</div>
-										) : (
-											<div
-												className={
-													seqDrag?.group === 'act-scenes'
-														? 'loom-subloc-list loom-subloc-dragging loom-writer-outline'
-														: 'loom-subloc-list loom-writer-outline'
-												}
-											>
-												{actScenes.length === 0 ? null : (
-													actScenes.map((sc, i) => {
-														const grabbed = seqDrag?.group === 'act-scenes' && seqDrag.from === i;
-														return (
-															<div
-																key={sc.path}
-																className={
-																	grabbed
-																		? 'loom-writer-outline-row loom-subloc-row-slide loom-subloc-row-dragging'
-																		: 'loom-writer-outline-row loom-subloc-row-slide'
-																}
-																style={seqRowStyle('act-scenes', i)}
-																data-seq-row=""
-															>
-																{seqGrip('act-scenes', i, actScenes, (reordered) => {
-																	if (!project) return;
-																	dealOrder(plugin, reordered);
-																	void mutateScriptBufferAndFlush(plugin, project, (raw) =>
-																		reorderScenesInSection(
-																			raw,
-																			record.actId,
-																			reordered.map((r) => r.sceneId)
-																		)
-																	);
-																})}
-																<span className="loom-writer-row-num">{i + 1}</span>
-																<button className="loom-subloc-link" onClick={() => view.openEntity(sc.path)}>
-																	{actExcerptParsed?.scenes[i]?.heading ?? sc.name}
-																</button>
-																<span className="loom-writer-outline-leader loom-writer-outline-leader-dashed" aria-hidden="true" />
-																<span className="loom-writer-row-count">{t('view.entity.script.pageAbbrev', { range: actScenePageRange(i) })}</span>
-															</div>
-														);
-													})
-												)}
-											</div>
-										)}
-									</>
+				<div className="loom-quiet-text">
+					<HubNoteText
+						linking={linking}
+						exclude={selfTarget}
+						placeholder={t('view.entity.events.textPlaceholder')}
+						initial={en.text}
+						onCommit={(v) =>
+							writeOwnerNotes(owner, (arr) => {
+								const item = arr[en.idx];
+								if (typeof item === 'object' && item !== null) (item as { text?: unknown }).text = v;
+							})
+						}
+					/>
+				</div>
+				{whoAndWhere(
+					involvedChips({
+						filterKey: key,
+						sourcePath: owner.path,
+						involved: en.involved,
+						group: en.group,
+						session: en.session ? plugin.indexer.resolve(en.session, owner.path) : null,
+						add: (names, toGroup) =>
+							(toGroup ? writeEntryGroup : writeEntryInvolved)(en, (list) => [...list, ...names.map((n) => `[[${n}]]`)]),
+						clearGroup: () => writeEntryGroup(en, () => []),
+						remove: (lp, target) => {
+							const remove = () =>
+								writeEntryInvolved(en, (list) => {
+									const at = list.findIndex((x) => typeof x === 'string' && extractLinkpath(x) === lp);
+									return list.filter((_, i) => i !== at);
+								});
+							// Without this page's own entity the event leaves the page.
+							if (target?.path !== record.path) remove();
+							else {
+								confirmRemoval(
+									'view.entity.events.removeFromInvolvedTitle',
+									t('view.entity.events.removeFromNoteDetail', { name: target.name, owner: owner.name }),
+									remove
 								);
-							})()
-						: (
-							<div className="loom-attendance-empty">{t('view.entity.script.actNotInScript')}</div>
-						)}
-				</div>
-			) : record.type === 'act' && bookMode && project ? (
-				<div className="loom-field loom-field-sep">
-					<div className="loom-writer-tabs" ref={actBookTabsRef}>
-						<button
-							className="loom-rel-filter"
-							aria-label={t('view.entity.script.focusToolbar')}
-							onClick={() => actBookTabsRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })}
-						>
-							<Icon name="focus" />
-						</button>
-						{actBookMode !== 'outline' ? (
-							<input
-								type="search"
-								className="loom-writer-search"
-								placeholder={t('project.common.searchPlaceholder')}
-								value={actBookQuery}
-								onChange={(e) => setActBookQuery(e.target.value)}
-								onKeyDown={(e) => {
-									if (e.key === 'Enter') {
-										(window as unknown as { find?: (s: string) => boolean }).find?.(actBookQuery);
-									}
-								}}
-							/>
-						) : (
-							<button className="loom-writer-outline-btn" onClick={() => clickActBookTab('preview')}>
-								{t('view.entity.script.preview')}
-							</button>
-						)}
-						{actBookMode !== 'outline' ? (
-							<AnnotationPanelToggles open={actBookSidePanel === 'nav' ? null : actBookSidePanel} onToggle={setActBookSidePanel} />
-						) : null}
-						<div className="loom-shell-spacer" />
-						{/* Deliberately NOT part of the pill Book's own Editor/Preview
-						    toggle used to be — same reasoning as Script-mode Act's own
-						    standalone Outline button. */}
-						<button
-							className={actBookMode === 'outline' ? 'loom-writer-outline-btn loom-seg-on' : 'loom-writer-outline-btn'}
-							onClick={() => clickActBookTab('outline')}
-						>
-							{t('view.entity.script.outline')}
-						</button>
-					</div>
-					{actBookMode === 'outline' ? (
-						<div
-							className={
-								seqDrag?.group === 'act-chapters'
-									? 'loom-subloc-list loom-subloc-dragging loom-writer-outline'
-									: 'loom-subloc-list loom-writer-outline'
 							}
-						>
-							{actChapters.length === 0 ? (
-								<EmptyActMessage
-									plugin={plugin}
-									project={project}
-									act={record}
-									type="chapter"
+						},
+					}),
+					placeChips(
+						owner.path,
+						en.places,
+						(name) => writeEntryPlaces(en, (list) => [...list, `[[${name}]]`]),
+						(lp, target) => {
+							const remove = () =>
+								writeEntryPlaces(en, (list) => list.filter((x) => !(typeof x === 'string' && extractLinkpath(x) === lp)));
+							// The same goes for the place that brings it here.
+							if (!isLocation || !target || !(target.path === record.path || descendsFromThis(target))) remove();
+							else {
+								confirmRemoval(
+									'view.entity.events.removeFromLocationTitle',
+									t('view.entity.events.removeFromNoteDetail', { name: target.name, owner: owner.name }),
+									remove
+								);
+							}
+						}
+					)
+				)}
+			</div>
+		);
+	};
+	const orderButton = (
+		<IconButton
+			icon={newestFirst ? 'arrow-down-wide-narrow' : 'arrow-up-narrow-wide'}
+			label={t(newestFirst ? 'view.entity.events.newOnTop' : 'view.entity.events.newOnBottom')}
+			onClick={toggleNotesOrder}
+		/>
+	);
+	const addBeatLabel = t('view.list.addBeatTitle', { article: article(beatLabel), beat: beatLabel });
+
+	/** Everything this page's entity took part in, session by session. Not in a
+	 *  writer project: there, who and what a scene involves is read from the
+	 *  script. */
+	const eventsSection =
+		showsEvents && project && !isWriterProject ? (
+			<Section
+				title={entityPlural(beatType)}
+				count={pageEventEntries.length}
+				action={
+					<>
+						{isRegion ? null : (
+							<SearchableSelect
+								quiet
+								placeholder={`${addBeatLabel}…`}
+								options={byName(plugin.indexer.getAll(beatType, record.project))
+									.filter((ev) => !pageEventEntries.some((e) => e.owner.path === ev.path))
+									.map((ev) => ({ value: ev.path, label: ev.name }))}
+								onPick={(path) => {
+									const ev = plugin.indexer.get(path);
+									if (ev) addExistingEventToPage(ev);
+								}}
+								action={createAction(plugin, beatType, project, {
+									...(isLocation ? { defaultPlace: selfTarget } : { defaultInvolved: [selfTarget] }),
+									onCreated: () => undefined,
+								})}
+							/>
+						)}
+						{pageEventGroups.length > 1 ? orderButton : null}
+					</>
+				}
+			>
+				{pageEventGroups.length > 0 ? (
+					<div className="loom-thread">
+						{pageEventGroups.map((g) => {
+							// Cards are dragged within their session, never across.
+							const owners = g.entries.map((e) => e.owner);
+							return (
+								<div key={g.session?.path ?? 'none'} className="loom-thread-knot">
+									<div className="loom-thread-head">
+										{g.session ? (
+											<EntityChip
+												plugin={plugin}
+												record={g.session}
+												label={recordLabel(g.session, project)}
+												onOpen={() => g.session && view.openEntity(g.session.path)}
+											/>
+										) : (
+											<span className="loom-none">{t('view.entity.events.noSession')}</span>
+										)}
+									</div>
+									<div className="loom-thread-items">
+										{g.entries.map((en) => eventCard(en, owners))}
+									</div>
+								</div>
+							);
+						})}
+					</div>
+				) : (
+					<div className="loom-none">{t('view.entity.events.none')}</div>
+				)}
+			</Section>
+		) : null;
+
+	/** A session's page is where what happened is written down: a new event is
+	 *  typed straight into the list. */
+	const sessionEventsSection = (() => {
+		if (!isSession || isWriterProject || !project) return null;
+		const addEvent = (
+			<AddButton label={addBeatLabel} onClick={() => setDraftNote((n) => n ?? { text: '' })} />
+		);
+		const hubTypes = ENTITY_TYPES.filter((et) => hubEntries.some((e) => e.owner.type === et));
+		return (
+			<Section
+				title={entityPlural(beatType)}
+				count={hubEntries.length}
+				lit={tutLit('sessionEvents')}
+				action={<span ref={(el) => void (topAddEventBtnRef.current = el)}>{addEvent}</span>}
+			>
+				{tutCue('sessionEvents', t('tutorial.sessionEvents'))}
+				{hubTypes.map((et) => {
+					// Events stand in their own order, shared with the timeline; what
+					// other notes say about this session, in the order it was noted.
+					const ordered = roleOf(et) === 'beat';
+					const entries = hubEntries.filter((e) => e.owner.type === et);
+					if (ordered) entries.sort((a, b) => bySeq(a.owner, b.owner));
+					const owners = entries.map((e) => e.owner);
+					return (
+						<div key={et} className="loom-group">
+							{hubTypes.length > 1 || et !== beatType ? <SectionHeader label={entityPlural(et)} /> : null}
+							<div className="loom-cards-list">
+								{entries.map((en) => eventCard(en, ordered ? owners : undefined))}
+							</div>
+						</div>
+					);
+				})}
+				{hubEntries.length === 0 ? <div className="loom-none">{t('view.entity.events.noneInSession')}</div> : null}
+				{/* Written down as it's played: the button is at hand at the
+				    bottom too once the one at the top has scrolled away. */}
+				{hubEntries.length > 0 && !topAddEventBtnVisible ? addEvent : null}
+			</Section>
+		);
+	})();
+
+	/** An event's own page: what happened in it, session by session. */
+	const ownNotesSection = (() => {
+		if (!isBeat || isWriterProject || !project) return null;
+		const sessionOf = (n: SessionNoteDraft) =>
+			n.session.trim() !== '' ? plugin.indexer.resolve(n.session.trim(), record.path) : null;
+		const at = (n: SessionNoteDraft) => sessionOf(n)?.date?.sortKey ?? null;
+		const rows = sessionNotes
+			.map((note, i) => ({ note, i, at: at(note) }))
+			.sort((a, b) => {
+				if (a.at === null || b.at === null) return Number(a.at === null) - Number(b.at === null);
+				return newestFirst ? b.at - a.at : a.at - b.at;
+			});
+		return (
+			<Section
+				title={t('view.entity.common.anchorNotes', { anchor: entityLabel(anchorType) })}
+				count={rows.length}
+				action={
+					<>
+						<AddButton
+							label={t('view.list.addAnchorNote', { anchor: anchorLabel })}
+							onClick={() =>
+								setSessionNotes([
+									...sessionNotes,
+									{ session: '', text: '', places: [], involved: [], group: [], seq: Date.now(), idx: null },
+								])
+							}
+						/>
+						{rows.length > 1 ? orderButton : null}
+					</>
+				}
+			>
+				{rows.map(({ note, i }) => {
+					const session = sessionOf(note);
+					const setNote = (patch: Partial<SessionNoteDraft>, commit = true) =>
+						(commit ? commitSessionNotes : setSessionNotes)(
+							sessionNotes.map((n, j) => (j === i ? { ...note, ...patch } : n))
+						);
+					const remove = () => commitSessionNotes(sessionNotes.filter((_, j) => j !== i));
+					return (
+						<div key={i} className="loom-card loom-event" onBlur={() => commitSessionNotes(sessionNotes)}>
+							<div className="loom-card-head">
+								{anchorPicker(
+									session && roleOf(session.type) === 'anchor' ? session : null,
+									(name) => setNote({ session: name }),
+									() => setNote({ session: '' }),
+									t('view.entity.sessionNotes.pickSession'),
+									// A session has one note at most.
+									sessionsNewestFirst.filter((s) => !sessionNotes.some((n, j) => j !== i && sessionOf(n)?.path === s.path)),
+									anchorType
+								)}
+								<div className="loom-shell-spacer" />
+								<IconButton
+									icon="trash-2"
+									danger
+									label={t('view.entity.sessionNotes.deleteNote')}
+									onClick={() => {
+										if (note.text.trim() === '') remove();
+										else {
+											new ConfirmModal(
+												plugin.app,
+												t('view.entity.sessionNotes.deleteConfirmTitle'),
+												t('view.entity.sessionNotes.deleteConfirmDetail'),
+												remove,
+												t('project.common.delete')
+											).open();
+										}
+									}}
 								/>
-							) : (
-								actChapters.map((ch, i) => {
-									const grabbed = seqDrag?.group === 'act-chapters' && seqDrag.from === i;
-									return (
-										<div
-											key={ch.path}
-											className={
-												grabbed
-													? 'loom-writer-outline-row loom-subloc-row-slide loom-subloc-row-dragging'
-													: 'loom-writer-outline-row loom-subloc-row-slide'
-											}
-											style={seqRowStyle('act-chapters', i)}
-											data-seq-row=""
-										>
-											{seqGrip('act-chapters', i, actChapters, (reordered) => {
-												dealOrder(plugin, reordered);
-												queueActBookEdit((raw) =>
-													reorderBookChaptersInAct(raw, record.actId, reordered.map((r) => r.chapterId))
-												);
-											})}
-											<span className="loom-writer-row-num">{i + 1}</span>
-											<button className="loom-subloc-link" onClick={() => view.openEntity(ch.path)}>
-												{ch.name}
-											</button>
-											<span className="loom-writer-outline-leader loom-writer-outline-leader-dashed" aria-hidden="true" />
-										</div>
-									);
-								})
+							</div>
+							<div className="loom-quiet-text">
+								<MarkdownField
+									{...linking}
+									ambientExcludeTarget={selfTarget}
+									placeholder={t('view.entity.events.textPlaceholder')}
+									value={note.text}
+									onChange={(text) => setNote({ text }, false)}
+								/>
+							</div>
+							{whoAndWhere(
+								involvedChips({
+									filterKey: `row:${i}`,
+									sourcePath: record.path,
+									involved: note.involved,
+									group: note.group,
+									session,
+									add: (names, toGroup) =>
+										setNote(
+											toGroup ? { group: [...note.group, ...names] } : { involved: [...note.involved, ...names] }
+										),
+									clearGroup: () => setNote({ group: [] }),
+									remove: (lp) => setNote({ involved: note.involved.filter((v) => v !== lp) }),
+								}),
+								placeChips(
+									record.path,
+									note.places,
+									(name) => setNote({ places: [...note.places, name] }),
+									(lp) => setNote({ places: note.places.filter((v) => v !== lp) })
+								)
 							)}
 						</div>
-					) : (
-						// Same fixed-height (non-resizable) treatment Script-mode's own
-						// embedded Act/Scene sections use (`.loom-scene-pages`) — a
-						// nested page section, not the main BookView.
-						<div className="loom-screenplay loom-scene-pages" ref={actBookPreviewWrapRef}>
-							<BookSidePanels
-								panel={actBookSidePanel}
-								setPanel={setActBookSidePanel}
-								acts={[record]}
-								chaptersOf={() => actChapters}
-								scroller={actBookPreviewWrapRef}
-								commentRows={actUnresolvedCommentRowsList}
-								altRows={actUndecidedAltRowsList}
-								onJumpAnnotation={jumpToActBookAnnotation}
+					);
+				})}
+				{rows.length === 0 ? <div className="loom-none">{t('view.entity.events.noNotes')}</div> : null}
+			</Section>
+		);
+	})();
+
+	/** Searches what's on the page, with the browser's own find. */
+	const pageSearch = (placeholder: string, query: string, setQuery: (q: string) => void) => (
+		<SearchNav
+			placeholder={placeholder}
+			query={query}
+			onQuery={setQuery}
+			onEnter={(e) => {
+				e.preventDefault();
+				findOnPage(query, e.shiftKey);
+			}}
+			onPrev={() => findOnPage(query, true)}
+			onNext={() => findOnPage(query)}
+		/>
+	);
+
+	const chapterPanel = (
+		<WriterPanel
+			open={panel}
+			onClose={() => setPanel(null)}
+			comments={chapterUnresolvedCommentRowsList}
+			alternatives={chapterUndecidedAltRowsList}
+			onJump={jumpToChapterAnnotation}
+		/>
+	);
+	const chapterEditor = () => (
+		<>
+			<div className="loom-writer-tabs" ref={chapterTabsRef}>
+				<WriterTabs
+					value={chapterEditorMode}
+					tabs={BEAT_TABS}
+					onPick={clickChapterTab}
+					lit={tutLit('beatWrite') === ''}
+				/>
+				<WriterPanelToggles open={panel} onToggle={setPanel} nav={false} />
+				{pageSearch(t('view.entity.script.searchThisChapter'), chapterSearchQuery, setChapterSearchQuery)}
+			</div>
+			{tutCue('beatWrite', t('tutorial.chapterWrite'))}
+			{chapterExcerpt === null ? (
+				<div className="loom-none">{t('view.entity.script.chapterNotInBook')}</div>
+			) : chapterEditorMode === 'write' ? (
+				<div className="loom-scene-script" data-tutorial-target={tutLit('beatWrite')}>
+					{chapterPanel}
+					<MarkdownField
+						{...linking}
+						ref={chapterEditorRef}
+						value={chapterExcerpt}
+						placeholder={t('view.entity.script.writeChapter')}
+						ambientExcludeTarget={selfTarget}
+						onChange={(v) => {
+							if (!project) return;
+							void editBookAndSync(plugin, project, (raw) => replaceBookChapterBody(raw, record.chapterId, v));
+						}}
+						comments={bookAnnotations.comments}
+						altText={bookAnnotations.altText}
+						onCreateComment={bookAnnotations.handleCreateComment}
+						onCreateAlt={bookAnnotations.handleCreateAlt}
+						onOpenComment={bookAnnotations.handleOpenComment}
+						onCycleAlt={bookAnnotations.handleCycleAlt}
+						onOpenAltMenu={bookAnnotations.handleOpenAltMenu}
+						annotationGutter
+					/>
+				</div>
+			) : (
+				<div className="loom-screenplay loom-scene-pages" ref={chapterPreviewWrapRef}>
+					{chapterPanel}
+					<div className="loom-book-page">
+						<MarkdownField
+							{...linking}
+							value={chapterExcerpt}
+							readOnly
+							plainLinks
+							onChange={() => {}}
+							comments={bookAnnotations.comments}
+							altText={bookAnnotations.altText}
+							onOpenComment={bookAnnotations.handleOpenComment}
+							onCycleAlt={bookAnnotations.handleCycleAltReadOnly}
+							onOpenAltMenu={bookAnnotations.handleOpenAltMenu}
+							annotationGutter
+						/>
+					</div>
+				</div>
+			)}
+		</>
+	);
+
+	// --- Writer: the act's text, read-only: it's written in its scenes or chapters
+	const actScript = () => {
+		if (!project) return null;
+		if (actExcerpt === null) return <div className="loom-none">{t('view.entity.script.actNotInScript')}</div>;
+		/** Goes to a line of the SCRIPT (what the contents are numbered by). */
+		const goToActLine = (line: number) =>
+			scrollToPrinted(actScriptPagesRef.current, actBodyPages, line - (actNavSection?.line ?? 0));
+		const actAnnotationSpans = findAnnotationSpans(actExcerpt);
+		const actMatches = scriptSearchMatches(actDraft, actAnnotationSpans, scriptNotes, actScriptQuery);
+		const gotoActMatch = (index: number) => {
+			if (actMatches.length === 0) return;
+			const next =
+				((index % actMatches.length) + actMatches.length) % actMatches.length;
+			setActScriptMatchIndex(next);
+			const m = actMatches[next];
+			if (m.kind === 'text') {
+				setOpenComment(null);
+				setHighlightedAnnotationId(null);
+				// Only TEXT matches render as a `<mark>` — the Nth one in
+				// DOM order is the Nth TEXT match strictly, not the Nth
+				// match overall (comment/alt matches interleaved before it
+				// in document order don't produce a mark at all).
+				const textIndex = actMatches.slice(0, next).filter((x) => x.kind === 'text').length;
+				window.requestAnimationFrame(() => {
+					const container = actScriptPagesRef.current;
+					const mark = container?.querySelectorAll('mark')[textIndex];
+					if (!container || !mark) return;
+					scrollIntoContainer(container, mark, 'smooth', 'center');
+				});
+				return;
+			}
+			const span = actAnnotationSpans.find((s) => s.id === m.id);
+			if (!span) return;
+			setHighlightedAnnotationId(m.kind === 'altOption' ? m.id : null);
+			window.requestAnimationFrame(() => {
+				const container = actScriptPagesRef.current;
+				const icon = container?.querySelector(`[data-loom-annotation-id="${m.id}"]`);
+				if (!container || !(icon instanceof HTMLElement)) return;
+				scrollIntoContainer(container, icon, 'smooth');
+				if (m.kind === 'comment') handleOpenComment(m.id, icon.getBoundingClientRect());
+			});
+		};
+		/** Outline is a plain swap either direction — a management
+		 *  list, not a reading position to preserve — mirroring the
+		 *  main Script view's own `switchMode`. */
+		const switchActMode = (next: ActTab) => {
+			if (next !== actScriptMode) setActScriptMode(next);
+		};
+		/** Comments/Alternatives browser panels, scoped to just this
+		 *  act's own excerpt — `findAnnotationSpans(actDraft)` rather
+		 *  than the whole script, since `actDraft` (heading stripped) is
+		 *  the same disk-derived excerpt `PagesPreviewBody` renders
+		 *  below, so a span's offsets already line up with its own
+		 *  `data-loom-annotation-id` lookup with no line-math conversion
+		 *  needed (unlike the nav tree above, which is built from the
+		 *  whole document and has to convert absolute lines back to
+		 *  excerpt-relative ones). Marker ids are globally unique
+		 *  regardless of which slice of the script they're scanned from,
+		 *  so `scriptNotes` lookups by id still resolve correctly. */
+		const actUnresolvedCommentRows = unresolvedCommentRows(actDraft, scriptNotes.comments);
+		const actUndecidedAltRows = undecidedAltRows(actDraft, scriptNotes.altText);
+		const jumpToActAnnotation = (span: AnnotationSpan) => {
+			setPanel(null);
+			switchActMode('pages');
+			window.requestAnimationFrame(() => {
+				const container = actScriptPagesRef.current;
+				const icon = container?.querySelector(`[data-loom-annotation-id="${span.id}"]`);
+				if (!container || !(icon instanceof HTMLElement)) return;
+				scrollIntoContainer(container, icon, 'smooth');
+				if (span.kind === 'comment') {
+					setOpenComment(null);
+					handleOpenComment(span.id, icon.getBoundingClientRect());
+				} else {
+					setOpenComment(null);
+					setHighlightedAnnotationId(span.id);
+				}
+			});
+		};
+		const actHasContents = (actNavTree?.items.length ?? 0) > 0;
+		const actPanel = (
+			<WriterPanel
+				open={panel}
+				onClose={() => setPanel(null)}
+				comments={actUnresolvedCommentRows}
+				alternatives={actUndecidedAltRows}
+				onJump={jumpToActAnnotation}
+			>
+				{actNavTree?.items.map((item) => renderNavTreeItem(item, 1, goToActLine))}
+			</WriterPanel>
+		);
+		/** Scrolls the section into view on every tab click, even a
+		 *  re-click of the pane already active — mirrors the main
+		 *  Script view's `clickTab`/`scrollTabsIntoView`, so working
+		 *  in this section from wherever the page happens to be
+		 *  scrolled is one click away. Switches mode FIRST and scrolls
+		 *  on the next frame, after the new pane has actually laid
+		 *  out — scrolling before the switch used the OLD content's
+		 *  height, and Outline is usually much shorter than Script/
+		 *  Pages, so the browser clamped the resulting out-of-range
+		 *  scroll position back up the page once the content shrank,
+		 *  landing well above the tabs instead of on them. */
+		const clickActTab = (next: ActTab) => {
+			switchActMode(next);
+			window.requestAnimationFrame(() => {
+				actScriptTabsRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+			});
+		};
+		/** Pages preview's right-click "Open this scene" — `line` is
+		 *  relative to THIS ACT's own excerpt (`actExcerpt`, fed as
+		 *  `PagesPreviewBody`'s `rawText`), so it's converted to an
+		 *  absolute script line first (the inverse of the nav panel's
+		 *  own conversion above) before resolving via `sceneAtLine`
+		 *  and handing off to the target Scene page — mirrors
+		 *  script-view.tsx's own `openThisScene` exactly, just with
+		 *  this extra excerpt-to-absolute step. */
+		const openThisSceneFromAct = (line: number) => {
+			if (!scriptParsed || !actNavSection) return;
+			openSceneAtLine(plugin, view, record.project, scriptParsed, scriptText, line + actNavSection.line);
+		};
+		return (
+			<>
+				<div className="loom-writer-tabs" ref={actScriptTabsRef}>
+					<WriterTabs value={actScriptMode} tabs={ACT_TABS} onPick={clickActTab} />
+					{actScriptMode === 'outline' ? (
+						<>
+							<div className="loom-shell-spacer" />
+							<AddButton
+								label={newEntityTitle('scene')}
+								onClick={() => new CreateEntityModal(plugin, 'scene', project, { defaultAct: record }).open()}
 							/>
-							<div className="loom-book-page" data-book-act={record.actId}>
-								<ActChapterBlocks
-									plugin={plugin}
-									bookText={bookText}
-									chapters={actChapters}
-									names={linkNames}
-									linkLabels={linkLabels}
-									onOpenLink={openLinkTarget}
-									emptyMessage={null}
-									annotations={bookAnnotations}
-									onOpenChapter={openThisChapterFromAct}
+						</>
+					) : (
+						<>
+							<WriterPanelToggles open={panel} onToggle={setPanel} nav={actHasContents} />
+							<SearchNav
+								placeholder={t('view.entity.script.searchThisAct')}
+								query={actScriptQuery}
+								onQuery={(q) => {
+									setActScriptQuery(q);
+									setActScriptMatchIndex(0);
+								}}
+								onEnter={(e) => {
+									e.preventDefault();
+									gotoActMatch(e.shiftKey ? actScriptMatchIndex - 1 : actScriptMatchIndex + 1);
+								}}
+								matchCount={actMatches.length}
+								onPrev={() => gotoActMatch(actScriptMatchIndex - 1)}
+								onNext={() => gotoActMatch(actScriptMatchIndex + 1)}
+							/>
+							<MatchStat query={actScriptQuery} count={actMatches.length} index={actScriptMatchIndex} />
+							<div className="loom-shell-spacer" />
+							{actScenes.length > 0 && actBodyPages.length > 0 ? (
+								<PageNav
+									current={Math.min(actPage, actBodyPages.length)}
+									count={actBodyPages.length}
+									onGo={(target) => {
+										setActPage(target);
+										const container = actScriptPagesRef.current;
+										const el = container?.querySelector(`[data-page="${target}"]`);
+										if (container && el instanceof HTMLElement) scrollIntoContainer(container, el, 'smooth');
+									}}
 								/>
-							</div>
-						</div>
+							) : null}
+						</>
 					)}
 				</div>
-			) : null}
-
-			{isSession && !scriptMode && project ? (
-				(() => {
-					const hubTypes = ENTITY_TYPES.filter((et) => hubEntries.some((e) => e.owner.type === et));
-					// One group whose type is already the section's own label (in
-					// practice always Events) — don't repeat it as a group label.
-					const showGroupLabel = hubTypes.length > 1 || (hubTypes.length === 1 && hubTypes[0] !== beatType);
-					const addEventBtn = (ref?: (el: HTMLButtonElement | null) => void) => (
-						<button
-							ref={ref}
-							className="loom-rel-add"
-							onClick={() => setDraftNote((n) => n ?? { text: '' })}
-						>
-							+ {t('view.list.addBeatTitle', { article: article(beatLabel), beat: beatLabel })}
-						</button>
-					);
-					return (
-						<div className="loom-field loom-field-sep" data-tutorial-target={tutLit('sessionEvents')}>
-							<span className="loom-field-label">{entityPlural(beatType)}</span>
-							<div className="loom-hub-add-row">{addEventBtn((el) => (topAddEventBtnRef.current = el))}</div>
-							{tutCue('sessionEvents', t('tutorial.sessionEvents'))}
-							{hubTypes.map((et) => {
-								const entries = hubEntries.filter((e) => e.owner.type === et);
-								// Event and quest notes are drag-reorderable by loomSeq (events
-								// share it with the timeline); other hub groups keep note order.
-								if (roleOf(et) !== 'beat' && et !== 'quest') {
-									return (
-										<div key={et} className="loom-hub-section">
-											{showGroupLabel ? <span className="loom-rel-group-label">{entityPlural(et)}</span> : null}
-											{entries.map((en) => hubEntryRow(en))}
-										</div>
+				{actScenes.length === 0 ? (
+					<EmptyActMessage view={view} project={project} act={record} type="scene" />
+				) : actScriptMode !== 'outline' ? (
+					<div
+						className="loom-screenplay loom-scene-pages"
+						ref={actScriptPagesRef}
+						// The page readout follows manual scrolling too: the page
+						// whose top has passed a third of the way down is current.
+						onScroll={(e) => {
+							const el = e.currentTarget;
+							const threshold = el.getBoundingClientRect().top + el.clientHeight / 3;
+							let current = 1;
+							for (const node of el.querySelectorAll<HTMLElement>('[data-page]')) {
+								if (node.getBoundingClientRect().top <= threshold) current = Number(node.dataset.page);
+							}
+							if (current !== actPage) setActPage(current);
+						}}
+					>
+						{actPanel}
+						<PagesPreviewBody
+							pages={actBodyPages}
+							startPageNumber={null}
+							query={actScriptQuery}
+							rawText={actExcerpt}
+							comments={scriptNotes.comments}
+							altText={scriptNotes.altText}
+							onOpenComment={handleOpenComment}
+							onCycleAlt={handleCycleAlt}
+							onOpenAltMenu={handleOpenAltMenu}
+							onOpenScene={openThisSceneFromAct}
+							highlightedAnnotationId={highlightedAnnotationId}
+						/>
+					</div>
+				) : (
+					<div className="loom-writer-outline">
+						{actScenes.map((sc, i) => (
+							<OutlineLine
+								key={sc.path}
+								id={sc.path}
+								grip={seqGrip(actScenes, (reordered) => {
+									dealOrder(plugin, reordered);
+									void mutateScriptBufferAndFlush(plugin, project, (raw) =>
+										reorderScenesInSection(
+											raw,
+											record.actId,
+											reordered.map((r) => r.sceneId)
+										)
 									);
+								})}
+								num={i + 1}
+								name={actExcerptParsed?.scenes[i]?.heading ?? sc.name}
+								onOpen={(newTab) => view.openEntity(sc.path, newTab)}
+								end={t('view.entity.script.pageAbbrev', { range: actScenePageRange(i) })}
+							/>
+						))}
+					</div>
+				)}
+			</>
+		);
+	};
+
+	const actBook = () =>
+		project ? (
+			<>
+				<div className="loom-writer-tabs" ref={actBookTabsRef}>
+					<WriterTabs value={actBookMode} tabs={ACT_TABS} onPick={clickActBookTab} />
+					{actBookMode === 'outline' ? (
+						<>
+							<div className="loom-shell-spacer" />
+							<AddButton
+								label={newEntityTitle('chapter')}
+								onClick={() => new CreateEntityModal(plugin, 'chapter', project, { defaultAct: record }).open()}
+							/>
+						</>
+					) : (
+						<>
+							<WriterPanelToggles open={panel} onToggle={setPanel} nav={actChapters.length > 0} />
+							{pageSearch(t('view.entity.script.searchThisAct'), actBookQuery, setActBookQuery)}
+						</>
+					)}
+				</div>
+				{actChapters.length === 0 ? (
+					<EmptyActMessage view={view} project={project} act={record} type="chapter" />
+				) : actBookMode === 'outline' ? (
+					<div className="loom-writer-outline">
+						{actChapters.map((ch, i) => (
+							<OutlineLine
+								key={ch.path}
+								id={ch.path}
+								grip={seqGrip(actChapters, (reordered) => {
+									dealOrder(plugin, reordered);
+									queueActBookEdit((raw) =>
+										reorderBookChaptersInAct(
+											raw,
+											record.actId,
+											reordered.map((r) => r.chapterId)
+										)
+									);
+								})}
+								num={i + 1}
+								name={ch.name}
+								onOpen={(newTab) => view.openEntity(ch.path, newTab)}
+							/>
+						))}
+					</div>
+				) : (
+					<div className="loom-screenplay loom-scene-pages" ref={actBookPreviewWrapRef}>
+						<BookPanel
+							open={panel}
+							onClose={() => setPanel(null)}
+							acts={[record]}
+							chaptersOf={() => actChapters}
+							scroller={actBookPreviewWrapRef}
+							comments={actUnresolvedCommentRowsList}
+							alternatives={actUndecidedAltRowsList}
+							onJump={jumpToActBookAnnotation}
+						/>
+						<div className="loom-book-page" data-book-act={record.actId}>
+							<ActChapterBlocks
+								plugin={plugin}
+								bookText={bookText}
+								chapters={actChapters}
+								names={linkNames}
+								linkLabels={linkLabels}
+								onOpenLink={openLinkTarget}
+								annotations={bookAnnotations}
+								onOpenChapter={openThisChapterFromAct}
+							/>
+						</div>
+					</div>
+				)}
+			</>
+		) : null;
+
+	// --- Writer: the scene's own text --------------------------------------------
+	/** A focused window onto this scene's stretch of the script. The heading (and
+	 *  the hidden id on it) stays owned by the script: the page's title edits it,
+	 *  and only the writing beneath it is edited here. */
+	const sceneHasOutline = (sceneOutlineTree?.items.length ?? 0) > 0;
+	const sceneMode = sceneScriptMode === 'outline' && !sceneHasOutline ? 'write' : sceneScriptMode;
+	const sceneEditor = () => {
+		if (sceneExcerpt === null) return <div className="loom-none">{t('view.entity.script.sceneNotInScript')}</div>;
+		const sceneAnnotationSpans = findAnnotationSpans(sceneExcerpt);
+		const sceneMatches = scriptSearchMatches(sceneDraft, sceneAnnotationSpans, scriptNotes, sceneScriptQuery);
+		const gotoSceneMatch = (index: number) => {
+			if (sceneMatches.length === 0) return;
+			const next = ((index % sceneMatches.length) + sceneMatches.length) % sceneMatches.length;
+			setSceneScriptMatchIndex(next);
+			const m = sceneMatches[next];
+			if (m.kind === 'text') {
+				setOpenComment(null);
+				setHighlightedAnnotationId(null);
+				if (sceneMode === 'write') {
+					sceneScriptEditorRef.current?.selectRange(m.offset, m.offset + sceneScriptQuery.length);
+				} else {
+					// Pages mode has no offset-to-page mapping to scroll by (this
+					// excerpt isn't laid out against the whole document) — the
+					// `<mark>`s render in the same reading order as the TEXT
+					// matches, so the Nth text match is the Nth `<mark>` in the
+					// DOM (comment/alt matches interleaved before it don't
+					// render as a mark at all, so they're excluded from this
+					// count); wait a frame for the highlight to actually be in
+					// the DOM before finding it. Scrolled manually via scrollTop
+					// rather than the mark's own `scrollIntoView`, which scrolls
+					// EVERY scrollable ancestor needed to bring it into view —
+					// including the whole entity page behind this one small
+					// preview box, not just the box.
+					const textIndex = sceneMatches.slice(0, next).filter((x) => x.kind === 'text').length;
+					window.requestAnimationFrame(() => {
+						const container = sceneScriptPagesRef.current;
+						const mark = container?.querySelectorAll('mark')[textIndex];
+						if (!container || !mark) return;
+						scrollIntoContainer(container, mark, 'smooth', 'center');
+					});
+				}
+				return;
+			}
+			const span = sceneAnnotationSpans.find((s) => s.id === m.id);
+			if (!span) return;
+			setHighlightedAnnotationId(m.kind === 'altOption' ? m.id : null);
+			if (sceneMode === 'write') {
+				sceneScriptEditorRef.current?.selectRange(span.contentFrom, span.contentFrom);
+				if (m.kind === 'comment') {
+					window.requestAnimationFrame(() => {
+						const icon = sceneScriptEditorWrapRef.current?.querySelector(
+							`[data-loom-annotation-id="${m.id}"]`
+						);
+						if (icon instanceof HTMLElement) handleOpenComment(m.id, icon.getBoundingClientRect());
+					});
+				}
+			} else {
+				window.requestAnimationFrame(() => {
+					const container = sceneScriptPagesRef.current;
+					const icon = container?.querySelector(`[data-loom-annotation-id="${m.id}"]`);
+					if (!container || !(icon instanceof HTMLElement)) return;
+					scrollIntoContainer(container, icon, 'smooth');
+					if (m.kind === 'comment') handleOpenComment(m.id, icon.getBoundingClientRect());
+				});
+			}
+		};
+		/** The page currently at the top of the Pages preview's
+		 *  viewport — read on demand from the DOM rather than kept
+		 *  as tracked state, since this scene preview (unlike the
+		 *  main Script view) has no page-number readout that would
+		 *  otherwise need that state anyway. Mirrors the main view's
+		 *  scroll-tracking logic exactly (top third of the container
+		 *  counts as "current"). */
+		const currentScenePage = (): number => {
+			const container = sceneScriptPagesRef.current;
+			if (!container) return 1;
+			const top = container.getBoundingClientRect().top;
+			const threshold = top + container.clientHeight / 3;
+			let current = 1;
+			for (const node of container.querySelectorAll<HTMLElement>('[data-page]')) {
+				if (node.getBoundingClientRect().top <= threshold) current = Number(node.dataset.page);
+			}
+			return current;
+		};
+		/** Same restore-your-place logic as the main Script view's
+		 *  `switchMode`, against this scene's own `sceneBodyPages`
+		 *  instead of the whole document's. Leaving Pages scrolls
+		 *  immediately ('instant' — no animated jump across the whole
+		 *  preview on every toggle, matching the main view's fix for
+		 *  the same issue); leaving Script stashes a line for the
+		 *  effect above to apply once `FountainField` remounts. */
+		/** Outline is a plain swap either direction, same reasoning
+		 *  as the Act panel's own `switchActMode`. */
+		const switchSceneMode = (next: SceneTab) => {
+			if (next === sceneMode) return;
+			if (next === 'pages') {
+				const topLine =
+					sceneMode === 'write' ? sceneScriptEditorRef.current?.getTopLine() : undefined;
+				setSceneScriptMode('pages');
+				if (topLine !== undefined) {
+					const target = scenePageOfLine(topLine);
+					window.requestAnimationFrame(() => {
+						const container = sceneScriptPagesRef.current;
+						const el = container?.querySelector(`[data-page="${target}"]`);
+						if (container && el instanceof HTMLElement) {
+							scrollIntoContainer(container, el, 'instant');
+						}
+					});
+				}
+			} else if (next === 'write' && sceneMode === 'pages') {
+				pendingSceneScrollLineRef.current = sceneLineOfPage(currentScenePage());
+				setSceneScriptMode('write');
+			} else {
+				setSceneScriptMode(next);
+			}
+		};
+		/** Same reasoning as the Act panel's own copy of this —
+		 *  `findAnnotationSpans(sceneDraft)`, not `sceneExcerpt`, since
+		 *  `sceneDraft` (heading stripped) is the EXACT text
+		 *  `sceneScriptEditorRef`'s CM6 instance holds, so a span's
+		 *  offsets already line up with `selectRange` directly. */
+		const sceneUnresolvedCommentRows = unresolvedCommentRows(sceneDraft, scriptNotes.comments);
+		const sceneUndecidedAltRows = undecidedAltRows(sceneDraft, scriptNotes.altText);
+		const jumpToSceneAnnotation = (span: AnnotationSpan) => {
+			setPanel(null);
+			if (sceneMode === 'write') {
+				sceneScriptEditorRef.current?.selectRange(span.contentFrom, span.contentTo);
+			} else {
+				pendingSceneSelectRangeRef.current = { from: span.contentFrom, to: span.contentTo };
+				switchSceneMode('write');
+			}
+		};
+		/** Same as the Act panel's `clickActTab` (switch first,
+		 *  scroll on the next frame — see its comment for why). */
+		const clickSceneTab = (next: SceneTab) => {
+			switchSceneMode(next);
+			window.requestAnimationFrame(() => {
+				sceneScriptTabsRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+			});
+		};
+		/** Goes to a line of the SCRIPT (what the contents are numbered by). */
+		const goToSceneLine = (line: number) => {
+			const excerptLine = line - (sceneNavScene?.line ?? 0);
+			if (sceneMode === 'pages') {
+				scrollToPrinted(sceneScriptPagesRef.current, sceneBodyPages, excerptLine);
+				return;
+			}
+			const before = sceneDraft.split('\n').slice(0, Math.max(0, excerptLine - sceneBodyLineOffset));
+			const offset = before.reduce((sum, l) => sum + l.length + 1, 0);
+			sceneScriptEditorRef.current?.selectRange(offset, offset);
+		};
+		const scenePanel = (
+			<WriterPanel
+				open={panel}
+				onClose={() => setPanel(null)}
+				comments={sceneUnresolvedCommentRows}
+				alternatives={sceneUndecidedAltRows}
+				onJump={jumpToSceneAnnotation}
+			>
+				{sceneNavTree?.items.map((item) => renderNavTreeItem(item, 1, goToSceneLine))}
+			</WriterPanel>
+		);
+		return (
+			<>
+				<div className="loom-writer-tabs" ref={sceneScriptTabsRef}>
+					<WriterTabs
+						value={sceneMode}
+						tabs={sceneHasOutline ? SCENE_TABS : BEAT_TABS}
+						onPick={clickSceneTab}
+						lit={tutLit('beatWrite') === ''}
+					/>
+					{sceneMode === 'outline' ? null : (
+						<>
+							<WriterPanelToggles open={panel} onToggle={setPanel} nav={(sceneNavTree?.items.length ?? 0) > 0} />
+							<SearchNav
+								placeholder={t('view.entity.script.searchThisScene')}
+								query={sceneScriptQuery}
+								onQuery={(q) => {
+									setSceneScriptQuery(q);
+									setSceneScriptMatchIndex(0);
+								}}
+								onEnter={(e) => {
+									e.preventDefault();
+									gotoSceneMatch(e.shiftKey ? sceneScriptMatchIndex - 1 : sceneScriptMatchIndex + 1);
+								}}
+								matchCount={sceneMatches.length}
+								onPrev={() => gotoSceneMatch(sceneScriptMatchIndex - 1)}
+								onNext={() => gotoSceneMatch(sceneScriptMatchIndex + 1)}
+							/>
+							<MatchStat query={sceneScriptQuery} count={sceneMatches.length} index={sceneScriptMatchIndex} />
+						</>
+					)}
+				</div>
+				{tutCue('beatWrite', t('tutorial.sceneWrite'))}
+				{sceneMode === 'write' ? (
+					<div className="loom-scene-script" ref={sceneScriptEditorWrapRef} data-tutorial-target={tutLit('beatWrite')}>
+						{scenePanel}
+						<FountainField
+							ref={sceneScriptEditorRef}
+							value={sceneDraft}
+							placeholder={t('view.entity.script.writeScene')}
+							onChange={(value, urgent) => {
+								if (!project || !record) return;
+								writeSceneScript(record.sceneId, project, value, urgent);
+							}}
+							onBlur={() => {
+								// Scroll-position memory — see the identical comment
+								// on the Act page's own Script section above.
+								const top = sceneScriptEditorRef.current?.getTopLine();
+								if (top !== undefined) {
+									window.localStorage.setItem(`loom-scene-script-line:${record.path}`, String(top));
 								}
-								const ordered = entries
-									.slice()
-									.sort((a, b) => bySeq(a.owner, b.owner));
-								const owners = ordered.map((e) => e.owner);
+								// The buffer already has every keystroke (`onChange`
+								// above writes synchronously) — blur just flushes it
+								// to disk right away rather than waiting out the
+								// idle debounce, a no-op if nothing's pending.
+								if (!project) return;
+								scheduleFlush(plugin, project);
+							}}
+							characters={cueNames}
+							entityOptions={entityOptions}
+							ambientSuggestDismissMs={plugin.settings.ambientLinkSuggestDismissMs}
+							onOpenCharacter={(name) => {
+								if (!project) return;
+								const match = plugin.indexer.byName('character', project.root).get(name.trim().toLowerCase());
+								if (match) view.openEntity(match.path);
+							}}
+							onOpenLocation={() => {
+								if (initialSceneLocation) view.openEntity(initialSceneLocation.path);
+							}}
+							onOpenAct={() => {
+								if (sceneActRecord) view.openEntity(sceneActRecord.path);
+							}}
+							onOpenEntity={(path) => view.openEntity(path)}
+							comments={scriptNotes.comments}
+							altText={scriptNotes.altText}
+							onCreateComment={(id, text) =>
+								handleCreateComment(sceneScriptEditorWrapRef, sceneScriptPagesRef, id, text)
+							}
+							onCreateAlt={handleCreateAlt}
+							onOpenComment={handleOpenComment}
+							onCycleAlt={handleCycleAlt}
+							onOpenAltMenu={handleOpenAltMenu}
+							highlightedAnnotationId={highlightedAnnotationId}
+							onGeometryChange={() => setSceneScriptGeometryVersion((v) => v + 1)}
+							onCreateBranch={handleCreateBranchDraft}
+							onPasteBranchGroup={handlePasteBranchGroupInScene}
+							branchClipboardAvailable={getBranchClipboard() !== null}
+							onCutBranchGroup={handleCutBranchGroupInScene}
+							onCopyBranchGroup={handleCopyBranchGroupInScene}
+							embeddedBranchCards
+							escapeOverflowForTooltips
+							onRenameBranchTitle={handleRenameBranchTitle}
+							onSetBranchCombo={handleSetBranchCombo}
+							onSetBranchRaw={handleSetBranchRaw}
+							onDeleteBranch={handleDeleteBranchInScene}
+							onAddBranch={(groupId) => void handleAddBranch(groupId)}
+							pendingTitleFocusId={pendingBranchTitleFocusId}
+							onTitleFocusConsumed={() => setPendingBranchTitleFocusId(null)}
+						/>
+						<BranchOverlay
+							app={plugin.app}
+							fieldRef={sceneScriptEditorRef}
+							wrapRef={sceneScriptEditorWrapRef}
+							text={sceneDraft}
+							geometryVersion={sceneScriptGeometryVersion}
+							drafts={branchDrafts}
+							onDraftField={handleBranchDraftField}
+							onDismissDraft={handleDismissBranchDraft}
+							onCreateDraft={handleCommitBranchDraft}
+						/>
+					</div>
+				) : sceneMode === 'pages' ? (
+					<div className="loom-screenplay loom-scene-pages" ref={sceneScriptPagesRef}>
+						{scenePanel}
+						<PagesPreviewBody
+							pages={sceneBodyPages}
+							startPageNumber={null}
+							query={sceneScriptQuery}
+							rawText={sceneExcerpt}
+							comments={scriptNotes.comments}
+							altText={scriptNotes.altText}
+							onOpenComment={handleOpenComment}
+							onCycleAlt={handleCycleAlt}
+							onOpenAltMenu={handleOpenAltMenu}
+							highlightedAnnotationId={highlightedAnnotationId}
+						/>
+					</div>
+				) : (
+					<div className="loom-writer-outline">
+						{sceneOutlineTree?.items.map(sceneOutlineLine)}
+					</div>
+				)}
+			</>
+		);
+	};
+
+	// --- GM event: its status, and what has to be true for it to happen --------
+	const isPlannedEvent = isEvent && kindFeatures.eventPlanning;
+	const eventStatusField = isPlannedEvent ? (
+		<Field label={t('view.entity.event.statusLabel')} lit={tutLit('eventStatus')}>
+			{record.eventKind === 'locked' ? (
+				<>
+					<div className="loom-chips">
+						<Tag icon="lock" label={eventStatusLabel('locked')} />
+					</div>
+					{record.eventLockReasons.length > 0 ? (
+						<ul className="loom-lock-reasons">
+							{record.eventLockReasons.map((reason, i) => (
+								<li key={i}>{lockReasonLabel(reason)}</li>
+							))}
+						</ul>
+					) : null}
+				</>
+			) : (
+				<Tabs
+					label={t('view.entity.event.statusLabel')}
+					value={record.eventKind === '' ? 'planned' : record.eventKind}
+					options={(['planned', 'happened', 'lore'] as const).map((id) => ({ id, label: eventStatusLabel(id) }))}
+					onPick={setEventStatus}
+				/>
+			)}
+			<div className="loom-chips">
+				<Toggle
+					label={t('view.entity.event.improvisedLabel')}
+					on={record.improvised}
+					onClick={() => setImprovised(!record.improvised)}
+				/>
+				<InfoIcon text={t('view.entity.event.improvisedTooltip')} />
+			</div>
+			{tutCue('eventStatus', t('tutorial.eventStatus'))}
+		</Field>
+	) : null;
+
+	const eventDecisionPointField =
+		isPlannedEvent && record.eventKind !== 'lore' ? (
+			<Field
+				label={t('view.entity.event.decisionPointLabel')}
+				info={t('view.entity.event.decisionPointInfo')}
+				lit={tutLit('eventDecisionPoint')}
+			>
+				{anchorPicker(
+					currentDecisionPoint,
+					setEventDecisionPoint,
+					() => setEventDecisionPoint(null),
+					t('view.entity.event.pickDecisionPointPlaceholder'),
+					byName(decisionPoints),
+					'decisionPoint',
+					t('view.entity.event.clearDecisionPoint')
+				)}
+				{tutCue('eventDecisionPoint', t('tutorial.eventDecisionPoint'))}
+			</Field>
+		) : null;
+
+	/** Rewrites one condition; null drops it, and its box once that's empty. */
+	const editCondition = (gi: number, ci: number, to: (c: SpecialCondition) => SpecialCondition | null) =>
+		commitSpecialConditions(
+			specialConditions
+				.map((g, i) => (i !== gi ? g : { conditions: g.conditions.flatMap((c, j) => (j !== ci ? c : (to(c) ?? []))) }))
+				.filter((g) => g.conditions.length > 0)
+		);
+	const eventConditionsField =
+		isPlannedEvent && record.eventKind !== 'lore' ? (
+			<Field
+				label={t('view.entity.event.specialConditionsLabel')}
+				info={t('view.entity.event.specialConditionsInfo')}
+				lit={tutLit('eventConditions')}
+			>
+				{specialConditions.map((group, gi) => (
+					<Fragment key={gi}>
+						{gi > 0 ? <div className="loom-cond-or">{t('view.entity.event.orDivider')}</div> : null}
+						<div className="loom-cond-box">
+							{group.conditions.map((cond, ci) => {
+								const target = cond.target !== '' ? plugin.indexer.resolve(cond.target, record.path) : null;
+								const picker = conditionPickerFor(cond.type);
+								const drop = () => editCondition(gi, ci, () => null);
 								return (
-									<div
-										key={et}
-										className={
-											seqDrag?.group === et ? 'loom-hub-section loom-subloc-dragging' : 'loom-hub-section'
-										}
-									>
-										{showGroupLabel ? <span className="loom-rel-group-label">{entityPlural(et)}</span> : null}
-										{ordered.map((en, i) =>
-											hubEntryRow(
-												en,
-												seqGrip(et, i, owners),
-												seqRowStyle(et, i),
-												seqDrag?.group === et && seqDrag.from === i,
-												i
-											)
+									<div key={ci} className="loom-cond-row">
+										<span className="loom-none">{conditionTypeLabel(cond.type)}</span>
+										{anchorPicker(
+											target,
+											(link) => editCondition(gi, ci, (c) => ({ ...c, target: link })),
+											drop,
+											picker.placeholder,
+											byName(picker.list),
+											conditionTargetType(cond.type),
+											t('view.entity.event.removeCondition')
+										)}
+										{target ? null : (
+											<IconButton icon="x" label={t('view.entity.event.removeCondition')} onClick={drop} />
 										)}
 									</div>
 								);
 							})}
-							{/* Mirrors the top button once it's scrolled out of view — added
-							    so recording events live doesn't mean scrolling back up for
-							    every one; hidden while the top button is still visible so
-							    the two are never both on screen at once. */}
-							{hubEntries.length > 0 && !topAddEventBtnVisible ? (
-								<div className="loom-hub-add-row">{addEventBtn()}</div>
-							) : null}
-						</div>
-					);
-				})()
-			) : null}
-
-
-			{allTags.length > 0 ? (
-				<div className="loom-field">
-					<span className="loom-field-label">{t('view.entity.common.tags')}</span>
-					<div className="loom-tag-row">
-						{allTags.map((tag) => (
-							<button
-								key={tag}
-								className={record.loomTags.includes(tag) ? 'loom-chip loom-chip-on' : 'loom-chip'}
-								onClick={() => toggleTag(tag)}
-							>
-								{record.type === 'quest' ? t(`settings.entities.questTagNames.${tag}` as LocaleKey) : tag}
-							</button>
-						))}
-					</div>
-				</div>
-			) : null}
-
-			{isQuest ? (
-				(() => {
-					const rows = objectives.map((o, idx) => ({ o, idx }));
-					const active = rows.filter((r) => r.o.finishedOn === '');
-					const resolved = rows.filter((r) => r.o.finishedOn !== '');
-					const activeDrafts = active.map((r) => r.o);
-					const resolvedDrafts = resolved.map((r) => r.o);
-					const commitSet = (idx: number, patch: Partial<ObjectiveDraft>) =>
-						commitObjectives(objectives.map((o, j) => (j === idx ? { ...o, ...patch } : o)));
-					const del = (idx: number) => commitObjectives(objectives.filter((_, j) => j !== idx));
-					const objectiveRow = (
-						idx: number,
-						grip: ReactNode,
-						style: CSSProperties | undefined,
-						dragging: boolean
-					) => {
-						const o = objectives[idx];
-						const finished =
-							o.finishedOn !== '' ? plugin.indexer.resolve(o.finishedOn, record.path) : null;
-						return (
-							<div
-								key={idx}
-								data-obj-row=""
-								className={dragging ? 'loom-obj-row loom-obj-row-dragging' : 'loom-obj-row'}
-								style={style}
-							>
-								{grip}
-								<div className="loom-obj-name">
-									<HubNoteText
-										app={plugin.app}
-										initial={o.name}
-										names={linkNames} linkLabels={linkLabels} ambientSuggestDismissMs={plugin.settings.ambientLinkSuggestDismissMs} ambientExcludeTarget={record ? linkTargetOf(record) : undefined}
-										onOpenLink={openLinkTarget}
-										onCreateEntity={createLinkEntity}
-										onCommit={(v) => commitSet(idx, { name: v })}
-									/>
-								</div>
-								<div className="loom-obj-finished">
-									{anchorPicker(
-										finished && roleOf(finished.type) === questAnchorRole ? finished : null,
-										(name) => commitSet(idx, { finishedOn: name }),
-										() => commitSet(idx, { finishedOn: '' }),
-										// "in" a scene, "on" a session (a date).
-										isWriterProject ? t('view.entity.quests.finishedIn') : t('view.entity.quests.finishedOn'),
-										questAnchorsSorted,
-										questAnchorType
-									)}
-								</div>
-								<button
-									className="loom-nav-btn loom-obj-remove"
-									aria-label={t('view.entity.quests.removeObjective')}
-									onClick={() => del(idx)}
-								>
-									✕
-								</button>
-							</div>
-						);
-					};
-					return (
-						<div className="loom-field loom-field-sep">
-							<span className="loom-field-label">{t('view.entity.quests.objectives')}</span>
-							<div className="loom-hub-add-row">
-								<button
-									className="loom-rel-add"
-									onClick={() => setObjectives([...objectives, { name: '', finishedOn: '' }])}
-								>
-									+ {t('view.entity.quests.addObjective')}
-								</button>
-							</div>
-							<div className="loom-obj-section">
-								<span className="loom-rel-group-label">
-									{t('view.list.active')}<span className="loom-section-count">{active.length}</span>
-								</span>
-								<div className={objDrag ? 'loom-obj-list loom-subloc-dragging' : 'loom-obj-list'}>
-									{active.map((r, i) =>
-										objectiveRow(
-											r.idx,
-											objGrip(i, activeDrafts, resolvedDrafts),
-											objRowStyle(i),
-											objDrag?.from === i
+							<AddButton
+								label={t('view.entity.event.addConditionAction')}
+								onClick={(e) =>
+									openConditionTypeMenu(e.currentTarget, (type) =>
+										commitSpecialConditions(
+											specialConditions.map((g, i) =>
+												i !== gi ? g : { conditions: [...g.conditions, { type, target: '' }] }
+											)
 										)
-									)}
-								</div>
-							</div>
-							{resolved.length > 0 ? (
-								<div className="loom-obj-section">
-									<span className="loom-rel-group-label">
-										{t('view.entity.quests.resolvedHeading')}<span className="loom-section-count">{resolved.length}</span>
-									</span>
-									<div className="loom-obj-list">
-										{resolved.map((r) => objectiveRow(r.idx, null, undefined, false))}
-									</div>
-								</div>
-							) : null}
-						</div>
-					);
-				})()
-			) : null}
-
-			{record.type === 'faction' ? (
-				<div className="loom-field">
-					<span className="loom-field-label">{t('view.entity.faction.members')}</span>
-					<SearchableSelect
-						placeholder={t('view.list.addMember') + '…'}
-						options={[
-							...groupOption(
-								groupPcs.filter((c) => !memberRecords.some((m) => m.path === c.path)).length,
-								null
-							),
-							...projectCharacters
-								.filter((c) => !memberRecords.some((m) => m.path === c.path))
-								.sort((a, b) => a.name.localeCompare(b.name))
-								.map((c) => ({ value: linkTargetOf(c), label: c.name })),
-						]}
-						onPick={(name) => {
-							const adds =
-								name === PC_GROUP_VALUE
-									? groupPcs
-											.filter((c) => !memberRecords.some((m) => m.path === c.path))
-											.map(linkTargetOf)
-									: [name];
-							editMembersOf(record, (arr) => [...arr, ...adds.map((n) => `[[${n}]]`)]);
-						}}
-						action={
-							createAction(plugin, 'character', project, {
-								onCreated: (created) =>
-									editMembersOf(record, (arr) => [...arr, `[[${created.basename}]]`]),
-							})
-						}
-					/>
-					{factionMemberRows.map((m) => (
-						<div key={m.character.path + ':' + m.role} className="loom-rel-row loom-member-row">
-							<EntityChip plugin={plugin} record={m.character} onOpen={() => view.openEntity(m.character.path)} />
-							<span className="loom-member-sep">{t('project.createEntity.isLabel')}</span>
-							<input
-								type="text"
-								className="loom-rel-type"
-								placeholder={t('project.createEntity.memberPlaceholder')}
-								defaultValue={m.role}
-								onBlur={(e) => {
-									if (e.target.value.trim() !== m.role)
-										setMembershipField(record, m.character, { role: e.target.value });
-								}}
-							/>
-							<span className="loom-member-sep">{t('project.createEntity.atLabel')}</span>
-							{memberLocationCell(record, m.character, m.location)}
-							<button
-								className="loom-nav-btn"
-								aria-label={t('view.entity.faction.removeMember')}
-								onClick={() =>
-									new ConfirmModal(
-										plugin.app,
-										t('view.entity.faction.removeMembershipTitle'),
-										t('view.entity.faction.removeMembershipDetail', { name: m.character.name, faction: record.name }),
-										() => removeMemberEntry(record, m.character),
-										t('common.remove')
-									).open()
-								}
-							>
-								✕
-							</button>
-						</div>
-					))}
-				</div>
-			) : null}
-
-			{record.type === 'character' ? (
-				<div className="loom-field loom-field-sep">
-					<span className="loom-field-label">{membershipRows.length > 1 ? entityPlural('faction') : entityLabel('faction')}</span>
-					{factionDraft ? (
-						<div className="loom-rel-row loom-member-row">
-							<SearchableSelect
-								placeholder={t('view.list.pickFaction')}
-								options={projectFactions
-									.filter((f) => !membershipRows.some((m) => m.faction.path === f.path))
-									.sort((a, b) => a.name.localeCompare(b.name))
-									.map((f) => ({ value: linkTargetOf(f), label: f.name }))}
-								onPick={(name) => {
-									// Option values are link targets (file basenames), not names.
-									const faction = projectFactions.find((f) => linkTargetOf(f) === name);
-									if (faction) editMembersOf(faction, (arr) => [...arr, `[[${linkTargetOf(record)}]]`]);
-									setFactionDraft(false);
-								}}
-								action={
-									createAction(plugin, 'faction', project, {
-										onCreated: (created) => {
-											// A fresh faction's `EntityRecord` isn't indexed yet the
-											// instant `onCreated` fires — `editFmList` only needs the
-											// file's own PATH, so it writes straight through the
-											// `TFile` without waiting on the index at all.
-											editFmList(created.path, FM.members, (arr) => [...arr, `[[${linkTargetOf(record)}]]`]);
-											setFactionDraft(false);
-										},
-									})
+									)
 								}
 							/>
-							<button
-								className="loom-nav-btn"
-								aria-label={t('view.entity.faction.cancelAddingFaction')}
-								onClick={() => setFactionDraft(false)}
-							>
-								✕
-							</button>
 						</div>
-					) : (
-						<button className="loom-rel-add loom-faction-add" onClick={() => setFactionDraft(true)}>
-							+ {t('view.list.addFaction')}
-						</button>
-					)}
-					{membershipRows.map((m) => (
-						<div key={m.faction.path + ':' + m.role} className="loom-rel-row loom-member-row">
-							<input
-								type="text"
-								className="loom-rel-type"
-								placeholder={t('project.createEntity.memberPlaceholder')}
-								defaultValue={m.role}
-								onBlur={(e) => {
-									if (e.target.value.trim() !== m.role)
-										setMembershipField(m.faction, record, { role: e.target.value });
-								}}
-							/>
-							<span className="loom-member-sep">{t('project.createEntity.ofLabel')}</span>
-							<EntityChip
-								plugin={plugin}
-								record={m.faction}
-								onOpen={() => view.openEntity(m.faction.path)}
-							/>
-							<span className="loom-member-sep">{t('project.createEntity.atLabel')}</span>
-							{memberLocationCell(m.faction, record, m.location)}
-							<button
-								className="loom-nav-btn"
-								aria-label={t('view.entity.faction.removeMembership')}
-								onClick={() =>
-									new ConfirmModal(
-										plugin.app,
-										t('view.entity.faction.removeMembershipTitle'),
-										t('view.entity.faction.removeMembershipDetail', { name: record.name, faction: m.faction.name }),
-										() => removeMemberEntry(m.faction, record),
-										t('common.remove')
-									).open()
-								}
-							>
-								✕
-							</button>
-						</div>
-					))}
-				</div>
-			) : null}
-
-			{/* Character: Items sit directly under the Faction(s) section. */}
-			{record.type === 'character' ? itemsSection : null}
-
-			{/* Anchors (Session, Act) render this up under attendance instead. */}
-			{!isSession ? (
-<div className="loom-field loom-field-body" data-tutorial-target={tutLit('locationNotes')}>
-				<span className="loom-field-label">{t('project.notes')}</span>
-				<MarkdownField
-					app={plugin.app}
-					value={body ?? ''}
-					names={linkNames} linkLabels={linkLabels} ambientSuggestDismissMs={plugin.settings.ambientLinkSuggestDismissMs} ambientExcludeTarget={record ? linkTargetOf(record) : undefined}
-					onOpenLink={openLinkTarget}
-					onCreateEntity={createLinkEntity}
-					placeholder={t('view.entity.common.notesPlaceholder')}
-					onChange={(v) => {
-						setBody(v);
-						saveBody(v);
-					}}
+					</Fragment>
+				))}
+				<AddButton
+					label={
+						specialConditions.length === 0
+							? t('view.entity.event.addConditionAction')
+							: t('view.entity.event.addAlternativeSetAction')
+					}
+					onClick={(e) =>
+						openConditionTypeMenu(e.currentTarget, (type) =>
+							commitSpecialConditions([...specialConditions, { conditions: [{ type, target: '' }] }])
+						)
+					}
 				/>
-				{/* A character's copy of an item keeps the original's Notes
-				    to hand, folded away under its own. */}
-				{isItemCopy && copyOriginal && copyOriginal.notes !== '' ? (
-					<details className="loom-orig-desc">
-						<summary>{t('view.entity.items.originalNotes')}</summary>
-						<MarkdownField
-							app={plugin.app}
-							value={copyOriginal.notes}
-							names={linkNames} linkLabels={linkLabels}
-							onOpenLink={openLinkTarget}
-							onChange={() => undefined}
-							readOnly
-						/>
-					</details>
-				) : null}
-			</div>
-			) : null}
-			{tutCue('locationNotes', t('tutorial.locationNotes'))}
+				{tutCue('eventConditions', t('tutorial.eventConditions'))}
+			</Field>
+		) : null;
 
-			{/* Event planning (GM projects only): status pill, Improvised tick,
-			    Decision Point field, and Special Conditions builder, laid out
-			    two columns wide — status/decision-point on the left, conditions
-			    on the right, since a GM page has the width to spare here and
-			    conditions can otherwise run long. Sits above Session notes (the
-			    isBeat branch right below) since a GM reads planning state before
-			    anything narrative. */}
-			{isEvent && kindFeatures.eventPlanning ? (
-				<div className="loom-field loom-field-sep">
-					<div className="loom-event-planning-row">
-						<div className="loom-event-planning-col" data-tutorial-target={tutLit('eventStatus')}>
-							<span className="loom-field-label">{t('view.entity.event.statusLabel')}</span>
-							{tutCue('eventStatus', t('tutorial.eventStatus'))}
-							{record.eventKind === 'locked' ? (
-								<div className="loom-event-status-locked">
-									<span className="loom-chip loom-chip-locked">{eventStatusLabel('locked')}</span>
-									{record.eventLockReasons.length > 0 ? (
-										<ul className="loom-event-lock-reasons">
-											{record.eventLockReasons.map((reason, i) => (
-												<li key={i}>{lockReasonLabel(reason)}</li>
-											))}
-										</ul>
-									) : null}
-								</div>
-							) : (
-								<div className="loom-seg">
-									{(['planned', 'happened', 'lore'] as const).map((k) => (
-										<button
-											key={k}
-											className={
-												record.eventKind === k || (record.eventKind === '' && k === 'planned')
-													? 'loom-seg-btn loom-seg-on'
-													: 'loom-seg-btn'
-											}
-											onClick={() => setEventStatus(k)}
-										>
-											{eventStatusLabel(k)}
-										</button>
-									))}
-								</div>
-							)}
-							<div className="loom-check-with-info">
-								<label className="loom-check">
-									<input
-										type="checkbox"
-										checked={record.improvised}
-										onChange={(e) => setImprovised(e.target.checked)}
-									/>
-									{t('view.entity.event.improvisedLabel')}
-								</label>
-								<InfoIcon text={t('view.entity.event.improvisedTooltip')} />
-							</div>
-							{record.eventKind !== 'lore' ? (
-								<div className="loom-event-planning-sub" data-tutorial-target={tutLit('eventDecisionPoint')}>
-									<span className="loom-field-label">{t('view.entity.event.decisionPointLabel')}</span>
-									{tutCue('eventDecisionPoint', t('tutorial.eventDecisionPoint'))}
-									<div className="loom-region-pick">
-										{currentDecisionPoint ? (
-											<EntityChip
-												plugin={plugin}
-												record={currentDecisionPoint}
-												onOpen={() => view.openEntity(currentDecisionPoint.path)}
-												onRemove={() => setEventDecisionPoint(null)}
-												removeLabel={t('view.entity.event.clearDecisionPoint')}
-											/>
-										) : (
-											<SearchableSelect
-												placeholder={t('view.entity.event.pickDecisionPointPlaceholder')}
-												options={decisionPoints
-													.map((r) => ({ value: linkTargetOf(r), label: r.name }))
-													.sort((a, b) => a.label.localeCompare(b.label))}
-												action={
-													createAction(plugin, 'decisionPoint', project, {
-														onCreated: (created) => setEventDecisionPoint(created.basename),
-													})
-												}
-												onPick={(target) => setEventDecisionPoint(target)}
-											/>
-										)}
-									</div>
-								</div>
-							) : null}
-						</div>
-						{record.eventKind !== 'lore' ? (
-							<div className="loom-event-planning-col" data-tutorial-target={tutLit('eventConditions')}>
-								<span className="loom-field-label">{t('view.entity.event.specialConditionsLabel')}</span>
-								{tutCue('eventConditions', t('tutorial.eventConditions'))}
-								{specialConditions.map((group, gi) => (
-									<div key={gi}>
-										{gi > 0 ? <div className="loom-cond-or-divider">{t('view.entity.event.orDivider')}</div> : null}
-										<div className="loom-cond-box">
-											{group.conditions.map((cond, ci) => {
-												const picker = conditionPickerFor(cond.type);
-												const targetRec =
-													cond.target !== '' ? plugin.indexer.resolve(cond.target, record.path) : null;
-												return (
-													<div key={ci} className="loom-cond-row">
-														<span className="loom-cond-type">{conditionTypeLabel(cond.type)}</span>
-														{targetRec ? (
-															<EntityChip
-																plugin={plugin}
-																record={targetRec}
-																onOpen={() => view.openEntity(targetRec.path)}
-																onRemove={() => {
-																	const next = specialConditions
-																		.map((g, i) =>
-																			i !== gi ? g : { conditions: g.conditions.filter((_, j) => j !== ci) }
-																		)
-																		.filter((g) => g.conditions.length > 0);
-																	commitSpecialConditions(next);
-																}}
-																removeLabel={t('view.entity.event.removeCondition')}
-															/>
-														) : (
-															<>
-																<SearchableSelect
-																	key={`${gi}:${ci}:${cond.target}`}
-																	placeholder={picker.placeholder}
-																options={picker.list
-																	.map((r) => ({ value: linkTargetOf(r), label: r.name }))
-																	.sort((a, b) => a.label.localeCompare(b.label))}
-																action={createAction(plugin, conditionTargetType(cond.type), project, {
-																	onCreated: (created) => {
-																		const next = specialConditions.map((g, i) =>
-																			i !== gi
-																				? g
-																				: {
-																						conditions: g.conditions.map((c, j) =>
-																							j !== ci ? c : { ...c, target: created.basename }
-																						),
-																					}
-																		);
-																		commitSpecialConditions(next);
-																	},
-																})}
-																onPick={(target) => {
-																	const next = specialConditions.map((g, i) =>
-																		i !== gi
-																			? g
-																			: {
-																					conditions: g.conditions.map((c, j) =>
-																						j !== ci ? c : { ...c, target }
-																					),
-																				}
-																	);
-																	commitSpecialConditions(next);
-																}}
-															/>
-															{/* No target picked yet — nothing to attach the EntityChip's
-															    own remove ✕ to, so this row still needs a standalone
-															    one to drop the row outright. */}
-															<button
-																className="loom-rel-filter"
-																aria-label={t('view.entity.event.removeCondition')}
-																onClick={() => {
-																	const next = specialConditions
-																		.map((g, i) =>
-																			i !== gi ? g : { conditions: g.conditions.filter((_, j) => j !== ci) }
-																		)
-																		.filter((g) => g.conditions.length > 0);
-																	commitSpecialConditions(next);
-																}}
-															>
-																<Icon name="x" />
-															</button>
-														</>
-													)}
-												</div>
-											);
-										})}
-											<button
-												className="loom-hub-add-row"
-												onClick={(e) =>
-													openConditionTypeMenu(e, (type) => {
-														const next = specialConditions.map((g, i) =>
-															i !== gi ? g : { conditions: [...g.conditions, { type, target: '' }] }
-														);
-														commitSpecialConditions(next);
-													})
-												}
-											>
-												{t('view.entity.event.addConditionAction')}
-											</button>
-										</div>
-									</div>
-								))}
-								<button
-									className="loom-hub-add-row"
-									onClick={(e) =>
-										openConditionTypeMenu(e, (type) =>
-											commitSpecialConditions([...specialConditions, { conditions: [{ type, target: '' }] }])
-										)
-									}
-								>
-									{specialConditions.length === 0
-										? t('view.entity.event.addConditionAction')
-										: t('view.entity.event.addAlternativeSetAction')}
-								</button>
-							</div>
-						) : null}
-					</div>
+	// --- Writer: a scene's or chapter's act, and who and what is in it ---------
+	const beatAct = record.type === 'scene' ? sceneActRecord : chapterActRecord;
+	/** Where the scene would land in the act picked for it. */
+	const movePlacement = () => {
+		if (!moveTargetAct || !project) return null;
+		const siblings = plugin.indexer
+			.membersOfAct(moveTargetAct, 'scene')
+			.filter((sc) => sc.path !== record.path)
+			.sort(bySeq);
+		const placeAt = Math.max(0, Math.min(siblings.length, movePlaceAt));
+		const display = [...siblings.slice(0, placeAt), record, ...siblings.slice(placeAt)];
+		const close = () => {
+			setMoveTargetAct(null);
+			setMovePlaceAt(0);
+		};
+		return (
+			<div className="loom-card">
+				<div className="loom-none">
+					{siblings.length === 0
+						? t('view.entity.scene.actHasNoScenesYet', { name: moveTargetAct.name })
+						: t('view.entity.scene.dragIntoPositionHint', { name: moveTargetAct.name })}
 				</div>
-			) : null}
-
-			{record.type === 'scene' && scriptMode ? (
-				<>
-					{/* Mandatory, and re-assignable. Moving is two steps, since a
-					    single dropdown pick can't say WHERE in the target act
-					    the scene should land: (1) pick the act, (2) drag the
-					    scene into position among that act's existing scenes.
-					    Either step physically moves the writing in the script, so
-					    the note's act link and the script can never drift
-					    apart — an act link edited any other way would just be
-					    undone by the next sync. Cast sits alongside it as a
-					    read-only side column — it's `loomSceneCast`, derived from
-					    the script's own character cues, never edited here. */}
-					<div className="loom-field loom-field-sep">
-					<div
-						className={noEntities(sceneEntityGroups) ? 'loom-scene-act-grid loom-scene-act-grid-solo' : 'loom-scene-act-grid'}
+				{siblings.length > 0 ? (
+					<div className="loom-subloc-list">
+						{display.map((sc) => {
+							const isSelf = sc.path === record.path;
+							return (
+								<div key={sc.path} className="loom-move-row" data-seq-row="">
+									{isSelf ? (
+										<Grip onMove={(_, to) => setMovePlaceAt(to)} />
+									) : (
+										<span className="loom-grip-static" aria-hidden="true" />
+									)}
+									<Truncated className={isSelf ? 'loom-move-self' : 'loom-move-name'} text={sc.name} />
+								</div>
+							);
+						})}
+					</div>
+				) : null}
+				<div className="loom-chips">
+					{/* Nothing moves in the script before this: a drop that
+					    fired at once would leave no chance to readjust. */}
+					<button
+						className="mod-cta"
+						onClick={() =>
+							void mutateScriptBufferAndFlush(plugin, project, (raw) =>
+								moveSceneToSection(raw, record.sceneId, moveTargetAct.actId, siblings[placeAt]?.sceneId)
+							).then(close)
+						}
 					>
-					<div className="loom-scene-act-left">
-						<span className="loom-field-label">{entityLabel(anchorType)}</span>
-						<div className="loom-tag-row">
-							{sceneActRecord ? (
-								<EntityChip
-									plugin={plugin}
-									record={sceneActRecord}
-									onOpen={() => view.openEntity(sceneActRecord.path)}
-								/>
-							) : null}
-							{moveTargetAct ? null : (
-								<SearchableSelect
-									placeholder={
-										sceneActRecord
-											? t('view.entity.scene.moveToAnother', { anchor: anchorLabel })
-											: t('project.createEntity.pickAnchor', { anchor: anchorLabel })
-									}
-									options={plugin.indexer
-										.getAll(anchorType, record.project)
-										.filter((c) => c.path !== sceneActRecord?.path)
-										.sort(bySeq)
-										.map((c) => ({ value: c.path, label: c.name }))}
-									onPick={(path) => {
-										const target = plugin.indexer.get(path);
-										if (!target) return;
-										setMoveTargetAct(target);
-										setMovePlaceAt(0);
-									}}
-								/>
-							)}
-						</div>
-						{sceneActRecord || moveTargetAct ? null : (
-							<span className="loom-field-hint">
-								{t('view.entity.scene.everySceneBelongsHint')}
-							</span>
-						)}
-						{moveTargetAct && project
-							? (() => {
-									const siblings = plugin.indexer
-										.membersOfAct(moveTargetAct, 'scene')
-										.filter((sc) => sc.path !== record.path)
-										.sort(bySeq);
-									const placeAt = Math.max(0, Math.min(siblings.length, movePlaceAt));
-									// Dragging only updates `movePlaceAt` (a pending placement);
-									// nothing moves in the script until this commits it — a drop
-									// that fired instantly gave no chance to readjust.
-									const finishMove = () => {
-										void mutateScriptBufferAndFlush(plugin, project, (raw) =>
-											moveSceneToSection(raw, record.sceneId, moveTargetAct.actId, siblings[placeAt]?.sceneId)
-										).then(() => {
-											setMoveTargetAct(null);
-											setMovePlaceAt(0);
-										});
-									};
-									return (
-										<>
-											<div className="loom-field-hint">
-												{siblings.length === 0
-													? t('view.entity.scene.actHasNoScenesYet', { name: moveTargetAct.name })
-													: t('view.entity.scene.dragIntoPositionHint', { name: moveTargetAct.name })}
-											</div>
-											{siblings.length > 0 ? (
-												<div
-													className={
-														seqDrag?.group === 'scene-move'
-															? 'loom-subloc-list loom-subloc-dragging'
-															: 'loom-subloc-list'
-													}
-												>
-													{(() => {
-														const display = [
-															...siblings.slice(0, placeAt),
-															record,
-															...siblings.slice(placeAt),
-														];
-														return display.map((sc, i) => {
-															const grabbed = seqDrag?.group === 'scene-move' && seqDrag.from === i;
-															const isSelf = sc.path === record.path;
-															return (
-																<div
-																	key={sc.path}
-																	className={
-																		grabbed
-																			? 'loom-writer-outline-row loom-subloc-row-slide loom-subloc-row-dragging'
-																			: 'loom-writer-outline-row loom-subloc-row-slide'
-																	}
-																	style={seqRowStyle('scene-move', i)}
-																	data-seq-row=""
-																>
-																	{isSelf
-																		? seqGrip('scene-move', i, display, (reordered, moved) => {
-																				const idx = reordered.findIndex(
-																					(r) => r.path === moved.path
-																				);
-																				setMovePlaceAt(idx);
-																			})
-																		: <span className="loom-subloc-grip loom-subloc-grip-static" />}
-																	<span className="loom-writer-row-num">{i + 1}</span>
-																	<span className={isSelf ? 'loom-subloc-link loom-hub-name-static' : ''}>
-																		{sc.name}
-																	</span>
-																</div>
-															);
-														});
-													})()}
-												</div>
-											) : null}
-											<div className="loom-hub-add-row">
-												<button className="loom-rel-add" onClick={finishMove}>
-													{t('view.entity.scene.moveTheScene')}
-												</button>
-												<button
-													className="loom-rel-filter"
-													onClick={() => {
-														setMoveTargetAct(null);
-														setMovePlaceAt(0);
-													}}
-												>
-													{t('project.common.cancel')}
-												</button>
-											</div>
-										</>
+						{t('view.entity.scene.moveTheScene')}
+					</button>
+					<button onClick={close}>{t('project.common.cancel')}</button>
+				</div>
+			</div>
+		);
+	};
+	const beatActField =
+		isWriterProject && isBeat && project ? (
+			<Field label={entityLabel(anchorType)}>
+				<div className="loom-chips">
+					{beatAct ? (
+						<EntityChip plugin={plugin} record={beatAct} onOpen={() => view.openEntity(beatAct.path)} />
+					) : null}
+					{moveTargetAct ? null : (
+						<SearchableSelect
+							quiet
+							icon={beatAct ? 'arrow-right-left' : undefined}
+							placeholder={t(beatAct ? 'view.entity.scene.moveToAnother' : 'project.createEntity.pickAnchor', {
+								anchor: anchorLabel,
+							})}
+							options={plugin.indexer
+								.getAll(anchorType, project.root)
+								.filter((a) => a.path !== beatAct?.path && a.actId !== '')
+								.sort(bySeq)
+								.map((a) => ({ value: a.path, label: a.name }))}
+							onPick={(path) => {
+								const target = plugin.indexer.get(path);
+								if (!target) return;
+								// Moving it moves the writing itself, so its act and the
+								// text can't drift apart.
+								if (record.type === 'chapter') {
+									void editBookAndSync(plugin, project, (raw) =>
+										moveBookChapterToAct(raw, record.chapterId, target.actId)
 									);
-								})()
-							: null}
-					</div>
-					{entitiesColumn(t('view.entity.scene.entitiesInScene'), sceneEntityGroups)}
-					</div>
-					</div>
-					{/* A focused window onto this scene's stretch of the script. The
-					    heading (and the hidden id on it) stays owned by the script,
-					    so only the writing beneath it is editable here. Script/Pages
-					    preview + search mirror the main Script view exactly, scoped
-					    to just this scene's own excerpt. */}
-					<div className="loom-field loom-field-sep">
-						<span className="loom-field-label">{t('common.scriptLabel')}</span>
-						{sceneExcerpt !== null
-							? (() => {
-									const sceneAnnotationSpans = findAnnotationSpans(sceneExcerpt);
-									const sceneMatches = scriptSearchMatches(sceneDraft, sceneAnnotationSpans, scriptNotes, sceneScriptQuery);
-									const gotoSceneMatch = (index: number) => {
-										if (sceneMatches.length === 0) return;
-										const next = ((index % sceneMatches.length) + sceneMatches.length) % sceneMatches.length;
-										setSceneScriptMatchIndex(next);
-										const m = sceneMatches[next];
-										if (m.kind === 'text') {
-											setOpenComment(null);
-											setHighlightedAnnotationId(null);
-											if (sceneScriptMode === 'script') {
-												sceneScriptEditorRef.current?.selectRange(m.offset, m.offset + sceneScriptQuery.length);
-											} else {
-												// Pages mode has no offset-to-page mapping to scroll by (this
-												// excerpt isn't laid out against the whole document) — the
-												// `<mark>`s render in the same reading order as the TEXT
-												// matches, so the Nth text match is the Nth `<mark>` in the
-												// DOM (comment/alt matches interleaved before it don't
-												// render as a mark at all, so they're excluded from this
-												// count); wait a frame for the highlight to actually be in
-												// the DOM before finding it. Scrolled manually via scrollTop
-												// rather than the mark's own `scrollIntoView`, which scrolls
-												// EVERY scrollable ancestor needed to bring it into view —
-												// including the whole entity page behind this one small
-												// preview box, not just the box.
-												const textIndex = sceneMatches.slice(0, next).filter((x) => x.kind === 'text').length;
-												window.requestAnimationFrame(() => {
-													const container = sceneScriptPagesRef.current;
-													const mark = container?.querySelectorAll('mark')[textIndex];
-													if (!container || !mark) return;
-													scrollIntoContainer(container, mark, 'smooth', 'center');
-												});
-											}
-											return;
-										}
-										const span = sceneAnnotationSpans.find((s) => s.id === m.id);
-										if (!span) return;
-										setHighlightedAnnotationId(m.kind === 'altOption' ? m.id : null);
-										if (sceneScriptMode === 'script') {
-											sceneScriptEditorRef.current?.selectRange(span.contentFrom, span.contentFrom);
-											if (m.kind === 'comment') {
-												window.requestAnimationFrame(() => {
-													const icon = sceneScriptEditorWrapRef.current?.querySelector(
-														`[data-loom-annotation-id="${m.id}"]`
-													);
-													if (icon instanceof HTMLElement) handleOpenComment(m.id, icon.getBoundingClientRect());
-												});
-											}
-										} else {
-											window.requestAnimationFrame(() => {
-												const container = sceneScriptPagesRef.current;
-												const icon = container?.querySelector(`[data-loom-annotation-id="${m.id}"]`);
-												if (!container || !(icon instanceof HTMLElement)) return;
-												scrollIntoContainer(container, icon, 'smooth');
-												if (m.kind === 'comment') handleOpenComment(m.id, icon.getBoundingClientRect());
-											});
-										}
-									};
-									/** The page currently at the top of the Pages preview's
-									 *  viewport — read on demand from the DOM rather than kept
-									 *  as tracked state, since this scene preview (unlike the
-									 *  main Script view) has no page-number readout that would
-									 *  otherwise need that state anyway. Mirrors the main view's
-									 *  scroll-tracking logic exactly (top third of the container
-									 *  counts as "current"). */
-									const currentScenePage = (): number => {
-										const container = sceneScriptPagesRef.current;
-										if (!container) return 1;
-										const top = container.getBoundingClientRect().top;
-										const threshold = top + container.clientHeight / 3;
-										let current = 1;
-										for (const node of container.querySelectorAll<HTMLElement>('[data-page]')) {
-											if (node.getBoundingClientRect().top <= threshold) current = Number(node.dataset.page);
-										}
-										return current;
-									};
-									/** Same restore-your-place logic as the main Script view's
-									 *  `switchMode`, against this scene's own `sceneBodyPages`
-									 *  instead of the whole document's. Leaving Pages scrolls
-									 *  immediately ('instant' — no animated jump across the whole
-									 *  preview on every toggle, matching the main view's fix for
-									 *  the same issue); leaving Script stashes a line for the
-									 *  effect above to apply once `FountainField` remounts. */
-									/** Outline is a plain swap either direction, same reasoning
-									 *  as the Act panel's own `switchActMode`. */
-									const switchSceneMode = (next: 'script' | 'pages' | 'outline') => {
-										if (next === sceneScriptMode) return;
-										if (next === 'pages') {
-											const topLine =
-												sceneScriptMode === 'script' ? sceneScriptEditorRef.current?.getTopLine() : undefined;
-											setSceneScriptMode('pages');
-											if (topLine !== undefined) {
-												const target = scenePageOfLine(topLine);
-												window.requestAnimationFrame(() => {
-													const container = sceneScriptPagesRef.current;
-													const el = container?.querySelector(`[data-page="${target}"]`);
-													if (container && el instanceof HTMLElement) {
-														scrollIntoContainer(container, el, 'instant');
-													}
-												});
-											}
-										} else if (next === 'script' && sceneScriptMode === 'pages') {
-											pendingSceneScrollLineRef.current = sceneLineOfPage(currentScenePage());
-											setSceneScriptMode('script');
-										} else {
-											setSceneScriptMode(next);
-										}
-									};
-									/** Same reasoning as the Act panel's own copy of this —
-									 *  `findAnnotationSpans(sceneDraft)`, not `sceneExcerpt`, since
-									 *  `sceneDraft` (heading stripped) is the EXACT text
-									 *  `sceneScriptEditorRef`'s CM6 instance holds, so a span's
-									 *  offsets already line up with `selectRange` directly. */
-									const sceneUnresolvedCommentRows = unresolvedCommentRows(sceneDraft, scriptNotes.comments);
-									const sceneUndecidedAltRows = undecidedAltRows(sceneDraft, scriptNotes.altText);
-									const jumpToSceneAnnotation = (span: AnnotationSpan) => {
-										openSceneSidePanel(null);
-										if (sceneScriptMode === 'script') {
-											sceneScriptEditorRef.current?.selectRange(span.contentFrom, span.contentTo);
-										} else {
-											pendingSceneSelectRangeRef.current = { from: span.contentFrom, to: span.contentTo };
-											switchSceneMode('script');
-										}
-									};
-									const sceneCommentsAside = sceneCommentsPanelOpen ? (
-										<div className="loom-script-nav-sticky loom-script-nav-sticky-inset">
-											<CommentsBrowserPanel
-												rows={sceneUnresolvedCommentRows}
-												onJump={jumpToSceneAnnotation}
-												onClose={() => setSceneCommentsPanelOpen(false)}
-											/>
-										</div>
-									) : null;
-									const sceneAltAside = sceneAltPanelOpen ? (
-										<div className="loom-script-nav-sticky loom-script-nav-sticky-inset">
-											<AlternativesBrowserPanel
-												rows={sceneUndecidedAltRows}
-												onJump={jumpToSceneAnnotation}
-												onClose={() => setSceneAltPanelOpen(false)}
-											/>
-										</div>
-									) : null;
-									/** Same as the Act panel's `clickActTab` (switch first,
-									 *  scroll on the next frame — see its comment for why). */
-									const clickSceneTab = (next: 'script' | 'pages' | 'outline') => {
-										switchSceneMode(next);
-										window.requestAnimationFrame(() => {
-											sceneScriptTabsRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-										});
-									};
-									// The raw first line still carries the hidden `[[loom:<id>]]`
-									// marker — `parseSceneHeading` strips it and splits out the
-									// location so it can be a real link instead of leaking the
-									// marker as visible text.
-									const headingParts = parseSceneHeading(sceneExcerpt.split('\n')[0]);
-									// Lives INSIDE the editor box (its own left margin), not above
-									// it — the box is where the spare horizontal space actually is;
-									// stacked in the Script/Pages tabs above it, the toggle collided
-									// with the scene-heading caption right below. `position: sticky`
-									// keeps it pinned to the box's own top-left through the box's
-									// OWN internal scroll (`.loom-scene-script`'s `overflow-y: auto`),
-									// independent of the page's scroll — same zero-height-wrapper
-									// trick as the main Script view's panel, just scoped smaller.
-									const sceneNavPanel =
-										sceneNavTree && sceneNavTree.items.length > 0 ? (
-											<div className="loom-script-nav-sticky loom-script-nav-sticky-inset">
-												<button
-													className="loom-script-nav-toggle"
-													aria-label={sceneNavOpen ? t('view.entity.script.hideNavigation') : t('view.entity.script.showNavigation')}
-													onClick={() => openSceneSidePanel(sceneNavOpen ? null : 'nav')}
-												>
-													<Icon name={sceneNavOpen ? 'panel-left-close' : 'panel-left-open'} />
-												</button>
-												{sceneNavOpen ? (
-													<aside className="loom-script-nav">
-														<div className="loom-script-nav-head">
-															{t('view.entity.script.navigate')}
-															<button
-																className="loom-rel-filter"
-																aria-label={t('view.entity.script.hideNavigation')}
-																onClick={() => setSceneNavOpen(false)}
-															>
-																<Icon name="chevron-left" />
-															</button>
-														</div>
-														{sceneNavTree.items.map((item) =>
-															renderNavTreeItem(item, 1, (line) => {
-																// Same fix as the Act panel's callback: back out the
-																// scene's own start line before the body offset, or
-																// every click lands at the end of the scene.
-																const bodyLine =
-																	line - (sceneNavScene?.line ?? 0) - sceneBodyLineOffset;
-																if (sceneScriptMode === 'pages') {
-																	// Scroll straight to the target's own rendered element
-																	// (`data-line`), not just the page it's on — see the
-																	// Act panel's identical callback for why (a page can
-																	// run much taller than the box, and `scrollIntoView`
-																	// cascades through every scrollable ancestor).
-																	const excerptLine = bodyLine + sceneBodyLineOffset;
-																	const flatEls = sceneBodyPages.flat();
-																	const target = flatEls.find((e) => e.line >= excerptLine) ?? flatEls[flatEls.length - 1];
-																	const container = sceneScriptPagesRef.current;
-																	const targetEl = target
-																		? container?.querySelector(`[data-line="${target.line}"]`)
-																		: null;
-																	if (container && targetEl) scrollIntoContainer(container, targetEl, 'smooth');
-																	return;
-																}
-																const offset =
-																	sceneDraft.split('\n').slice(0, bodyLine).join('\n').length +
-																	(bodyLine > 0 ? 1 : 0);
-																sceneScriptEditorRef.current?.selectRange(offset, offset);
-															})
-														)}
-													</aside>
-												) : null}
-											</div>
-										) : null;
-									return (
-										<>
-											<div className="loom-scene-heading">
-												{headingParts.intExt ? `${headingParts.intExt} ` : ''}
-												{initialSceneLocation ? (
-													<button
-														className="loom-subloc-link"
-														onClick={() => view.openEntity(initialSceneLocation.path)}
-													>
-														{headingParts.location}
-													</button>
-												) : (
-													<span>{headingParts.location}</span>
-												)}
-												{headingParts.timeOfDay ? ` - ${headingParts.timeOfDay}` : ''}
-											</div>
-											<div className="loom-writer-tabs" ref={sceneScriptTabsRef}>
-												<div className="loom-seg" data-tutorial-target={tutLit('beatWrite')}>
-													<button
-														className={
-															sceneScriptMode === 'script' ? 'loom-seg-btn loom-seg-on' : 'loom-seg-btn'
-														}
-														onClick={() => clickSceneTab('script')}
-													>
-														{t('common.scriptLabel')}
-													</button>
-													<button
-														className={
-															sceneScriptMode === 'pages' ? 'loom-seg-btn loom-seg-on' : 'loom-seg-btn'
-														}
-														onClick={() => clickSceneTab('pages')}
-													>
-														{t('view.entity.script.pagesPreview')}
-													</button>
-												</div>
-												{sceneScriptMode === 'outline' ? null : (
-												<>
-												<SearchNav
-													placeholder={t('view.entity.script.searchThisScene')}
-													query={sceneScriptQuery}
-													onQuery={(q) => {
-														setSceneScriptQuery(q);
-														setSceneScriptMatchIndex(0);
-													}}
-													onEnter={(e) => {
-														e.preventDefault();
-														gotoSceneMatch(e.shiftKey ? sceneScriptMatchIndex - 1 : sceneScriptMatchIndex + 1);
-													}}
-													matchCount={sceneMatches.length}
-													onPrev={() => gotoSceneMatch(sceneScriptMatchIndex - 1)}
-													onNext={() => gotoSceneMatch(sceneScriptMatchIndex + 1)}
-												/>
-												</>
-												)}
-												{sceneScriptMode === 'outline' ? null : (
-													<AnnotationPanelToggles open={sceneCommentsPanelOpen ? 'comments' : sceneAltPanelOpen ? 'alt' : null} onToggle={openSceneSidePanel} />
-												)}
-												{sceneScriptMode === 'outline' ? null : (
-													<MatchStat query={sceneScriptQuery} count={sceneMatches.length} index={sceneScriptMatchIndex} />
-												)}
-												<div className="loom-shell-spacer" />
-												{/* Deliberately NOT part of the Script/Pages pill —
-												    same reasoning as the main Script view's own
-												    standalone Outline button. */}
-												<button
-													className={
-														sceneScriptMode === 'outline'
-															? 'loom-writer-outline-btn loom-seg-on'
-															: 'loom-writer-outline-btn'
-													}
-													onClick={() => clickSceneTab('outline')}
-												>
-													{t('view.entity.script.outline')}
-												</button>
-											</div>
-											{tutCue('beatWrite', t('tutorial.sceneWrite'))}
-											{sceneScriptMode === 'script' ? (
-												<div className="loom-scene-script" ref={sceneScriptEditorWrapRef} data-tutorial-target={tutLit('beatWrite')}>
-													{sceneNavPanel}
-													{sceneCommentsAside}
-													{sceneAltAside}
-													<FountainField
-														ref={sceneScriptEditorRef}
-														value={sceneDraft}
-														onChange={(value, urgent) => {
-															if (!project || !record) return;
-															writeSceneScript(record.sceneId, project, value, urgent);
-														}}
-														onBlur={() => {
-															// Scroll-position memory — see the identical comment
-															// on the Act page's own Script section above.
-															const top = sceneScriptEditorRef.current?.getTopLine();
-															if (top !== undefined) {
-																window.localStorage.setItem(`loom-scene-script-line:${record.path}`, String(top));
-															}
-															// The buffer already has every keystroke (`onChange`
-															// above writes synchronously) — blur just flushes it
-															// to disk right away rather than waiting out the
-															// idle debounce, a no-op if nothing's pending.
-															if (!project) return;
-															scheduleFlush(plugin, project);
-														}}
-														characters={cueNames}
-														entityOptions={entityOptions}
-														ambientSuggestDismissMs={plugin.settings.ambientLinkSuggestDismissMs}
-														onOpenCharacter={(name) => {
-															if (!project) return;
-															const match = plugin.indexer.byName('character', project.root).get(name.trim().toLowerCase());
-															if (match) view.openEntity(match.path);
-														}}
-														onOpenLocation={() => {
-															if (initialSceneLocation) view.openEntity(initialSceneLocation.path);
-														}}
-														onOpenAct={() => {
-															if (sceneActRecord) view.openEntity(sceneActRecord.path);
-														}}
-														onOpenEntity={(path) => view.openEntity(path)}
-														comments={scriptNotes.comments}
-														altText={scriptNotes.altText}
-														onCreateComment={(id, text) =>
-															handleCreateComment(sceneScriptEditorWrapRef, sceneScriptPagesRef, id, text)
-														}
-														onCreateAlt={handleCreateAlt}
-														onOpenComment={handleOpenComment}
-														onCycleAlt={handleCycleAlt}
-														onOpenAltMenu={handleOpenAltMenu}
-														highlightedAnnotationId={highlightedAnnotationId}
-														onGeometryChange={() => setSceneScriptGeometryVersion((v) => v + 1)}
-														onCreateBranch={handleCreateBranchDraft}
-														onPasteBranchGroup={handlePasteBranchGroupInScene}
-														branchClipboardAvailable={getBranchClipboard() !== null}
-														onCutBranchGroup={handleCutBranchGroupInScene}
-														onCopyBranchGroup={handleCopyBranchGroupInScene}
-														embeddedBranchCards
-														escapeOverflowForTooltips
-														onRenameBranchTitle={handleRenameBranchTitle}
-														onSetBranchCombo={handleSetBranchCombo}
-														onSetBranchRaw={handleSetBranchRaw}
-														onDeleteBranch={handleDeleteBranchInScene}
-														onAddBranch={(groupId) => void handleAddBranch(groupId)}
-														pendingTitleFocusId={pendingBranchTitleFocusId}
-														onTitleFocusConsumed={() => setPendingBranchTitleFocusId(null)}
-													/>
-													<BranchOverlay
-														app={plugin.app}
-														fieldRef={sceneScriptEditorRef}
-														wrapRef={sceneScriptEditorWrapRef}
-														text={sceneDraft}
-														geometryVersion={sceneScriptGeometryVersion}
-														drafts={branchDrafts}
-														onDraftField={handleBranchDraftField}
-														onDismissDraft={handleDismissBranchDraft}
-														onCreateDraft={handleCommitBranchDraft}
-													/>
-												</div>
-											) : sceneScriptMode === 'pages' ? (
-												<div className="loom-screenplay loom-scene-pages" ref={sceneScriptPagesRef}>
-													{sceneNavPanel}
-													{sceneCommentsAside}
-													{sceneAltAside}
-													<PagesPreviewBody
-														pages={sceneBodyPages}
-														startPageNumber={null}
-														query={sceneScriptQuery}
-														rawText={sceneExcerpt}
-														comments={scriptNotes.comments}
-														altText={scriptNotes.altText}
-														onOpenComment={handleOpenComment}
-														onCycleAlt={handleCycleAlt}
-														onOpenAltMenu={handleOpenAltMenu}
-														highlightedAnnotationId={highlightedAnnotationId}
-													/>
-												</div>
-											) : (
-												<div className="loom-subloc-list loom-writer-outline">
-													{sceneOutlineTree && sceneOutlineTree.items.length > 0 ? (
-														sceneOutlineTree.items.map((item) => renderSceneOutlineItem(item))
-													) : (
-														<div className="loom-attendance-empty">
-															{t('view.entity.script.noBranchStructure')}
-														</div>
-													)}
-												</div>
-											)}
-										</>
-									);
-								})()
-							: (
-								<div className="loom-attendance-empty">{t('view.entity.script.sceneNotInScript')}</div>
-							)}
-					</div>
-				</>
-			) : record.type === 'chapter' && bookMode ? (
-				<div className="loom-field loom-field-sep">
-					{/* `.loom-scene-act-left`'s own `flex: 1 1 60%` is meant for a
-					    HORIZONTAL two-column split inside `.loom-scene-act-grid` (the
-					    Scene page's own usage, which has a right column) — without that
-					    row-flex wrapper, that same rule flex-GREW this box vertically
-					    inside the page's own column layout instead (`.loom-field` is a
-					    column flex container), leaving a large blank gap below "Move to
-					    another act…" before the tabs. The "solo" variant (no right
-					    column) is exactly this case. */}
-					<div
-						className={noEntities(chapterEntityGroups) ? 'loom-scene-act-grid loom-scene-act-grid-solo' : 'loom-scene-act-grid'}
-					>
-						<div className="loom-scene-act-left">
-							<span className="loom-field-label">{entityLabel(anchorType)}</span>
-							<div className="loom-tag-row">
-								{chapterActRecord ? (
-									<EntityChip
-										plugin={plugin}
-										record={chapterActRecord}
-										onOpen={() => view.openEntity(chapterActRecord.path)}
-									/>
-								) : null}
-							</div>
-							{project ? (
-								<SearchableSelect
-									placeholder={
-										chapterActRecord
-											? t('view.entity.scene.moveToAnother', { anchor: anchorLabel })
-											: t('project.createEntity.pickAnchor', { anchor: anchorLabel })
-									}
-									options={plugin.indexer
-										.getAll('act', record.project)
-										.filter((a) => a.path !== chapterActRecord?.path)
-										.sort(bySeq)
-										.map((a) => ({ value: a.path, label: a.name }))}
-									onPick={(path) => {
-										const target = plugin.indexer.get(path);
-										if (!target || target.actId === '') return;
-										void editBookAndSync(plugin, project, (raw) =>
-											moveBookChapterToAct(raw, record.chapterId, target.actId)
-										);
-									}}
-								/>
-							) : null}
-						</div>
-						{entitiesColumn(t('view.entity.scene.entitiesInChapter'), chapterEntityGroups)}
-					</div>
-					<div className="loom-writer-tabs" ref={chapterTabsRef}>
-						<div className="loom-seg" data-tutorial-target={tutLit('beatWrite')}>
-							<button
-								className={chapterEditorMode === 'editor' ? 'loom-seg-btn loom-seg-on' : 'loom-seg-btn'}
-								onClick={() => clickChapterTab('editor')}
-							>
-								{t('view.entity.script.editorLabel')}
-							</button>
-							<button
-								className={chapterEditorMode === 'preview' ? 'loom-seg-btn loom-seg-on' : 'loom-seg-btn'}
-								onClick={() => clickChapterTab('preview')}
-							>
-								{t('view.entity.script.pagesPreview')}
-							</button>
-						</div>
-						<input
-							type="search"
-							className="loom-writer-search"
-							placeholder={t('project.common.searchPlaceholder')}
-							value={chapterSearchQuery}
-							onChange={(e) => setChapterSearchQuery(e.target.value)}
-							onKeyDown={(e) => {
-								if (e.key === 'Enter') {
-								// `window.find` is a real, long-standing Chromium/Gecko API
-								// (Obsidian runs on Electron/Chromium) with no DOM lib typing.
-								(window as unknown as { find?: (s: string) => boolean }).find?.(chapterSearchQuery);
-							}
+									return;
+								}
+								setMoveTargetAct(target);
+								setMovePlaceAt(0);
 							}}
 						/>
-						<AnnotationPanelToggles open={chapterSidePanel} onToggle={setChapterSidePanel} />
-					</div>
-					{tutCue('beatWrite', t('tutorial.chapterWrite'))}
-					{chapterExcerpt !== null ? (
-						chapterEditorMode === 'editor' ? (
-							<div className="loom-scene-script" data-tutorial-target={tutLit('beatWrite')}>
-								<MarkdownField
-									ref={chapterEditorRef}
-									app={plugin.app}
-									value={chapterExcerpt}
-									names={linkNames} linkLabels={linkLabels} ambientSuggestDismissMs={plugin.settings.ambientLinkSuggestDismissMs} ambientExcludeTarget={record ? linkTargetOf(record) : undefined}
-									onOpenLink={openLinkTarget}
-									onCreateEntity={createLinkEntity}
-									onChange={(v) => {
-										if (!project) return;
-										void editBookAndSync(plugin, project, (raw) =>
-											replaceBookChapterBody(raw, record.chapterId, v)
-										);
-									}}
-									comments={bookAnnotations.comments}
-									altText={bookAnnotations.altText}
-									onCreateComment={bookAnnotations.handleCreateComment}
-									onCreateAlt={bookAnnotations.handleCreateAlt}
-									onOpenComment={bookAnnotations.handleOpenComment}
-									onCycleAlt={bookAnnotations.handleCycleAlt}
-									onOpenAltMenu={bookAnnotations.handleOpenAltMenu}
-									annotationGutter
-								/>
-							</div>
-						) : (
-							<div className="loom-screenplay loom-scene-pages" ref={chapterPreviewWrapRef}>
-								{chapterSidePanel === 'comments' ? (
-									<div className="loom-script-nav-sticky loom-script-nav-sticky-inset">
-										<CommentsBrowserPanel
-											rows={chapterUnresolvedCommentRowsList}
-											onJump={jumpToChapterAnnotation}
-											onClose={() => setChapterSidePanel(null)}
-										/>
-									</div>
-								) : null}
-								{chapterSidePanel === 'alt' ? (
-									<div className="loom-script-nav-sticky loom-script-nav-sticky-inset">
-										<AlternativesBrowserPanel
-											rows={chapterUndecidedAltRowsList}
-											onJump={jumpToChapterAnnotation}
-											onClose={() => setChapterSidePanel(null)}
-										/>
-									</div>
-								) : null}
-								<div className="loom-book-page">
-									<MarkdownField
-										app={plugin.app}
-										value={chapterExcerpt}
-										names={linkNames} linkLabels={linkLabels} ambientSuggestDismissMs={plugin.settings.ambientLinkSuggestDismissMs} ambientExcludeTarget={record ? linkTargetOf(record) : undefined}
-										onOpenLink={openLinkTarget}
-										readOnly
-										plainLinks
-										onChange={() => {}}
-										comments={bookAnnotations.comments}
-										altText={bookAnnotations.altText}
-										onOpenComment={bookAnnotations.handleOpenComment}
-										onCycleAlt={bookAnnotations.handleCycleAltReadOnly}
-										onOpenAltMenu={bookAnnotations.handleOpenAltMenu}
-										annotationGutter
-									/>
-								</div>
-							</div>
-						)
-					) : (
-						<div className="loom-attendance-empty">{t('view.entity.script.sceneNotInScript')}</div>
 					)}
 				</div>
-			) : isBeat && !isWriterProject ? (
-				<div className="loom-field loom-field-sep">
-					{sessionNotes.length > 0 ? (
-						<span className="loom-field-label">{t('view.entity.common.anchorNotes', { anchor: entityLabel(anchorType) })}</span>
-					) : null}
-					<div className="loom-hub-add-row">
-						<button
-							className="loom-rel-add"
-							onClick={() => setSessionNotes([...sessionNotes, { session: '', text: '', places: [], involved: [], group: [], seq: Date.now(), idx: null }])}
-						>
-							+ {t('view.list.addAnchorNote', { anchor: anchorLabel })}
-						</button>
-						{sessionNotes.length > 0 ? orderToggle : null}
-					</div>
-					{sessionNotes.length > 0 ? (
-						<div className="loom-note-list">
-							{sessionNotes
-								.map((note, i) => ({ note, i }))
-								.sort((a, b) => {
-									const da = a.note.session
-										? plugin.indexer.resolve(a.note.session, record.path)?.date?.sortKey
-										: undefined;
-									const db = b.note.session
-										? plugin.indexer.resolve(b.note.session, record.path)?.date?.sortKey
-										: undefined;
-									if (da === undefined && db === undefined) return 0;
-									if (da === undefined) return 1;
-									if (db === undefined) return -1;
-									return newestFirst ? db - da : da - db;
-								})
-								.map(({ note, i }) => sessionNoteRow(note, i))}
-						</div>
-					) : null}
+				{movePlacement()}
+			</Field>
+		) : null;
+	/** Read from the text itself: its cues, its links and a scene's heading. */
+	const beatEntities =
+		record.type === 'scene'
+			? [
+					...(initialSceneLocation ? [initialSceneLocation] : []),
+					...sceneMentionedLocationRecords,
+					...sceneCastRecords,
+					...sceneFactionRecords,
+					...sceneItemRecords,
+				]
+			: [
+					...chapterMentionedLocationRecords,
+					...chapterCastRecords,
+					...chapterFactionRecords,
+					...chapterItemRecords,
+				];
+	const beatEntitiesField =
+		isWriterProject && isBeat && beatEntities.length > 0 ? (
+			<Field
+				label={t(record.type === 'scene' ? 'view.entity.scene.entitiesInScene' : 'view.entity.scene.entitiesInChapter')}
+			>
+				<div className="loom-chips">
+					{beatEntities.map((r) => (
+						<EntityChip
+							key={r.path}
+							plugin={plugin}
+							record={r}
+							label={r.type === 'location' ? locationLabel(r, plugin) : undefined}
+							onOpen={() => view.openEntity(r.path)}
+						/>
+					))}
 				</div>
-			) : null}
+			</Field>
+		) : null;
 
-			{/* Reverse of a character/location's Items section: who carries this
-			    item. Chips (persistent entities), an "Add to …" search, remove only. */}
-			{showsItemHolders && project
-				? (
-						[
-							['character', holderCharacters, t('view.entity.items.addToCharacterPlaceholder'), t('view.entity.items.removeFromCharacter')],
-							['location', holderLocations, t('view.entity.items.addToLocationPlaceholder'), t('view.entity.items.removeFromLocation')],
-						] as const
-					).map(([type, holders, placeholder, removeLabel]) => {
-						const labelOf = type === 'location' ? (r: EntityRecord) => locationLabel(r, plugin) : undefined;
-						const sortLabel = labelOf ?? ((r: EntityRecord) => r.name);
-						return (
-							<div key={type} className="loom-field loom-field-sep">
-								<span className="loom-field-label">{entityPlural(type)}</span>
-								<div className="loom-hub-add-row">
+	// --- Who carries an item, and what a place holds ---------------------------
+	const holderFields =
+		showsItemHolders && project
+			? (
+					[
+						['character', holderCharacters, 'carriedBy', 'addToCharacterPlaceholder', 'removeFromCharacter'],
+						['location', holderLocations, 'foundIn', 'addToLocationPlaceholder', 'removeFromLocation'],
+					] as const
+				).map(([type, holders, label, placeholder, removeLabel]) => {
+					return (
+						<Field key={type} label={t(`view.entity.items.${label}`)}>
+							{chipRow(holders, {
+								onRemove: removeItemFromHolder,
+								removeLabel: t(`view.entity.items.${removeLabel}`),
+								add: (
 									<SearchableSelect
-										placeholder={placeholder}
+										quiet
+										placeholder={t(`view.entity.items.${placeholder}`)}
 										options={plugin.indexer
 											.getAll(type, project.root)
 											.filter((r) => !holders.some((h) => h.path === r.path))
-											.sort((x, y) => sortLabel(x).localeCompare(sortLabel(y)))
-											.map((r) => ({ value: r.path, label: sortLabel(r) }))}
+											.map((r) => ({ value: r.path, label: labelOf(r) }))
+											.sort((a, b) => a.label.localeCompare(b.label))}
 										onPick={(path) => {
 											const h = plugin.indexer.get(path);
 											if (h) addItemToHolder(h);
@@ -7237,7 +5513,7 @@ function EntityPage({ view }: { view: EntityView }) {
 										action={createAction(plugin, type, project, {
 											onCreated: (f) => {
 												// A fresh holder isn't indexed yet the instant `onCreated`
-												// fires — wait for it.
+												// fires: wait for it.
 												void waitForMetadataSync(plugin.app, f).then(() => {
 													const h = plugin.indexer.resolve(f.basename, project.loomPath);
 													if (h) addItemToHolder(h);
@@ -7245,326 +5521,235 @@ function EntityPage({ view }: { view: EntityView }) {
 											},
 										})}
 									/>
-								</div>
-								{chipRow(holders, removeItemFromHolder, removeLabel, labelOf)}
-							</div>
-						);
-					})
-				: null}
-
-
-			{/* Characters serving a faction at this location (reverse of the
-			    faction/character membership `location`). Read-only — edits happen
-			    on the faction or character pages. Each faction's members hang off a
-			    vertical nesting rail beneath the faction chip. */}
-			{isLocation && locationFactionRows.length > 0 ? (
-				<div className="loom-field loom-field-sep">
-					<span className="loom-field-label">{entityPlural('faction')}</span>
-					{[...new Map(locationFactionRows.map((r) => [r.faction.path, r.faction])).values()].map(
-						(faction) => (
-							<div key={faction.path} className="loom-locnote-group loom-char-event-group">
-								<div className="loom-tag-row loom-event-group-session">
-									<EntityChip
-										plugin={plugin}
-										record={faction}
-										onOpen={() => view.openEntity(faction.path)}
-									/>
-								</div>
-								<div className="loom-event-nest loom-locfac-nest">
-									{locationFactionRows
-										.filter((r) => r.faction.path === faction.path)
-										.map((r) => (
-											<span key={r.character.path} className="loom-locfac-member">
-												<EntityChip
-													plugin={plugin}
-													record={r.character}
-													onOpen={() => view.openEntity(r.character.path)}
-												/>
-												{r.role && r.role.toLowerCase() !== 'member' ? (
-													<span className="loom-member-sep">{r.role}</span>
-												) : null}
-											</span>
-										))}
-								</div>
-							</div>
-						)
-					)}
-				</div>
-			) : null}
-
-			{/* Location keeps Items in the Factions → Items → Sublocations chain;
-			    a character renders it right after its Faction(s) section instead. */}
-			{isLocation ? itemsSection : null}
-
-			{/* Sublocations live outside the relationships model: the list of
-			    children, creating one, and demoting this location under another
-			    all work through the dedicated parentLocation key. */}
-			{isLocation && project ? (
-				<div className="loom-field loom-field-sep" data-tutorial-target={tutLit('locationSublocations')}>
-					<span className="loom-field-label">{t('view.entity.location.sublocations')}</span>
-					<div className="loom-subloc-actions">
-						<button
-							className="loom-rel-add"
-							onClick={() =>
-								new CreateEntityModal(plugin, 'location', project, {
-									parentLocation: record,
-									// Append at the END of the order and stay on this page.
-									onCreated: (created) =>
-										writeFm((fm) => {
-											setLoomKey(fm, FM.sublocationOrder, [
-												...sublocations.map((s) => `[[${linkTargetOf(s)}]]`),
-												`[[${created.basename}]]`,
-											]);
-										}),
-								}).open()
-							}
-						>
-							+ {t('project.createEntity.newSublocationTitle')}
-						</button>
-					</div>
-{sublocations.length > 0 ? (
-						<div
-							className={sublocDrag ? 'loom-subloc-list loom-subloc-dragging' : 'loom-subloc-list'}
-							ref={sublocListRef}
-						>
-							{sublocations.map((s, i) => {
-								const isDragged = sublocDrag?.from === i;
-								const slot = sublocDragRef.current?.slot ?? 28;
-								// The grabbed row follows the cursor (raw dy); the rest slide
-								// by whole slots to open the gap where it will land.
-								const style = isDragged
-									? { transform: `translateY(${sublocDrag?.dy ?? 0}px)` }
-									: sublocShift(i) !== 0
-										? { transform: `translateY(${sublocShift(i) * slot}px)` }
-										: undefined;
-								return (
-								<div
-									key={s.path}
-									className={
-										isDragged
-											? 'loom-subloc-row loom-subloc-row-dragging'
-											: sublocDrag
-												? 'loom-subloc-row loom-subloc-row-slide'
-												: 'loom-subloc-row'
-									}
-									style={style}
-								>
-									<span
-										className="loom-subloc-grip"
-										onPointerDown={(e) => {
-											e.preventDefault();
-											e.currentTarget.setPointerCapture(e.pointerId);
-											sublocDragRef.current = { startY: e.clientY, slot: sublocSlotHeight() };
-											setSublocDrag({ from: i, over: i, dy: 0 });
-										}}
-										onPointerMove={(e) => {
-											const start = sublocDragRef.current;
-											if (!start) return;
-											const dy = e.clientY - start.startY;
-											const over = Math.max(
-												0,
-												Math.min(sublocations.length - 1, i + Math.round(dy / start.slot))
-											);
-											setSublocDrag((cur) =>
-												cur && (cur.over !== over || cur.dy !== dy) ? { ...cur, over, dy } : cur
-											);
-										}}
-										onPointerUp={() => endSublocDrag(true)}
-										onPointerCancel={() => endSublocDrag(false)}
-									>
-										<Icon name="grip-vertical" />
-									</span>
-									<button className="loom-subloc-link" onClick={() => view.openEntity(s.path)}>
-										{s.name}
-									</button>
-									<button
-										className="loom-chip-remove"
-										aria-label={t('view.entity.location.detachSublocation')}
-										onClick={() => detachSublocation(s)}
-									>
-										<Icon name="x" />
-									</button>
-								</div>
-								);
+								),
 							})}
-						</div>
-					) : null}
-				</div>
-			) : null}
-			{tutCue('locationSublocations', t('tutorial.locationSublocations'))}
+						</Field>
+					);
+				})
+			: null;
 
-			{/* A writer project's Scenes section: this is where the location shows
-			    up in the script, read-only (the scene page owns the heading that
-			    puts it there) — the same "Items in sublocations" grouping the
-			    Items section uses, since a sublocation may host scenes of its
-			    own. Sits where Events would on any other project's location
-			    page — a writer project has no Event type to show instead. */}
-			{isLocation && scriptMode && (locationScenes.length > 0 || inheritedSceneGroups.length > 0) ? (
-				<div className="loom-field loom-field-sep">
-					<span className="loom-field-label">{entityPlural('scene')}</span>
-					{locationScenes.length > 0 ? (
-						<div className="loom-subloc-list">
-							{locationScenes.map((sc, i) => (
-								<div key={sc.path} className="loom-writer-outline-row">
-									<span className="loom-writer-row-num">{i + 1}</span>
-									<span className="loom-scene-row-intext">{sc.sceneIntExt}</span>
-									<button className="loom-subloc-link" onClick={() => view.openEntity(sc.path)}>
-										{sc.name}
-									</button>
-									{sc.sceneTime !== '' ? <span className="loom-row-desc">{sc.sceneTime}</span> : null}
+	/** Read-only: a membership's place is set on the faction's or the
+	 *  character's page. */
+	const locationFactionsField =
+		isLocation && locationFactionRows.length > 0 ? (
+			<Field label={entityPlural('faction')}>
+				{[...new Map(locationFactionRows.map((r) => [r.faction.path, r.faction])).values()].map((faction) =>
+					nested(
+						faction,
+						locationFactionRows
+							.filter((r) => r.faction.path === faction.path)
+							.map((r) => (
+								<div key={r.character.path} className="loom-chips">
+									{plainChip(r.character)}
+									{r.role && r.role.toLowerCase() !== 'member' ? <span className="loom-none">{r.role}</span> : null}
 								</div>
-							))}
-						</div>
-					) : null}
-					{inheritedSceneGroups.length > 0 ? (
-						<div className="loom-inherited-items">
-							<span className="loom-field-sublabel">{t('view.entity.location.scenesInSublocations')}</span>
-							{inheritedSceneGroups.map((g) => (
-								<div key={g.holder.path} className="loom-locnote-group loom-char-event-group">
-									<div className="loom-tag-row loom-event-group-session">
-										<EntityChip
-											plugin={plugin}
-											record={g.holder}
-											label={recordLabel(g.holder, project)}
-											onOpen={() => view.openEntity(g.holder.path)}
-										/>
-									</div>
-									<div className="loom-event-nest loom-locfac-nest loom-subloc-list">
-										{g.scenes.map((sc, i) => (
-											<div key={sc.path} className="loom-writer-outline-row">
-												<span className="loom-writer-row-num">{i + 1}</span>
-												<span className="loom-scene-row-intext">{sc.sceneIntExt}</span>
-												<button className="loom-subloc-link" onClick={() => view.openEntity(sc.path)}>
-													{sc.name}
-												</button>
-												{sc.sceneTime !== '' ? (
-													<span className="loom-row-desc">{sc.sceneTime}</span>
-												) : null}
-											</div>
-										))}
-									</div>
-								</div>
-							))}
-						</div>
-					) : null}
-				</div>
-			) : null}
+							))
+					)
+				)}
+			</Field>
+		) : null;
 
-			{/* Region page: its member locations (a location's "Part of region"
-			    points here). Like a location's Sublocations, but for the grouping
-			    layer — add existing / create new / remove. */}
-			{isRegion && project ? (
-				<div className="loom-field loom-field-sep">
-					<span className="loom-field-label">{entityPlural('location')}</span>
-					<div className="loom-hub-add-row">
+	const sublocationsField =
+		isLocation && project ? (
+			<Field
+				label={t('view.entity.location.sublocations')}
+				count={sublocations.length}
+				lit={tutLit('locationSublocations')}
+			>
+				{sublocations.length > 0 ? (
+					<div className="loom-subloc-list">
+						{sublocations.map((s) => (
+							<div key={s.path} className="loom-chip-row" data-seq-row="">
+								{seqGrip(sublocations, writeSublocationOrder)}
+								<EntityChip
+									plugin={plugin}
+									record={s}
+									onOpen={() => view.openEntity(s.path)}
+									onRemove={() => detachSublocation(s)}
+									removeLabel={t('view.entity.location.detachSublocation')}
+								/>
+							</div>
+						))}
+					</div>
+				) : null}
+				<AddButton
+					label={t('project.createEntity.newSublocationTitle')}
+					onClick={() =>
+						new CreateEntityModal(plugin, 'location', project, {
+							parentLocation: record,
+							// Added at the end of the order, and this page stays open.
+							onCreated: (created) =>
+								writeFm((fm) => {
+									setLoomKey(fm, FM.sublocationOrder, [
+										...sublocations.map((s) => `[[${linkTargetOf(s)}]]`),
+										`[[${created.basename}]]`,
+									]);
+								}),
+						}).open()
+					}
+				/>
+				{tutCue('locationSublocations', t('tutorial.locationSublocations'))}
+			</Field>
+		) : null;
+
+	/** Writer: the scenes set here, in the script's order. The scene's heading
+	 *  is what puts it here, so there's nothing to add or remove. */
+	const locationScenesSection =
+		isLocation && scriptMode && locationScenes.length + inheritedSceneGroups.length > 0 ? (
+			<Section title={entityPlural('scene')} count={locationScenes.length}>
+				{locationScenes.length > 0 ? <div className="loom-chips">{locationScenes.map(plainChip)}</div> : null}
+				{inheritedSceneGroups.length > 0 ? (
+					<Field label={t('view.entity.location.scenesInSublocations')}>
+						{inheritedSceneGroups.map((g) =>
+							nested(g.holder, <div className="loom-chips">{g.scenes.map(plainChip)}</div>)
+						)}
+					</Field>
+				) : null}
+			</Section>
+		) : null;
+
+	const regionLocationsSection =
+		isRegion && project ? (
+			<Section title={entityPlural('location')} count={regionLocations.length}>
+				{chipRow(regionLocations, {
+					onRemove: removeRegionLocation,
+					removeLabel: t('view.entity.location.removeFromRegion'),
+					add: (
 						<SearchableSelect
+							quiet
 							placeholder={t('view.entity.location.addLocationPlaceholder')}
 							options={plugin.indexer
 								.getAll('location', project.root)
-								// Main locations only — a sublocation inherits its region
-								// from its parent (see `currentRegion`'s own doc comment)
-								// rather than ever being a direct region member itself.
-								.filter((l) => l.parentLocation === null)
-								.filter((l) => !regionLocations.some((m) => m.path === l.path))
-								.sort((a, b) => locationLabel(a, plugin).localeCompare(locationLabel(b, plugin)))
-								.map((l) => ({ value: linkTargetOf(l), label: locationLabel(l, plugin) }))}
+								// Main locations only: a sublocation is in its parent's region.
+								.filter((l) => l.parentLocation === null && !regionLocations.some((m) => m.path === l.path))
+								.map((l) => ({ value: linkTargetOf(l), label: l.name }))
+								.sort((a, b) => a.label.localeCompare(b.label))}
 							action={createAction(plugin, 'location', project, {
 								onCreated: (created) => addRegionLocation(created.basename),
 							})}
-							onPick={(target) => addRegionLocation(target)}
+							onPick={addRegionLocation}
 						/>
-					</div>
-					{chipRow(regionLocations, removeRegionLocation, t('view.entity.location.removeFromRegion'), (l) => locationLabel(l, plugin))}
-				</div>
-			) : null}
+					),
+				})}
+			</Section>
+		) : null;
 
-			{/* Decision Point page: its own Session field — same picker shape as
-			    an Event's own birth session. Changing it cascades onto every
-			    member event's own session (see `cascadeDecisionPointSession`). */}
-			{isDecisionPoint && project ? (
-				<div className="loom-field">
-					<span className="loom-field-label">{t('view.entity.decisionPoint.sessionLabel')}</span>
-					<div className="loom-region-pick">
-						{currentDpSession ? (
-							<EntityChip
-								plugin={plugin}
-								record={currentDpSession}
-								label={recordLabel(currentDpSession, project)}
-								onOpen={() => view.openEntity(currentDpSession.path)}
-								onRemove={() => setDecisionPointSession(null)}
-								removeLabel={t('view.entity.decisionPoint.clearSession')}
-							/>
-						) : (
-							<SearchableSelect
-								placeholder={t('view.entity.decisionPoint.pickSessionPlaceholder')}
-								options={sessions
-									.slice()
-									.sort((a, b) => (b.date?.sortKey ?? 0) - (a.date?.sortKey ?? 0))
-									.map((s) => ({ value: linkTargetOf(s), label: recordLabel(s, project) }))}
-								action={createAction(plugin, anchorType, project, {
-									onCreated: (created) => setDecisionPointSession(created.basename),
-								})}
-								onPick={(target) => setDecisionPointSession(target)}
-							/>
-						)}
-					</div>
-				</div>
-			) : null}
-
-			{/* Decision Point page: its member events (an event's own "Decision
-			    point" field points here) — mirrors Region's own Locations
-			    section above exactly. */}
-			{isDecisionPoint && project ? (
-				<div className="loom-field loom-field-sep">
-					<span className="loom-field-label">{entityPlural('event')}</span>
-					<div className="loom-hub-add-row">
+	// --- Decision Point: its session, and the events it's between --------------
+	const decisionPointSessionField =
+		isDecisionPoint && project ? (
+			<Field label={t('view.entity.decisionPoint.sessionLabel')}>
+				{anchorPicker(
+					currentDpSession,
+					setDecisionPointSession,
+					() => setDecisionPointSession(null),
+					t('view.entity.decisionPoint.pickSessionPlaceholder'),
+					sessionsNewestFirst,
+					anchorType,
+					t('view.entity.decisionPoint.clearSession')
+				)}
+			</Field>
+		) : null;
+	const decisionPointEventsSection =
+		isDecisionPoint && project ? (
+			<Section title={entityPlural('event')} count={decisionPointEvents.length}>
+				{chipRow(decisionPointEvents, {
+					onRemove: removeDecisionPointEvent,
+					removeLabel: t('view.entity.decisionPoint.removeFromDecisionPoint'),
+					add: (
 						<SearchableSelect
+							quiet
 							placeholder={t('view.entity.decisionPoint.addEventPlaceholder')}
 							options={plugin.indexer
 								.getAll('event', project.root)
 								.filter((e) => !decisionPointEvents.some((m) => m.path === e.path))
-								.sort((a, b) => recordLabel(a, project).localeCompare(recordLabel(b, project)))
-								.map((e) => ({ value: linkTargetOf(e), label: recordLabel(e, project) }))}
+								.map((e) => ({ value: linkTargetOf(e), label: e.name }))
+								.sort((a, b) => a.label.localeCompare(b.label))}
 							action={createAction(plugin, 'event', project, {
 								onCreated: (created) => addDecisionPointEvent(created.basename),
 							})}
-							onPick={(target) => addDecisionPointEvent(target)}
+							onPick={addDecisionPointEvent}
 						/>
-					</div>
-					{chipRow(decisionPointEvents, removeDecisionPointEvent, t('view.entity.decisionPoint.removeFromDecisionPoint'), (e) => recordLabel(e, project))}
-				</div>
-			) : null}
+					),
+				})}
+			</Section>
+		) : null;
 
-			{/* Events is the last content section on every page — big, so all the
-			    page-specific sections above render first and only Relationships +
-			    Connected entities follow it. A single placement (null when the page
-			    doesn't show events, e.g. event/session pages). */}
-			{eventsSection}
-
-			<div className="loom-field loom-field-sep" data-tutorial-target={tutLit('locationRelationships')}>
-				<span className="loom-field-label">{t('view.entity.relationships.sectionLabel')}</span>
-				<button
-					className="loom-rel-add"
-					onClick={() => setRelationships([...relationships, { type: '', target: '' }])}
+	// --- The page: what it's for first, what describes it beside that, and what
+	// --- it's connected to below ------------------------------------------------
+	const writing =
+		record.type === 'scene'
+			? sceneEditor()
+			: record.type === 'chapter'
+				? chapterEditor()
+				: record.type === 'act'
+					? scriptMode
+						? actScript()
+						: actBook()
+					: null;
+	return (
+		<div className="loom-entity-row">
+			<TutorialSpotlight plugin={plugin} project={project} />
+			{project ? <NavRail navigator={view} project={project} active={record.type} tutorialPage={tutorialPageNow} /> : null}
+			<div className="loom-entity">
+				<div
+					className={cx('loom-page', writing !== null && 'loom-page-wide')}
+					style={{ '--thread': plugin.settings.nodeColors[record.type] } as CSSProperties}
 				>
-					{t('project.addRelationship.title')}
-				</button>
-{ENTITY_TYPES.filter((et) => relEntries.some((e) => e.entityType === et)).map((et) => (
-					<div key={et} className="loom-rel-group">
-						<span className="loom-rel-group-label">{entityPlural(et)}</span>
-						{relEntries.filter((e) => e.entityType === et).map((e) => relRow(e.rel, e.i))}
+					{header}
+					{titleBlock}
+					<div className="loom-cols">
+						<div className="loom-page-top">
+							{writing ? <div className="loom-sec">{writing}</div> : notesSection}
+							{objectivesSection}
+							{membersSection}
+							{regionLocationsSection}
+						</div>
+						<aside className="loom-page-side">
+							{eventStatusField}
+							{eventDecisionPointField}
+							{eventConditionsField}
+							{beatActField}
+							{beatEntitiesField}
+							{displayTitleField}
+							{decisionPointSessionField}
+							{lifecycleField}
+							{deathField}
+							{copyFields}
+							{questFields}
+							{parentField}
+							{regionField}
+							{tagsField}
+							{factionsField}
+							{locationFactionsField}
+							{holderFields}
+							{ownCopyField}
+							{itemsField}
+							{sublocationsField}
+							{attendanceField}
+							{questsSection}
+							{writing ? notesSection : null}
+						</aside>
+						<div className="loom-page-rest">
+							{locationScenesSection}
+							{decisionPointEventsSection}
+							{eventsSection}
+							{sessionEventsSection}
+							{ownNotesSection}
+							{graphSection}
+							{project ? (
+								<Connections
+									key={record.path}
+									view={view}
+									project={project}
+									record={record}
+									linking={linking}
+									lit={tutLit('locationRelationships')}
+								/>
+							) : null}
+							{tutCue('locationRelationships', t('tutorial.locationRelationships'))}
+						</div>
 					</div>
-				))}
-				{relEntries.some((e) => e.entityType === null) ? (
-					<div className="loom-rel-ungrouped">
-						{relEntries.filter((e) => e.entityType === null).map((e) => relRow(e.rel, e.i))}
-					</div>
-				) : null}
-				
-			</div>
-			{tutCue('locationRelationships', t('tutorial.locationRelationships'))}
-
-			<ConnectedEntities navigator={view} record={record} project={project} />
+				</div>
 			</div>
 			{openComment ? (
 				<CommentPopover

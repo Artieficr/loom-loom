@@ -8,10 +8,10 @@ import { editVaultFile } from './write-queue';
 import { managedEntityFileName } from './naming';
 import { normalizeLoomRoot } from './settings';
 import { ConfirmModal, ensureFolder, scaffoldProject } from './project';
-import { TUTORIAL_KINDS, TutorialKind, isTutorialOf } from './tutorial';
-import type { ProjectKind, WriterMode } from './project-kind';
+import { isTutorialOf } from './tutorial';
+import { PROJECT_FORMS, PROJECT_FORM_META, ProjectForm, projectFormDescription, projectFormLabel } from './project-kind';
 import { activeLocale, t } from './i18n';
-import type { LocaleCode, LocaleKey } from './i18n';
+import type { LocaleCode } from './i18n';
 import { parseFountain } from './fountain';
 import { parseBook } from './prose';
 import { syncScenes } from './views/script-view';
@@ -69,30 +69,22 @@ interface TutorialPack {
 	build: (L: TutorialLinker) => TutorialContent;
 }
 
-/** Each tutorial type: the project it installs, its label, and its content
- *  per language (a missing language falls back to English). */
-const TUTORIALS: Record<
-	TutorialKind,
-	{ kind: ProjectKind; mode: WriterMode; label: LocaleKey; packs: Partial<Record<LocaleCode, TutorialPack>> & { en: TutorialPack } }
-> = {
-	player: { kind: 'player', mode: 'script', label: 'tutorialProject.kind.player', packs: { en: playerEn } },
-	gm: { kind: 'gm', mode: 'script', label: 'tutorialProject.kind.gm', packs: { en: gmEn } },
-	'writer-script': { kind: 'writer', mode: 'script', label: 'tutorialProject.kind.writerScript', packs: { en: writerScriptEn } },
-	'writer-prose': { kind: 'writer', mode: 'prose', label: 'tutorialProject.kind.writerProse', packs: { en: writerProseEn } },
+/** Each tutorial's content per language (a missing language falls back to English). */
+const TUTORIALS: Record<ProjectForm, Partial<Record<LocaleCode, TutorialPack>> & { en: TutorialPack }> = {
+	player: { en: playerEn },
+	gm: { en: gmEn },
+	'writer-script': { en: writerScriptEn },
+	'writer-prose': { en: writerProseEn },
 };
 
 /** Spacing between the notes' creation stamps, so the time-lapse has a history to replay. */
 const CREATED_STEP_MS = 7 * 60 * 1000;
 
 /** The content in the interface language when it has one, else English. */
-function packFor(kind: TutorialKind): { pack: TutorialPack; lang: LocaleCode } {
+function packFor(kind: ProjectForm): { pack: TutorialPack; lang: LocaleCode } {
 	const lang = activeLocale();
-	const pack = TUTORIALS[kind].packs[lang];
-	return pack ? { pack, lang } : { pack: TUTORIALS[kind].packs.en, lang: 'en' };
-}
-
-export function tutorialLabel(kind: TutorialKind): string {
-	return t(TUTORIALS[kind].label);
+	const pack = TUTORIALS[kind][lang];
+	return pack ? { pack, lang } : { pack: TUTORIALS[kind].en, lang: 'en' };
 }
 
 /**
@@ -100,7 +92,7 @@ export function tutorialLabel(kind: TutorialKind): string {
  * otherwise asks whether to continue it or start over with a fresh copy.
  * `openAfter` is the user's own project, offered once the tutorial ends.
  */
-export async function startTutorial(plugin: LoomLoomPlugin, kind: TutorialKind, openAfter?: string): Promise<void> {
+export async function startTutorial(plugin: LoomLoomPlugin, kind: ProjectForm, openAfter?: string): Promise<void> {
 	await plugin.indexReady;
 	const existing = plugin.indexer.getProjects().find((p) => isTutorialOf(p.config, kind));
 	if (!existing) {
@@ -142,7 +134,7 @@ async function restartIfFinished(plugin: LoomLoomPlugin, project: ProjectDef, op
 	);
 }
 
-async function installAndOpen(plugin: LoomLoomPlugin, kind: TutorialKind, openAfter?: string): Promise<void> {
+async function installAndOpen(plugin: LoomLoomPlugin, kind: ProjectForm, openAfter?: string): Promise<void> {
 	const notice = new Notice(t('tutorialProject.installing'), 0);
 	try {
 		const loom = await installTutorial(plugin, kind, openAfter);
@@ -166,7 +158,7 @@ async function openProject(plugin: LoomLoomPlugin, loomPath: string): Promise<vo
 
 /** Writes every file of the tutorial project; the .loom file goes last, so the
  *  project appears only once all of its notes exist. */
-async function installTutorial(plugin: LoomLoomPlugin, kind: TutorialKind, openAfter?: string): Promise<TFile> {
+async function installTutorial(plugin: LoomLoomPlugin, kind: ProjectForm, openAfter?: string): Promise<TFile> {
 	const app = plugin.app;
 	const { pack, lang } = packFor(kind);
 	const root = normalizePath(`${normalizeLoomRoot(plugin.settings.loomRoot)}/${TUTORIALS_FOLDER}/${pack.name}`);
@@ -226,8 +218,8 @@ async function installTutorial(plugin: LoomLoomPlugin, kind: TutorialKind, openA
 	}
 	await write(`${MAPS_FOLDER}/${pack.name} Maps.json`, JSON.stringify(content.maps, null, '\t'));
 
-	const { kind: projectKind, mode } = TUTORIALS[kind];
-	const loom = await scaffoldProject(app, root, projectKind, mode, lang === 'ru' ? 'ru' : 'en', {
+	const { kind: projectKind, writerMode } = PROJECT_FORM_META[kind];
+	const loom = await scaffoldProject(app, root, projectKind, writerMode, lang === 'ru' ? 'ru' : 'en', {
 		...content.config,
 		tutorialProject: true,
 		tutorial: { step: null, paused: false, ...(openAfter ? { openAfter } : {}) },
@@ -318,22 +310,25 @@ export class TutorialFinishModal extends Modal {
 }
 
 /** The "Start tutorial" command's picker. */
-export class TutorialPickModal extends SuggestModal<TutorialKind> {
+export class TutorialPickModal extends SuggestModal<ProjectForm> {
 	constructor(private plugin: LoomLoomPlugin) {
 		super(plugin.app);
 		this.setPlaceholder(t('tutorialProject.pickPlaceholder'));
 	}
 
-	getSuggestions(query: string): TutorialKind[] {
+	getSuggestions(query: string): ProjectForm[] {
 		const q = query.trim().toLowerCase();
-		return TUTORIAL_KINDS.filter((k) => tutorialLabel(k).toLowerCase().includes(q));
+		return PROJECT_FORMS.filter((form) => projectFormLabel(form).toLowerCase().includes(q));
 	}
 
-	renderSuggestion(kind: TutorialKind, el: HTMLElement): void {
-		el.setText(tutorialLabel(kind));
+	renderSuggestion(kind: ProjectForm, el: HTMLElement): void {
+		el.addClass('mod-complex');
+		const text = el.createDiv({ cls: 'suggestion-content' });
+		text.createDiv({ cls: 'suggestion-title', text: projectFormLabel(kind) });
+		text.createDiv({ cls: 'suggestion-note', text: projectFormDescription(kind) });
 	}
 
-	onChooseSuggestion(kind: TutorialKind): void {
+	onChooseSuggestion(kind: ProjectForm): void {
 		void startTutorial(this.plugin, kind);
 	}
 }

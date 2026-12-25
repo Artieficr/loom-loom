@@ -22,13 +22,13 @@ import {
 /** `obsidian`'s own re-exported `moment` loses its call signature under this
  *  project's `isolatedModules` TS setting — a known interop quirk with
  *  `import * as X` re-exporting a CommonJS `export =` module (moment.js's
- *  own typings). Cast once, narrowly, to the exact callable shape this file
+ *  own typings). Cast once, narrowly, to the exact callable shape the plugin
  *  actually uses, rather than fighting the full `moment.Moment` type surface. */
-const moment = momentImport as unknown as (
-	input?: string,
+export const moment = momentImport as unknown as (
+	input?: string | number,
 	format?: string,
 	strict?: boolean
-) => { isValid(): boolean; format(fmt: string): string };
+) => { isValid(): boolean; format(fmt: string): string; fromNow(): string };
 import {
 	BOOK_EXTENSION,
 	defaultMemberRole,
@@ -52,18 +52,21 @@ import {
 	pcGroupStub,
 	bySeq,
 } from './types';
+import { showUnder } from './views/ui';
 import type { ProjectConfig } from './calendar';
 import { defaultProjectConfig, groupNameOf, isValidDateInput, parseProjectConfig, serializeProjectConfig, todayRaw } from './calendar';
 import {
 	DEFAULT_PROJECT_KIND,
 	DEFAULT_WRITER_MODE,
-	PROJECT_KIND_META,
-	PROJECT_KINDS,
+	PROJECT_FORMS,
+	PROJECT_FORM_META,
+	ProjectForm,
 	ProjectKind,
 	WriterMode,
 	featuresOf,
 	projectFolderPath,
-	projectKindDescription,
+	projectFormDescription,
+	projectFormLabel,
 	projectKindLabel,
 	projectRoleType,
 	projectTypes,
@@ -73,7 +76,7 @@ import {
 	isInvolvableType,
 } from './project-kind';
 import { managedEntityFileName, managedSessionFileName, projectPath, sanitizeFileName } from './naming';
-import { locationLabel, mainLocationFirst, recordLabel } from './display';
+import { autoGrowTextarea, chipLook, locationLabel, mainLocationFirst, recordLabel } from './display';
 import { ProjectDef, extractLinkpath, isSyncConflictPath, linkTargetOf } from './indexer';
 import { FRONTMATTER_RE, appendLoomList, newNoteEntry, setEntityName, setLoomKey, writeFmAt, writeNoteBody } from './fm';
 import { editVaultFile, queueWrite } from './write-queue';
@@ -100,7 +103,7 @@ import {
 	headingPrefixes,
 	headingPrefixForKey,
 } from './fountain';
-import { currentTutorialStep, jumpTutorial, tutorialDefault, tutorialKindFor } from './tutorial';
+import { currentTutorialStep, jumpTutorial, tutorialDefault } from './tutorial';
 import { createInlineCue, startSpotlight } from './tutorial-spotlight';
 import {
 	appendBookAct,
@@ -738,19 +741,9 @@ export async function relinkDeletedNote(
 	}
 }
 
-/** One-line text prompt (rename, alias, date…) by default — Enter or the CTA
- *  submits. `multiline` swaps the `<input>` for an auto-growing `<textarea>`
- *  (same technique as `AltTextModal`'s own "New alternative wording" field
- *  below: grows with typing up to a CSS `max-height`, then scrolls) for a
- *  caller whose answer can legitimately span more than one line — there,
- *  Enter has to make a newline like any text field, not submit, so only the
- *  CTA button does. */
-/** Fits a modal textarea's height to its content (CSS caps it). */
-function growToContent(el: HTMLTextAreaElement | HTMLInputElement): void {
-	el.setCssProps({ height: 'auto' });
-	el.style.height = `${el.scrollHeight}px`;
-}
-
+/** Asks for a line of text (a name, an alias, a date…): Enter or the button
+ *  gives it back. With `multiline` it's a growing box where Enter starts a new
+ *  line. */
 export class TextInputModal extends Modal {
 	private submitted = false;
 
@@ -794,18 +787,13 @@ export class TextInputModal extends Modal {
 			this.close();
 			this.opts.onSubmit(value);
 		};
-		if (this.opts.multiline) {
-			const autoGrow = () => growToContent(input);
-			// Deferred a frame — the textarea isn't laid out yet (0 scrollHeight)
-			// synchronously right after `createEl` inserts it.
-			window.setTimeout(autoGrow, 0);
-			input.addEventListener('input', autoGrow);
-			// No Enter-submits binding here — a `<textarea>`'s Enter is a
-			// newline, full stop, exactly like `AltTextModal`'s own "New
-			// alternative wording" field, which has no keydown handler either.
+		if (input.instanceOf(HTMLTextAreaElement)) {
+			input.addEventListener('input', () => autoGrowTextarea(input));
+			// Not laid out yet: nothing to measure.
+			window.setTimeout(() => autoGrowTextarea(input), 0);
 		} else {
 			input.addEventListener('keydown', (e) => {
-				if ((e as KeyboardEvent).key !== 'Enter') return;
+				if (e.key !== 'Enter') return;
 				// Closing gives focus back to the button that opened this, which the
 				// rest of the same key press would click again.
 				e.preventDefault();
@@ -831,33 +819,22 @@ export class TextInputModal extends Modal {
 }
 
 /**
- * A real closeable window for an alt-text span's option list — opened by
- * right-clicking its gutter/margin icon. Every option renders as its own
- * EDITABLE textarea, not a read-only label to pick from: the user can
- * rewrite an existing alternative's wording in place, not just add new ones.
- * Owns its own local `options`/`activeIndex`/`acceptedIndex` copy and
- * re-renders its list after every action, so it never needs to be
- * re-created or externally refreshed while open — the caller's callbacks
- * only need to persist the change to the sidecar (and, for the active
- * option specifically, push it into the live document), never hand data
- * back in EXCEPT `onDeleteOption`, which has to (deleting can shift every
- * later index, and duplicating that renumbering logic here as well as in
- * the caller would be one more place for the two to drift apart).
+ * Every wording of one stretch of text: pick the one it shows, reword any of
+ * them, add more. "This one is final" settles it; until then the stretch stays
+ * on the Alternatives list. Opened by right-clicking its icon in the margin.
  *
- * "Draft" and "Accept" are two distinct actions: both make an option the
- * currently-displayed text, but only Accept marks it as the FINALIZED
- * choice for this span (`acceptedIndex`) — Draft explicitly clears any
- * prior acceptance, since picking a different draft means the span is back
- * to "still deciding." Whichever row is currently ACTIVE gets an accent
- * background so it stands out in the list at a glance; the pressed pill
- * (`.loom-seg-on`, this codebase's usual segmented-pill class) distinguishes
- * "this is just the draft" from "this is the accepted one."
+ * Keeps its own copy of the options and redraws itself. The callbacks only save
+ * a change (and put it in the document where it's the shown wording), except
+ * `onDeleteOption`, which hands the renumbered options back.
  */
 export class AltTextModal extends Modal {
 	private options: string[];
 	private activeIndex: number;
 	private acceptedIndex: number | null;
 	private listEl: HTMLElement | null = null;
+	private finalToggle: ToggleComponent | null = null;
+	/** Keeps what's typed in the field in use, wherever the window closes from. */
+	private keepTyped: (() => void) | null = null;
 
 	constructor(
 		app: App,
@@ -865,20 +842,16 @@ export class AltTextModal extends Modal {
 			options: string[];
 			activeIndex: number;
 			acceptedIndex: number | null;
-			/** A row was picked as the active DRAFT (clears acceptance). */
+			/** This wording is shown, and nothing is settled. */
 			onDraft: (index: number) => void;
-			/** A row was picked as the ACCEPTED, final option. */
+			/** This wording is shown, for good. */
 			onAccept: (index: number) => void;
-			/** An existing option's wording was edited in place. */
 			onEditOption: (index: number, newText: string) => void;
-			/** A brand-new option was appended (never activated automatically —
-			 *  add and swap stay distinct actions). */
+			/** A new wording, added without being shown. */
 			onAddOption: (text: string) => void;
-			/** Removes one option outright — the caller re-derives (and
-			 *  persists) the shifted `activeIndex`/`acceptedIndex` and hands the
-			 *  fresh values back so this modal's own list stays in sync without
-			 *  reimplementing that renumbering itself. `undefined` means the
-			 *  delete was refused (e.g. the last remaining option). */
+			/** Removes one wording and gives back what's left, renumbered.
+			 *  `undefined` = nothing left to choose between: the stretch is plain
+			 *  text again. */
 			onDeleteOption: (
 				index: number
 			) => Promise<{ options: string[]; activeIndex: number; acceptedIndex: number | null } | undefined>;
@@ -892,129 +865,103 @@ export class AltTextModal extends Modal {
 
 	onOpen(): void {
 		this.setTitle(t('project.altText.title'));
-		this.modalEl.addClass('loom-alt-modal');
-		this.listEl = this.contentEl.createDiv({ cls: 'loom-alt-modal-list' });
+		this.contentEl.createEl('p', { cls: 'setting-item-description', text: t('project.altText.desc') });
+		this.listEl = this.contentEl.createDiv({ cls: 'loom-alts' });
+		addButtonEl(this.contentEl, t('project.altText.add'), () => this.renderRow('', null).focus());
+		new Setting(this.contentEl)
+			.setName(t('project.altText.final'))
+			.setDesc(t('project.altText.finalDesc'))
+			.addToggle((toggle) => {
+				this.finalToggle = toggle;
+				toggle.onChange((on) => {
+					if (on !== this.isFinal()) this.show(this.activeIndex, on);
+				});
+			});
 		this.renderList();
+	}
 
-		const addRow = this.contentEl.createDiv({ cls: 'loom-alt-modal-add' });
-		// A `<textarea>`, not `<input type="text">` — a new alternative's
-		// wording can be multi-line same as an existing option's, so Enter has
-		// to make a newline here too, not submit (an input's own Enter-submits
-		// convention was actively wrong for that). Auto-grows with typing (same
-		// technique as each option's own textarea in `renderList` below) up to
-		// a CSS `max-height`, past which `overflow-y: auto` takes over rather
-		// than growing the modal itself indefinitely.
-		const input = addRow.createEl('textarea', {
-			cls: 'loom-modal-input loom-alt-modal-add-textarea',
-			attr: { placeholder: t('project.altText.newPlaceholder'), rows: 1 },
-		});
-		// A plain button, not `Setting(...).addButton(...)` — a `Setting` wraps
-		// its own content in a full `.setting-item` (its own internal flex
-		// layout, a name/description column it assumes is there, and a default
-		// top border meant to separate list rows), which fought with `addRow`'s
-		// own single-row flex layout instead of joining it: the button landed
-		// pushed to the setting-item's own far edge rather than centered next
-		// to the input, and that stray top border showed as a half-cut
-		// separator line above the row.
-		const addBtn = addRow.createEl('button', { cls: 'mod-cta loom-alt-modal-add-btn', text: t('project.common.add') });
-		const autoGrowAddTextarea = () => growToContent(input);
-		// The button's height is copied from the textarea's natural one-line
-		// `scrollHeight` (the two elements' default box models differ, so CSS
-		// alone can't match them), deferred a frame until both are laid out.
-		window.setTimeout(() => {
-			autoGrowAddTextarea();
-			addBtn.style.height = `${input.scrollHeight}px`;
-		}, 0);
-		input.addEventListener('input', autoGrowAddTextarea);
-		const submit = () => {
-			const value = input.value.trim();
-			if (value === '') return;
-			this.options.push(value);
-			this.opts.onAddOption(value);
-			input.value = '';
-			autoGrowAddTextarea();
-			this.renderList();
-		};
-		addBtn.addEventListener('click', submit);
+	private isFinal(): boolean {
+		return this.acceptedIndex === this.activeIndex;
+	}
+
+	private show(index: number, final: boolean): void {
+		this.activeIndex = index;
+		this.acceptedIndex = final ? index : null;
+		if (final) this.opts.onAccept(index);
+		else this.opts.onDraft(index);
+		this.finalToggle?.setValue(final);
 	}
 
 	private renderList(): void {
-		const listEl = this.listEl;
-		if (!listEl) return;
-		listEl.empty();
-		this.options.forEach((opt, i) => {
-			const row = listEl.createDiv({
-				cls: i === this.activeIndex ? 'loom-alt-modal-row loom-alt-modal-row-highlight' : 'loom-alt-modal-row',
-			});
-			const textarea = row.createEl('textarea', { cls: 'loom-alt-modal-textarea', attr: { rows: 1 } });
-			textarea.value = opt;
-			const autoGrow = () => growToContent(textarea);
-			// Deferred a frame — the textarea isn't laid out yet (0 scrollHeight)
-			// synchronously right after `createEl` inserts it.
-			window.setTimeout(autoGrow, 0);
-			textarea.addEventListener('input', autoGrow);
-			textarea.addEventListener('blur', () => {
-				const value = textarea.value;
-				if (value.trim() === '' || value === this.options[i]) {
-					textarea.value = this.options[i];
+		this.listEl?.empty();
+		this.options.forEach((text, i) => this.renderRow(text, i));
+		this.finalToggle?.setValue(this.isFinal());
+	}
+
+	/** One wording; `index` null = a new one, kept once it has words. */
+	private renderRow(text: string, index: number | null): HTMLTextAreaElement {
+		const row = (this.listEl ?? this.contentEl).createDiv({ cls: 'loom-alt' });
+		const radio = row.createEl('input', {
+			type: 'radio',
+			attr: { name: 'loom-alt', 'aria-label': t('project.altText.use') },
+		});
+		radio.checked = index === this.activeIndex;
+		radio.disabled = index === null;
+		if (index !== null) radio.addEventListener('change', () => this.show(index, false));
+
+		const field = row.createEl('textarea', {
+			attr: { rows: 1, 'aria-label': t('project.altText.wording'), placeholder: t('project.altText.wording') },
+		});
+		field.value = text;
+		const keep = () => {
+			this.keepTyped = null;
+			const typed = field.value.trim() === '' ? text : field.value;
+			if (index === null) {
+				if (typed !== '') {
+					this.options.push(typed);
+					this.opts.onAddOption(typed);
+				}
+				this.renderList();
+			} else if (typed !== this.options[index]) {
+				this.options[index] = typed;
+				this.opts.onEditOption(index, typed);
+			} else {
+				field.value = typed;
+			}
+		};
+		field.addEventListener('focus', () => (this.keepTyped = keep));
+		field.addEventListener('blur', () => this.keepTyped?.());
+		field.addEventListener('input', () => autoGrowTextarea(field));
+		// Not laid out yet: nothing to measure.
+		window.setTimeout(() => autoGrowTextarea(field), 0);
+
+		if (index !== null && this.options.length > 1) {
+			iconButtonEl(row, 'trash-2', t('project.altText.deleteAria'), () => this.confirmDelete(index)).addClass('loom-danger');
+		}
+		return field;
+	}
+
+	private confirmDelete(index: number): void {
+		const text = this.options[index];
+		new ConfirmModal(
+			this.app,
+			t('project.altText.deleteConfirmTitle'),
+			text.length > 120 ? `${text.slice(0, 120)}…` : text,
+			async () => {
+				const next = await this.opts.onDeleteOption(index);
+				if (!next) {
+					this.close();
 					return;
 				}
-				this.options[i] = value;
-				this.opts.onEditOption(i, value);
-			});
-
-			const actions = row.createDiv({ cls: 'loom-alt-modal-row-actions' });
-			const pills = actions.createDiv({ cls: 'loom-seg loom-alt-modal-pills' });
-			const draftBtn = pills.createEl('button', { cls: 'loom-seg-btn', text: t('project.altText.draft') });
-			const acceptBtn = pills.createEl('button', { cls: 'loom-seg-btn', text: t('project.altText.accept') });
-			draftBtn.classList.toggle('loom-seg-on', i === this.activeIndex && this.acceptedIndex !== i);
-			acceptBtn.classList.toggle('loom-seg-on', i === this.acceptedIndex);
-			draftBtn.addEventListener('click', () => {
-				this.activeIndex = i;
-				this.acceptedIndex = null;
-				this.opts.onDraft(i);
+				({ options: this.options, activeIndex: this.activeIndex, acceptedIndex: this.acceptedIndex } = next);
 				this.renderList();
-			});
-			acceptBtn.addEventListener('click', () => {
-				this.activeIndex = i;
-				this.acceptedIndex = i;
-				this.opts.onAccept(i);
-				this.renderList();
-			});
-
-			const deleteBtn = actions.createEl('button', {
-				cls: 'loom-alt-modal-delete',
-				attr: { 'aria-label': t('project.altText.deleteAria') },
-			});
-			setIcon(deleteBtn, 'trash-2');
-			deleteBtn.disabled = this.options.length <= 1;
-			deleteBtn.addEventListener('click', () => {
-				new ConfirmModal(
-					this.app,
-					t('project.altText.deleteConfirmTitle'),
-					opt.length > 120 ? `${opt.slice(0, 120)}…` : opt,
-					async () => {
-						const next = await this.opts.onDeleteOption(i);
-						if (!next) {
-							// `undefined` means the span was stripped down to plain
-							// text (the last-alternative-standing case) — there's no
-							// longer anything for this window to show, so close it
-							// rather than leave it open on a now-stale option list.
-							this.close();
-							return;
-						}
-						this.options = next.options;
-						this.activeIndex = next.activeIndex;
-						this.acceptedIndex = next.acceptedIndex;
-						this.renderList();
-					},
-					t('project.common.delete')
-				).open();
-			});
-		});
+			},
+			t('project.common.delete')
+		).open();
 	}
 
 	onClose(): void {
+		this.keepTyped?.();
 		this.contentEl.empty();
 	}
 }
@@ -1282,8 +1229,8 @@ export class AddToHoldersModal extends Modal {
 	}
 }
 
-/** Standard entity chip markup for non-React surfaces (see EntityChip in
- *  views/common.tsx — replicate, never hand-roll). */
+/** The dialogs' copy of the views' `EntityChip` (common.tsx): same markup,
+ *  same looks. */
 export function renderChipEl(
 	plugin: LoomLoomPlugin,
 	container: HTMLElement,
@@ -1291,17 +1238,18 @@ export function renderChipEl(
 	label: string,
 	onRemove?: () => void
 ): void {
-	const chip = container.createSpan({ cls: 'loom-chip loom-session-chip loom-entity-chip' });
-	if (record) {
-		const color =
-			record.path === PC_GROUP_VALUE ? plugin.settings.groupColor : plugin.settings.nodeColors[record.type];
-		chip.style.background = color + '40';
-		chip.style.borderColor = color;
-	}
-	chip.createSpan({ text: label });
+	const { color, icon } = chipLook(plugin, record);
+	const chip = container.createSpan({ cls: 'loom-chip loom-entity-chip' });
+	if (color) chip.setCssProps({ '--chip': color });
+	const name = chip.createSpan({ cls: 'loom-chip-name' });
+	if (icon) setIcon(name.createSpan({ cls: 'loom-icon' }), icon);
+	name.createSpan({ cls: 'loom-chip-text', text: label });
 	if (onRemove) {
-		const x = chip.createEl('button', { cls: 'loom-chip-remove' });
-		setIcon(x, 'x');
+		const x = chip.createEl('button', {
+			cls: 'clickable-icon loom-chip-remove',
+			attr: { 'aria-label': t('common.remove') },
+		});
+		setIcon(x.createSpan({ cls: 'loom-icon' }), 'x');
 		x.addEventListener('click', (e) => {
 			e.preventDefault();
 			onRemove();
@@ -1309,10 +1257,31 @@ export function renderChipEl(
 	}
 }
 
-/** The type-filter menu behind every filter icon beside an entity search:
- *  "All entities", then one checked row per type. */
+/** The dialogs' copies of the views' `IconButton` and `AddButton` (ui.tsx). */
+export function iconButtonEl(parent: HTMLElement, icon: string, label: string, onClick: () => void): HTMLButtonElement {
+	const button = parent.createEl('button', {
+		cls: 'clickable-icon loom-icon-btn',
+		attr: { type: 'button', 'aria-label': label },
+	});
+	setIcon(button.createSpan({ cls: 'loom-icon' }), icon);
+	button.addEventListener('click', onClick);
+	return button;
+}
+
+function addButtonEl(parent: HTMLElement, label: string, onClick: () => void): void {
+	const button = parent.createEl('button', { cls: 'clickable-icon loom-add-btn', attr: { type: 'button' } });
+	setIcon(button.createSpan({ cls: 'loom-icon' }), 'plus');
+	button.createSpan({ text: label });
+	button.addEventListener('click', onClick);
+}
+
+/** How many names a search's open list can have and still be read through. With
+ *  more, the search gets a type filter beside it. */
+export const READABLE = 12;
+
+/** The menu behind a type filter: everything, then one checked row per type. */
 export function showTypeFilterMenu(
-	evt: MouseEvent,
+	button: HTMLElement,
 	types: readonly EntityType[],
 	current: EntityType | null,
 	onPick: (type: EntityType | null) => void
@@ -1334,7 +1303,7 @@ export function showTypeFilterMenu(
 				.onClick(() => onPick(et))
 		);
 	}
-	menu.showAtMouseEvent(evt);
+	showUnder(menu, button);
 }
 
 /**
@@ -1643,6 +1612,8 @@ export interface CreateEntityOptions {
 	defaultGroup?: string[];
 	/** Prefills the Name field (e.g. "+ Create …" from a [[link completion). */
 	initialName?: string;
+	/** The tag it starts with. */
+	tag?: string;
 	/** Acts only: called with a full stand-in record instead of opening the
 	 *  new page or firing `onCreated` — the Scene modal's "+ New act" nested
 	 *  pick uses this so it can hand the created act straight to its own
@@ -1667,12 +1638,34 @@ export function createAction(
 	type: EntityType,
 	project: ProjectDef | null | undefined,
 	options: CreateEntityOptions
-): { label: string; onPick: () => void } | undefined {
+): { label: string; onPick: (typed?: string) => void; named: boolean } | undefined {
 	if (!project) return undefined;
 	return {
 		label: t('project.createEntity.createNewAction', { label: entityLabel(type) }),
-		onPick: () => new CreateEntityModal(plugin, type, project, options).open(),
+		// What was typed in the search becomes the name, except where a date or a
+		// scene heading stands for one.
+		named: type !== 'session' && type !== 'scene',
+		onPick: (typed) => new CreateEntityModal(plugin, type, project, { initialName: typed, ...options }).open(),
 	};
+}
+
+/** A menu of everything that can be made in a project, in the rail's order: the
+ *  story first, then its world. */
+export function createMenu(plugin: LoomLoomPlugin, project: ProjectDef, options: CreateEntityOptions = {}): Menu {
+	const menu = new Menu();
+	const story: EntityType[] = [projectRoleType(project.config, 'anchor'), projectRoleType(project.config, 'beat'), 'decisionPoint'];
+	const types = projectTypes(project.config);
+	const add = (type: EntityType) =>
+		menu.addItem((item) =>
+			item
+				.setTitle(newEntityTitle(type))
+				.setIcon(ENTITY_META[type].icon)
+				.onClick(() => new CreateEntityModal(plugin, type, project, options).open())
+		);
+	story.filter((type) => types.includes(type)).forEach(add);
+	menu.addSeparator();
+	types.filter((type) => !story.includes(type)).forEach(add);
+	return menu;
 }
 
 export class CreateEntityModal extends Modal {
@@ -1716,6 +1709,7 @@ export class CreateEntityModal extends Modal {
 			this.fields.group = [...options.defaultGroup];
 		}
 		if (options.initialName) this.fields.name = options.initialName.trim();
+		if (options.tag) this.fields.tag = options.tag;
 	}
 
 	/** Segmented tag pills (— + the type's vocab), like the character-page tags. */
@@ -1726,12 +1720,16 @@ export class CreateEntityModal extends Modal {
 		const seg = setting.controlEl.createDiv({ cls: 'loom-seg' });
 		const buttons: HTMLButtonElement[] = [];
 		const refresh = () => {
-			for (const b of buttons) b.classList.toggle('loom-seg-on', this.fields.tag === b.dataset.tag);
+			for (const b of buttons) {
+				const on = this.fields.tag === b.dataset.tag;
+				b.toggleClass('loom-seg-on', on);
+				b.setAttr('aria-pressed', on);
+			}
 		};
 		const tagLabel = (tag: string) =>
 			this.type === 'quest' ? t(`settings.entities.questTagNames.${tag}` as LocaleKey) : tag;
 		for (const opt of [{ v: '', label: '—' }, ...vocab.map((tag) => ({ v: tag, label: tagLabel(tag) }))]) {
-			const b = seg.createEl('button', { text: opt.label, cls: 'loom-seg-btn' });
+			const b = seg.createEl('button', { text: opt.label, cls: 'clickable-icon loom-seg-btn' });
 			b.dataset.tag = opt.v;
 			b.addEventListener('click', (e) => {
 				e.preventDefault();
@@ -1872,7 +1870,7 @@ export class CreateEntityModal extends Modal {
 		return refresh;
 	}
 
-	/** Role · (of) target · at location · ✕ rows under a "+ Add" button — a
+	/** Role · (of) target · at location · ✕ rows under a heading with "+ Add" — a
 	 *  character's Faction(s) or a faction's Members. `rows` is the live
 	 *  `this.fields` list. */
 	private membershipRows<K extends 'faction' | 'character'>(
@@ -1885,8 +1883,6 @@ export class CreateEntityModal extends Modal {
 		const locations = this.plugin.indexer
 			.getAll('location', this.project.root)
 			.sort((a, b) => a.name.localeCompare(b.name));
-		// Row list lives BELOW the add button (created after it).
-		let rowsEl: HTMLElement;
 		// Rebuilds recreate every row's inputs — restore their values from the
 		// stored fields (link targets → display names), or adding a second row
 		// visually wipes every earlier one's text.
@@ -1959,26 +1955,17 @@ export class CreateEntityModal extends Modal {
 					(r) => locationLabel(r, this.plugin),
 					(target) => (m.location = target)
 				);
-				const rm = row.createEl('button', { cls: 'loom-chip-remove' });
-				setIcon(rm, 'x');
-				rm.addEventListener('click', (e) => {
-					e.preventDefault();
+				iconButtonEl(row, 'x', t('common.remove'), () => {
 					rows.splice(i, 1);
 					render();
 				});
 			});
 		};
-		new Setting(this.contentEl).setName(heading).addButton((btn) => {
-			// Sentence-case label + a separate "+ " so it reads "+ Add …" without
-			// tripping the lint.
-			btn.setButtonText(addLabel);
-			btn.buttonEl.prepend('+ ');
-			btn.onClick(() => {
-				rows.push({ [key]: '', role: defaultMemberRole(), location: '' } as (typeof rows)[number]);
-				render();
-			});
+		addButtonEl(new Setting(this.contentEl).setName(heading).controlEl, addLabel, () => {
+			rows.push({ [key]: '', role: defaultMemberRole(), location: '' } as (typeof rows)[number]);
+			render();
 		});
-		rowsEl = this.contentEl.createDiv({ cls: 'loom-modal-factions' });
+		const rowsEl = this.contentEl.createDiv({ cls: 'loom-modal-factions' });
 		render();
 	}
 
@@ -2271,10 +2258,11 @@ export class CreateEntityModal extends Modal {
 					});
 				},
 				decorate: (setting) => {
+					if (candidates().length <= READABLE) return;
 					setting.addExtraButton((btn) => {
 						btn.setIcon('filter').setTooltip(t('project.createEntity.filterByType'));
-						btn.extraSettingsEl.addEventListener('click', (e) =>
-							showTypeFilterMenu(e, projectTypes(this.project.config).filter(isInvolvableType), involveFilter, (type) => {
+						btn.extraSettingsEl.addEventListener('click', () =>
+							showTypeFilterMenu(btn.extraSettingsEl, projectTypes(this.project.config).filter(isInvolvableType), involveFilter, (type) => {
 								involveFilter = type;
 								btn.setIcon(type ? ENTITY_META[type].icon : 'filter');
 							})
@@ -2307,9 +2295,8 @@ export class CreateEntityModal extends Modal {
 		}
 
 		if (this.options.storyDate?.text) {
-			new Setting(this.contentEl)
-				.setName(t('project.createEntity.date'))
-				.controlEl.createSpan({ cls: 'loom-chip loom-date-chip', text: this.options.storyDate.text });
+			const { controlEl } = new Setting(this.contentEl).setName(t('project.createEntity.date'));
+			renderChipEl(this.plugin, controlEl, null, this.options.storyDate.text);
 		}
 
 		if (this.type === 'character') {
@@ -2512,7 +2499,7 @@ export class CreateEntityModal extends Modal {
 				)
 				.addText((text) =>
 					text
-						.setPlaceholder(t('project.createEntity.identifierPlaceholder'))
+						.setPlaceholder(t('project.addRelationship.identifierPlaceholder'))
 						.onChange((v) => (this.relComment = v.trim()))
 				);
 		}
@@ -2681,9 +2668,8 @@ export class CreateEntityModal extends Modal {
 	/**
 	 * Scene creation: a heading row (INT./EXT., Location, Sublocation, Time —
 	 * the same four parts the Scene page's own modular heading editor writes),
-	 * an Act picker (mandatory — a scene with no act has nowhere to live
-	 * in the script), and a Notes field. Submitting inserts the scene into the
-	 * script under the chosen act and stamps the note's fields directly
+	 * the act, its place among the act's scenes, and Notes. Submitting inserts
+	 * the scene into the script under that act and stamps the note's fields directly
 	 * (mirroring what `syncScenes` would do on its next pass) rather than
 	 * waiting for that pass, so the new page can be opened immediately.
 	 */
@@ -2697,14 +2683,8 @@ export class CreateEntityModal extends Modal {
 		let mainLoc = '';
 		let subLoc = '';
 		let timeOfDay = '';
-		let pickedAct: EntityRecord | null = this.options.defaultAct ?? null;
 		let sceneAppendToEnd = true;
 		let notes = this.options.notes ?? '';
-		// Reassigned once the position picker is built further down — declared
-		// (and callable) up front so the Act picker's earlier pick/clear
-		// callbacks can refresh it without caring about source order.
-		let refreshSceneOrderItems: (at?: number) => void = () => {};
-
 		// The tutorial walks the heading field by field when this is its
 		// "open or create a scene" step: the location type, then the locations with it,
 		// then the time, then Create — each lit as the one before is filled.
@@ -2800,59 +2780,11 @@ export class CreateEntityModal extends Modal {
 			});
 		});
 
-		const actType = projectRoleType(this.project.config, 'anchor');
-		const actSetting = new Setting(this.contentEl)
-			.setName(entityLabel(actType))
-			.setDesc(t('project.createEntity.actDesc', { anchor: entityLabel(actType).toLowerCase() }));
-		const actEl = actSetting.controlEl.createDiv({ cls: 'loom-modal-pick' });
-		const refreshAct = () => {
-			actEl.empty();
-			if (pickedAct) {
-				renderChipEl(this.plugin, actEl, pickedAct, pickedAct.name, () => {
-					pickedAct = null;
-					refreshAct();
-					refreshSceneOrderItems();
-				});
-				return;
-			}
-			const input = actEl.createEl('input', {
-				type: 'text',
-				attr: { placeholder: t('project.createEntity.pickAnchor', { anchor: entityLabel(actType).toLowerCase() }) },
-			});
-			new RecordInputSuggest(
-				this.app,
-				input,
-				() => [
-					newActStub(this.project.root),
-					...this.plugin.indexer
-						.getAll('act', this.project.root)
-						.sort(bySeq),
-				],
-				(r) => {
-					if (r.path === NEW_ACT_SENTINEL) {
-						new CreateEntityModal(this.plugin, 'act', this.project, {
-							onActCreated: (record) => {
-								pickedAct = record;
-								refreshAct();
-								refreshSceneOrderItems();
-							},
-						}).open();
-						return;
-					}
-					pickedAct = r;
-					refreshAct();
-					refreshSceneOrderItems();
-				},
-				(r) => r.name
-			);
-		};
-		refreshAct();
-
+		const act = this.actField('scene', () => refreshSceneOrderItems());
 		const sceneOrderPicker = this.appendOrOrder(t('project.createEntity.appendToEndAct.name'), t('project.createEntity.appendToEndAct.desc'), t('project.createEntity.newSceneTitle'), (v) => (sceneAppendToEnd = v));
-		refreshSceneOrderItems = (at) => {
-			const actScenes = pickedAct
-				? this.plugin.indexer.membersOfAct(pickedAct, 'scene').sort(bySeq)
-				: [];
+		const refreshSceneOrderItems = (at?: number) => {
+			const picked = act.picked();
+			const actScenes = picked ? this.plugin.indexer.membersOfAct(picked, 'scene').sort(bySeq) : [];
 			sceneOrderPicker.setItems(actScenes.map((sc) => sc.name), at);
 		};
 		refreshSceneOrderItems(this.options.insertIndex);
@@ -2871,7 +2803,7 @@ export class CreateEntityModal extends Modal {
 						mainLoc,
 						subLoc,
 						timeOfDay,
-						pickedAct,
+						act: act.take,
 						sceneAppendToEnd,
 						insertIndex: sceneOrderPicker.getIndex(),
 						notes,
@@ -2889,8 +2821,8 @@ export class CreateEntityModal extends Modal {
 				lit(subInput, tutStage >= 1);
 				lit(timeInput, tutStage >= 2);
 				lit(createButton, tutStage >= 3);
-				// Normally the act's own page picked the act already.
-				lit(actSetting.settingEl, tutStage >= 3 && pickedAct === null);
+				// Normally there's an act picked already.
+				lit(act.setting.settingEl, tutStage >= 3 && act.picked() === null);
 				cue.setText(
 					[sceneIntExtHint(scriptLanguage), t('tutorial.sceneLocation'), t('tutorial.sceneTime'), t('tutorial.createScene')][
 						tutStage
@@ -2908,7 +2840,7 @@ export class CreateEntityModal extends Modal {
 		mainLoc: string;
 		subLoc: string;
 		timeOfDay: string;
-		pickedAct: EntityRecord | null;
+		act: () => Promise<EntityRecord | null>;
 		sceneAppendToEnd: boolean;
 		insertIndex: number;
 		notes: string;
@@ -2918,15 +2850,8 @@ export class CreateEntityModal extends Modal {
 			new Notice(t('project.createEntity.locationRequired'));
 			return;
 		}
-		if (!fields.pickedAct) {
-			new Notice(
-				t('project.createEntity.anchorRequiredNotice', {
-					anchor: entityLabel(projectRoleType(this.project.config, 'anchor')),
-				})
-			);
-			return;
-		}
-		const act = fields.pickedAct;
+		const act = await fields.act();
+		if (!act) return;
 		// Read before the script write below — the same query the position
 		// picker's list was built from, so its index lines up with this order.
 		const existingSceneIds =
@@ -3028,6 +2953,61 @@ export class CreateEntityModal extends Modal {
 		return findOrCreateSublocation(this.plugin, this.project, mainRecord, subName);
 	}
 
+	/**
+	 * The act a new scene or chapter goes into. It starts as the last one, where
+	 * the writing usually goes on, unless the dialog was opened from an act. A
+	 * project without acts gets its first one along with the scene: the field
+	 * then holds that act's name.
+	 */
+	private actField(type: 'scene' | 'chapter', onPick: () => void) {
+		const acts = this.plugin.indexer.getAll('act', this.project.root).sort(bySeq);
+		const setting = new Setting(this.contentEl).setName(entityLabel('act'));
+		if (acts.length === 0) {
+			let title = t('project.createEntity.firstAct');
+			setting
+				.setDesc(t('project.createEntity.firstActDesc', { beat: entityLabel(type).toLowerCase() }))
+				.addText((text) => text.setValue(title).onChange((v) => (title = v)));
+			return { setting, picked: () => null, take: async () => (await this.createAct({ title }))?.record ?? null };
+		}
+		let picked: EntityRecord | null = this.options.defaultAct ?? acts[acts.length - 1];
+		const el = setting.controlEl.createDiv({ cls: 'loom-modal-pick' });
+		const pick = (act: EntityRecord | null) => {
+			picked = act;
+			draw();
+			onPick();
+		};
+		const draw = () => {
+			el.empty();
+			if (picked) {
+				renderChipEl(this.plugin, el, picked, picked.name, () => pick(null));
+				return;
+			}
+			const input = el.createEl('input', {
+				type: 'text',
+				attr: { placeholder: t('project.createEntity.pickAnchor', { anchor: entityLabel('act').toLowerCase() }) },
+			});
+			new RecordInputSuggest(
+				this.app,
+				input,
+				() => [newActStub(this.project.root), ...acts],
+				(r) => {
+					if (r.path !== NEW_ACT_SENTINEL) pick(r);
+					else new CreateEntityModal(this.plugin, 'act', this.project, { onActCreated: pick }).open();
+				},
+				(r) => r.name
+			);
+		};
+		draw();
+		return {
+			setting,
+			picked: () => picked,
+			take: async () => {
+				if (!picked) new Notice(t('project.createEntity.anchorRequiredNotice', { anchor: entityLabel('act') }));
+				return picked;
+			},
+		};
+	}
+
 	/** "Append to the end" toggle (default on); turning it off reveals an order
 	 *  picker with the new entry as its draggable `phantomLabel` row. Hidden
 	 *  (and back on) while there's nothing to order among — the first act, or
@@ -3096,7 +3076,11 @@ export class CreateEntityModal extends Modal {
 		let insertIndex = 0;
 
 		const phantomRow = orderList.createDiv({ cls: 'loom-modal-order-row loom-modal-order-row-new' });
-		const grip = phantomRow.createSpan({ cls: 'loom-modal-order-grip', text: '⠿' });
+		const grip = phantomRow.createEl('button', {
+			cls: 'clickable-icon loom-grip',
+			attr: { type: 'button', 'aria-label': t('common.dragToReorder') },
+		});
+		setIcon(grip.createSpan({ cls: 'loom-icon' }), 'grip-vertical');
 		const phantomLabel = phantomRow.createSpan({ text: '' });
 
 		const applyStaticShifts = () => {
@@ -3113,7 +3097,6 @@ export class CreateEntityModal extends Modal {
 			for (const el of staticRows) el.remove();
 			staticRows = labels.map((label) => {
 				const rowEl = orderList.createDiv({ cls: 'loom-modal-order-row' });
-				rowEl.createSpan({ cls: 'loom-modal-order-grip loom-modal-order-grip-spacer' });
 				rowEl.createSpan({ text: label });
 				orderList.insertBefore(rowEl, phantomRow);
 				return rowEl;
@@ -3150,6 +3133,14 @@ export class CreateEntityModal extends Modal {
 		};
 		grip.addEventListener('pointerup', endDrag);
 		grip.addEventListener('pointercancel', endDrag);
+		grip.addEventListener('keydown', (e) => {
+			if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
+			e.preventDefault();
+			insertIndex = Math.max(0, Math.min(staticRows.length, insertIndex + (e.key === 'ArrowUp' ? -1 : 1)));
+			applyStaticShifts();
+			restPhantom();
+			phantomRow.scrollIntoView({ block: 'nearest' });
+		});
 
 		return {
 			getIndex: () => insertIndex,
@@ -3214,29 +3205,33 @@ export class CreateEntityModal extends Modal {
 					void this.submitAct({
 						title,
 						displayTitle: prose ? '' : displayTitle,
-						appendToEnd,
-						insertIndex: orderPicker.getIndex(),
-						existingActs,
+						at: appendToEnd ? undefined : { index: orderPicker.getIndex(), acts: existingActs },
 						notes,
 					})
 				)
 		);
 	}
 
-	private async submitAct(fields: {
+	private async submitAct(fields: Parameters<CreateEntityModal['createAct']>[0]): Promise<void> {
+		const made = await this.createAct(fields);
+		if (made) this.finishCreate(made.file, made.record.actId, made.record);
+	}
+
+	/** Writes the act into the script or book, then makes its note. Null when
+	 *  that didn't work, which it has said by then. */
+	private async createAct(fields: {
 		title: string;
-		displayTitle: string;
-		appendToEnd: boolean;
-		insertIndex: number;
-		existingActs: EntityRecord[];
-		notes: string;
-	}): Promise<void> {
+		displayTitle?: string;
+		/** Where among the existing acts it goes; at the end without it. */
+		at?: { index: number; acts: readonly EntityRecord[] };
+		notes?: string;
+	}): Promise<{ file: TFile; record: EntityRecord } | null> {
 		const title = fields.title.trim();
 		if (title === '') {
 			new Notice(t('project.createEntity.titleRequired'));
-			return;
+			return null;
 		}
-		const displayTitle = fields.displayTitle.trim();
+		const displayTitle = fields.displayTitle?.trim() ?? '';
 		const prose = this.project.config.writerMode === 'prose';
 		/** Act ids in document order — the new act is the last one appended. */
 		const actIds = (text: string): string[] =>
@@ -3253,10 +3248,9 @@ export class CreateEntityModal extends Modal {
 			const ids = actIds(text);
 			newId = ids[ids.length - 1] ?? null;
 			if (!newId) return text;
-			if (!fields.appendToEnd) {
-				const order = fields.existingActs.map((c) => c.actId);
-				const clamped = Math.max(0, Math.min(fields.insertIndex, order.length));
-				order.splice(clamped, 0, newId);
+			if (fields.at) {
+				const order = fields.at.acts.map((c) => c.actId);
+				order.splice(Math.max(0, Math.min(fields.at.index, order.length)), 0, newId);
 				text = (prose ? reorderBookActs(text, order) : reorderTopSections(text, order)) ?? text;
 			}
 			if (displayTitle !== '') text = applyDisplayTitles(text, new Map([[newId, displayTitle]]));
@@ -3272,7 +3266,7 @@ export class CreateEntityModal extends Modal {
 		}
 		if (nextText === null || !newId) {
 			new Notice(t('project.createEntity.actWriteFailed'));
-			return;
+			return null;
 		}
 		const actId: string = newId;
 		const seq = actIds(nextText).indexOf(actId) + 1;
@@ -3289,7 +3283,7 @@ export class CreateEntityModal extends Modal {
 				setLoomKey(fm, FM.seq, seq);
 				if (displayTitle !== '') setLoomKey(fm, FM.displayTitle, displayTitle);
 			});
-			await writeNotesBody(this.plugin, created, fields.notes);
+			await writeNotesBody(this.plugin, created, fields.notes ?? '');
 			const record: EntityRecord = {
 				...pcGroupStub(this.project.root),
 				path: created.path,
@@ -3305,36 +3299,26 @@ export class CreateEntityModal extends Modal {
 				await waitForRecord(this.plugin, created.path, (r) => r.actId === actId);
 				await flushScriptBufferNow(this.plugin, this.project);
 			}
-			this.finishCreate(created, actId, record);
+			return { file: created, record };
 		} catch (e) {
 			console.error('Loom Loom: failed to create the act', e);
 			new Notice(t('project.createEntity.createNoteFailed'));
+			return null;
 		}
 	}
 
 	/**
-	 * Chapter creation (Writer/Prose): Title, a mandatory Act picker (same
-	 * search-with-"+ New act" widget the Scene modal's own Act picker uses),
-	 * where to insert it — append to the end (default) or drag it to a
-	 * specific spot among the picked act's existing chapters, same
-	 * `buildOrderPicker` the Act modal uses — and a Notes field. No Involved/
-	 * Locations/Date/Description fields: prose has no `@[...]`-style inline
-	 * entity-link derivation yet (a Fountain-only feature so far), so there's
-	 * nothing to hand-pick at creation time either way. Writes the Book file
-	 * first (`editBookFile`/`appendBookChapter`/`moveBookChapterToAct`) and
-	 * stamps the note from what that write actually produced — mirrors
-	 * `submitScene`.
+	 * Chapter creation (Writer/Prose): title, act, its place among the act's
+	 * chapters, and Notes. Who is in it is read from its text later on. Writes
+	 * the Book file first (`editBookFile`/`appendBookChapter`/
+	 * `moveBookChapterToAct`) and stamps the note from what that write produced,
+	 * like `submitScene`.
 	 */
 	private renderChapterModal(): void {
 		this.setTitle(newEntityTitle('chapter'));
 		let name = '';
-		let pickedAct: EntityRecord | null = this.options.defaultAct ?? null;
 		let chapterAppendToEnd = true;
 		let notes = this.options.notes ?? '';
-		// Reassigned once the position picker is built further down — same
-		// forward-declaration reason `refreshSceneOrderItems` has in the Scene
-		// modal (the Act picker's pick/clear callbacks need to refresh it).
-		let refreshChapterOrderItems: (at?: number) => void = () => {};
 
 		new Setting(this.contentEl).setName(t('project.createEntity.titleLabel')).addText((text) => {
 			text.setPlaceholder(newEntityTitle('chapter'));
@@ -3345,59 +3329,11 @@ export class CreateEntityModal extends Modal {
 			window.setTimeout(() => text.inputEl.focus());
 		});
 
-		const actType = projectRoleType(this.project.config, 'anchor');
-		const actSetting = new Setting(this.contentEl)
-			.setName(entityLabel(actType))
-			.setDesc(t('project.createEntity.chapterActDesc', { anchor: entityLabel(actType).toLowerCase() }));
-		const actEl = actSetting.controlEl.createDiv({ cls: 'loom-modal-pick' });
-		const refreshAct = () => {
-			actEl.empty();
-			if (pickedAct) {
-				renderChipEl(this.plugin, actEl, pickedAct, pickedAct.name, () => {
-					pickedAct = null;
-					refreshAct();
-					refreshChapterOrderItems();
-				});
-				return;
-			}
-			const input = actEl.createEl('input', {
-				type: 'text',
-				attr: { placeholder: t('project.createEntity.pickAnchor', { anchor: entityLabel(actType).toLowerCase() }) },
-			});
-			new RecordInputSuggest(
-				this.app,
-				input,
-				() => [
-					newActStub(this.project.root),
-					...this.plugin.indexer
-						.getAll('act', this.project.root)
-						.sort(bySeq),
-				],
-				(r) => {
-					if (r.path === NEW_ACT_SENTINEL) {
-						new CreateEntityModal(this.plugin, 'act', this.project, {
-							onActCreated: (record) => {
-								pickedAct = record;
-								refreshAct();
-								refreshChapterOrderItems();
-							},
-						}).open();
-						return;
-					}
-					pickedAct = r;
-					refreshAct();
-					refreshChapterOrderItems();
-				},
-				(r) => r.name
-			);
-		};
-		refreshAct();
-
+		const act = this.actField('chapter', () => refreshChapterOrderItems());
 		const chapterOrderPicker = this.appendOrOrder(t('project.createEntity.appendToEndActChapter.name'), t('project.createEntity.appendToEndActChapter.desc'), newEntityTitle('chapter'), (v) => (chapterAppendToEnd = v));
-		refreshChapterOrderItems = (at) => {
-			const actChapters = pickedAct
-				? this.plugin.indexer.membersOfAct(pickedAct, 'chapter').sort(bySeq)
-				: [];
+		const refreshChapterOrderItems = (at?: number) => {
+			const picked = act.picked();
+			const actChapters = picked ? this.plugin.indexer.membersOfAct(picked, 'chapter').sort(bySeq) : [];
 			chapterOrderPicker.setItems(actChapters.map((ch) => ch.name), at);
 		};
 		refreshChapterOrderItems(this.options.insertIndex);
@@ -3411,7 +3347,7 @@ export class CreateEntityModal extends Modal {
 				.onClick(() =>
 					void this.submitChapter({
 						name,
-						pickedAct,
+						act: act.take,
 						chapterAppendToEnd,
 						insertIndex: chapterOrderPicker.getIndex(),
 						notes,
@@ -3422,7 +3358,7 @@ export class CreateEntityModal extends Modal {
 
 	private async submitChapter(fields: {
 		name: string;
-		pickedAct: EntityRecord | null;
+		act: () => Promise<EntityRecord | null>;
 		chapterAppendToEnd: boolean;
 		insertIndex: number;
 		notes: string;
@@ -3432,15 +3368,8 @@ export class CreateEntityModal extends Modal {
 			new Notice(t('project.createEntity.titleRequired'));
 			return;
 		}
-		if (!fields.pickedAct) {
-			new Notice(
-				t('project.createEntity.anchorRequiredNotice', {
-					anchor: entityLabel(projectRoleType(this.project.config, 'anchor')),
-				})
-			);
-			return;
-		}
-		const act = fields.pickedAct;
+		const act = await fields.act();
+		if (!act) return;
 		// Read before the Book write below — the same query the position
 		// picker's list was built from, so its index lines up with this order.
 		const existingChapterIds =
@@ -3559,95 +3488,60 @@ function sceneIntExtHint(lang: ScriptLanguage): string {
 
 export class SetupProjectModal extends Modal {
 	private name = '';
-	private kind: ProjectKind = DEFAULT_PROJECT_KIND;
-	/** Writer only: Fountain script vs. prose — mutually exclusive per project
-	 *  (see project-kind.ts's `WriterMode` doc comment). Ignored for every
-	 *  other kind. */
-	private writerMode: WriterMode = DEFAULT_WRITER_MODE;
-	/** Writer/Script only: the script's language, defaulting to the interface's. */
+	/** Script only: the script's language, defaulting to the interface's. */
 	private scriptLanguage: ScriptLanguage = SCRIPT_LANGUAGES.find((l) => l === activeLocale()) ?? 'en';
-	/** The tutorial checkbox once the user has set it; until then on only when
-	 *  the vault has neither this type's tutorial project nor a project of this
-	 *  kind (`tutorialDefault`). */
+	/** The tutorial switch once the user has set it; until then on only for a
+	 *  newcomer to this kind of project (`tutorialDefault`). */
 	private tutorial: boolean | null = null;
 
-	/** `kind` preselects the project type (the project manager's per-type
-	 *  "create one" rows). */
-	constructor(private plugin: LoomLoomPlugin, kind: ProjectKind = DEFAULT_PROJECT_KIND) {
+	/** `form` preselects what the project is. */
+	constructor(private plugin: LoomLoomPlugin, private form: ProjectForm = 'player') {
 		super(plugin.app);
-		this.kind = kind;
 	}
 
 	onOpen(): void {
 		this.setTitle(t('project.setup.title'));
-		// Anchored to the top instead of Obsidian's vertical centering: the
-		// modal's height changes with the picked kind (Writer adds its pills),
-		// and centering would move its top edge on every switch.
+		// The rows below the choices change with them; anchored to the top, the
+		// dialog's top edge stays put.
 		this.containerEl.addClass('loom-modal-top');
-		this.render();
+
+		new Setting(this.contentEl).setName(t('project.setup.projectName')).addText((text) => {
+			text.setPlaceholder(t('project.setup.projectNamePlaceholder')).onChange((v) => (this.name = v.trim()));
+			text.inputEl.addEventListener('keydown', (e) => {
+				if (e.key === 'Enter') void this.submit();
+			});
+			window.setTimeout(() => text.inputEl.focus());
+		});
+
+		// What it is decides which types of notes the project holds, so it's
+		// picked up front and stays.
+		const choices = this.contentEl.createDiv({
+			cls: 'loom-choices',
+			attr: { role: 'radiogroup', 'aria-label': t('project.setup.projectType') },
+		});
+		for (const form of PROJECT_FORMS) {
+			const card = choices.createEl('label', { cls: 'loom-choice' });
+			const input = card.createEl('input', { type: 'radio', attr: { name: 'loom-project-form' } });
+			input.checked = form === this.form;
+			input.addEventListener('change', () => {
+				this.form = form;
+				this.renderDetails(details);
+			});
+			setIcon(card.createSpan({ cls: 'loom-icon' }), PROJECT_FORM_META[form].icon);
+			card.createSpan({ cls: 'loom-choice-name', text: projectFormLabel(form) });
+			card.createSpan({ cls: 'loom-choice-desc', text: projectFormDescription(form) });
+		}
+		const details = this.contentEl.createDiv();
+		this.renderDetails(details);
 	}
 
-	private render(): void {
-		this.contentEl.empty();
+	/** What depends on the choice. */
+	private renderDetails(el: HTMLElement): void {
+		el.empty();
+		const { kind, writerMode } = PROJECT_FORM_META[this.form];
 
-		new Setting(this.contentEl)
-			.setName(t('project.setup.projectName'))
-			.addText((text) => {
-				text.setPlaceholder(t('project.setup.projectNamePlaceholder'))
-					.setValue(this.name)
-					.onChange((v) => (this.name = v.trim()));
-				text.inputEl.addEventListener('keydown', (e) => {
-					if (e.key === 'Enter') void this.submit();
-				});
-				window.setTimeout(() => text.inputEl.focus());
-			});
-
-		// The kind decides which entity types the project holds, so it is
-		// picked up front — fixed at creation, not something you switch later.
-		new Setting(this.contentEl)
-			.setName(t('project.setup.projectType'))
-			.setDesc(projectKindDescription(this.kind))
-			.addDropdown((dd) => {
-				for (const kind of PROJECT_KINDS) dd.addOption(kind, projectKindLabel(kind));
-				dd.setValue(this.kind).onChange((v) => {
-					this.kind = v as ProjectKind;
-					this.render();
-				});
-				// The current kind's icon, same one used everywhere else this app
-				// shows a kind (the Projects settings table's Type column) — placed
-				// before the `<select>` so it reads left-to-right as "this kind's
-				// dropdown", and re-created fresh on every `render()` call (which
-				// already fires on every kind change), so it stays in sync for free
-				// with no separate update wiring.
-				const icon = createSpan({ cls: 'loom-setup-kind-icon' });
-				setIcon(icon, PROJECT_KIND_META[this.kind].icon);
-				dd.selectEl.before(icon);
-				// Fixed width for the longest option ("Game Master") as an inline
-				// style (see settings.ts `renderFixedWidthDropdown` for why).
-				dd.selectEl.setCssProps({ width: '17ch' });
-			});
-
-		// Writer's own sub-mode pick — mutually exclusive (never both in one
-		// project, see project-kind.ts), so a `.loom-seg` pill pair same as the
-		// Create/Use pills above rather than a second dropdown.
-		if (this.kind === 'writer') {
-			const modePills = this.contentEl.createDiv({ cls: 'loom-seg loom-setup-mode-pills' });
-			const modePill = (mode: WriterMode, label: string) => {
-				const btn = modePills.createEl('button', {
-					cls: 'loom-seg-btn' + (this.writerMode === mode ? ' loom-seg-on' : ''),
-					text: label,
-				});
-				btn.addEventListener('click', () => {
-					this.writerMode = mode;
-					this.render();
-				});
-			};
-			modePill('script', t('project.setup.pillScript'));
-			modePill('prose', t('project.setup.pillProse'));
-		}
-
-		if (featuresOf(this.kind, this.writerMode).script) {
-			new Setting(this.contentEl)
+		if (this.form === 'writer-script') {
+			new Setting(el)
 				.setName(t('project.setup.scriptLanguage'))
 				.setDesc(t('project.setup.scriptLanguageDesc'))
 				.addDropdown((dd) => {
@@ -3659,16 +3553,7 @@ export class SetupProjectModal extends Modal {
 				});
 		}
 
-		this.contentEl.createEl('p', {
-			cls: 'setting-item-description',
-			text: t('project.setup.holds', {
-				list: typesFor(this.kind, this.writerMode)
-					.map((et) => entityPlural(et))
-					.join(', '),
-			}),
-		});
-
-		new Setting(this.contentEl)
+		new Setting(el)
 			.setName(t('project.setup.tutorial'))
 			.setDesc(t('project.setup.tutorialDesc'))
 			.addToggle((tg) => tg.setValue(this.tutorialOn()).onChange((v) => (this.tutorial = v)));
@@ -3676,21 +3561,14 @@ export class SetupProjectModal extends Modal {
 		// Freemium gate: one project of each kind is free with every feature;
 		// a license key unlocks unlimited projects. Gates NEW creation only —
 		// existing projects are never blocked. See src/license/gating.ts.
-		const blocked = !canCreateProjectOfKind(
-			this.plugin.licenseManager.getTier(),
-			this.plugin.indexer.getProjects(),
-			this.kind
-		);
+		const blocked = !canCreateProjectOfKind(this.plugin.licenseManager.getTier(), this.plugin.indexer.getProjects(), kind);
 		if (blocked) {
-			// Its own `Setting` row (no name, no control) purely so it picks up
-			// the same native top-border separator every other row in this modal
-			// already has — without it, this read as though it belonged to the
-			// "Project type" row right above rather than its own distinct notice.
-			new Setting(this.contentEl).setDesc(
+			// Its own `Setting` row, for the line between it and the rows above.
+			new Setting(el).setDesc(
 				createFragment((frag) => {
 					const box = frag.createDiv({ cls: 'loom-setup-warning' });
 					box.createDiv({
-						text: t('project.setup.alreadyFreeTier', { kind: projectKindLabel(this.kind).toLowerCase() }),
+						text: t('project.setup.alreadyFreeTier', { kind: projectKindLabel(kind).toLowerCase() }),
 					});
 					box.createDiv({ text: t('project.setup.licenseUnlocks') });
 					box.createDiv({ text: t('project.setup.seeSettings') });
@@ -3698,18 +3576,25 @@ export class SetupProjectModal extends Modal {
 			);
 		}
 
-		new Setting(this.contentEl).addButton((btn) =>
-			btn
-				.setButtonText(t('project.setup.createProjectButton'))
-				.setCta()
-				.setDisabled(blocked)
-				.onClick(() => void this.submit())
-		);
+		new Setting(el)
+			.setDesc(
+				t('project.setup.holds', {
+					list: typesFor(kind, writerMode)
+						.map((et) => entityPlural(et))
+						.join(', '),
+				})
+			)
+			.addButton((btn) =>
+				btn
+					.setButtonText(t('project.setup.createProjectButton'))
+					.setCta()
+					.setDisabled(blocked)
+					.onClick(() => void this.submit())
+			);
 	}
 
 	private tutorialOn(): boolean {
-		const kind = tutorialKindFor(this.kind, this.writerMode);
-		return this.tutorial ?? tutorialDefault(this.plugin.indexer.getProjects(), this.kind, kind);
+		return this.tutorial ?? tutorialDefault(this.plugin.indexer.getProjects(), this.form);
 	}
 
 	private async submit(): Promise<void> {
@@ -3718,7 +3603,8 @@ export class SetupProjectModal extends Modal {
 			new Notice(t('project.setup.projectNameRequired'));
 			return;
 		}
-		const root = projectFolderPath(this.plugin.settings.loomRoot, this.kind, name);
+		const { kind, writerMode } = PROJECT_FORM_META[this.form];
+		const root = projectFolderPath(this.plugin.settings.loomRoot, kind, name);
 		if (this.app.vault.getAbstractFileByPath(root)) {
 			new Notice(t('project.setup.projectExists'));
 			return;
@@ -3727,23 +3613,19 @@ export class SetupProjectModal extends Modal {
 		// index or license tier could have changed between opening this modal and
 		// clicking Create.
 		if (
-			!canCreateProjectOfKind(
-				this.plugin.licenseManager.getTier(),
-				this.plugin.indexer.getProjects(),
-				this.kind
-			)
+			!canCreateProjectOfKind(this.plugin.licenseManager.getTier(), this.plugin.indexer.getProjects(), kind)
 		) {
 			new Notice(t('project.setup.alreadyFreeTierNotice'));
 			return;
 		}
 		try {
-			const tutorial = this.tutorialOn() ? tutorialKindFor(this.kind, this.writerMode) : null;
-			const loomFile = await scaffoldProject(this.app, root, this.kind, this.writerMode, this.scriptLanguage);
+			const tutorial = this.tutorialOn();
+			const loomFile = await scaffoldProject(this.app, root, kind, writerMode, this.scriptLanguage);
 			this.plugin.indexer.rebuild();
 			this.close();
 			new Notice(t('project.setup.projectReady'));
 			// With the tutorial on, its project opens first; this one waits.
-			if (tutorial) await this.plugin.startTutorial(tutorial, root);
+			if (tutorial) await this.plugin.startTutorial(this.form, root);
 			else await this.app.workspace.getLeaf('tab').openFile(loomFile);
 		} catch (e) {
 			console.error('Loom Loom: failed to scaffold project', e);
@@ -3791,9 +3673,8 @@ export class ConfirmModal extends Modal {
 		new Setting(this.contentEl)
 			.addButton((btn) => btn.setButtonText(t('project.common.cancel')).onClick(() => this.close()))
 			.addButton((btn) => {
-				// mod-warning by class: setWarning() is deprecated and its
-				// replacement (setDestructive) is 1.13/Catalyst-only.
-				btn.setButtonText(this.confirmText).onClick(() => {
+				if (this.danger) btn.setDestructive();
+				btn.setButtonText(this.confirmText).setCta().onClick(() => {
 					// Obsidian's own `Modal.close()` calls `onClose()`
 					// synchronously on desktop, so a caller wrapping this in a
 					// Promise that reads a flag from inside `onClose` (see
@@ -3804,7 +3685,6 @@ export class ConfirmModal extends Modal {
 					void this.onConfirm();
 					this.close();
 				});
-				btn.buttonEl.addClass(this.danger ? 'mod-warning' : 'mod-cta');
 			});
 	}
 

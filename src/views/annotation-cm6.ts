@@ -9,7 +9,7 @@
 import { StateEffect, Text } from '@codemirror/state';
 import { Decoration, EditorView, GutterMarker, ViewPlugin, ViewUpdate, gutter } from '@codemirror/view';
 import { Notice, setIcon } from 'obsidian';
-import { findAnnotationSpans, newSceneId } from '../fountain';
+import { AnnotationSpan, findAnnotationSpans, newSceneId } from '../fountain';
 import { t } from '../i18n';
 import { CommentEntry } from './script-notes';
 
@@ -57,6 +57,15 @@ interface AnnotationGutterItem {
 	highlighted: boolean;
 }
 
+/** The button beside a marked passage: its look, icon and name, the same in the
+ *  editors' margins and in the printed pages'. */
+export const annotationButtonClass = (highlighted: boolean): string =>
+	highlighted ? 'clickable-icon loom-paper-btn is-active' : 'clickable-icon loom-paper-btn';
+export const annotationIcon = (kind: AnnotationSpan['kind'], unresolved: boolean): string =>
+	kind === 'alt' ? 'arrow-right-left' : unresolved ? 'message-square-dot' : 'message-square';
+export const annotationLabel = (kind: AnnotationSpan['kind']): string =>
+	t(kind === 'comment' ? 'view.script.comment.open' : 'view.script.nextAlternative');
+
 /** `MarkdownField`'s and `FountainField`'s shared annotation-gutter marker —
  *  same icon choices, same doc-identity comparison, differing only in the
  *  CSS class prefix each field's own gutter uses (`loom-fountain`/`loom-md`),
@@ -84,17 +93,13 @@ class AnnotationGutterMarker extends GutterMarker {
 		const wrap = view.dom.doc.body.createSpan({ cls: `${this.classPrefix}-gutter-icons` });
 		wrap.detach();
 		for (const it of this.items) {
-			const btn = wrap.createSpan({
-				cls: it.highlighted
-					? `${this.classPrefix}-gutter-icon ${this.classPrefix}-gutter-icon-highlight`
-					: `${this.classPrefix}-gutter-icon`,
+			const btn = wrap.createEl('button', {
+				cls: annotationButtonClass(it.highlighted),
+				attr: { 'aria-label': annotationLabel(it.kind) },
 			});
 			btn.dataset.loomAnnotationId = it.id;
 			btn.dataset.loomAnnotationKind = it.kind;
-			setIcon(
-				btn,
-				it.kind === 'comment' ? (it.unresolved ? 'message-square-dot' : 'message-square') : 'arrow-right-left'
-			);
+			setIcon(btn, annotationIcon(it.kind, it.unresolved));
 		}
 		return wrap;
 	}

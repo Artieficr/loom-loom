@@ -1852,7 +1852,8 @@ export function relocateBlock(lines: string[], from: number, to: number, insertA
 	lines.splice(from, to - from);
 	if (insertAt > from) insertAt -= to - from;
 	while (insertAt > 0 && lines[insertAt - 1]?.trim() === '') insertAt--;
-	lines.splice(insertAt, 0, '', ...trimTrailingBlankLines(block), '');
+	const after = lines[insertAt]?.trim() === '' ? [] : [''];
+	lines.splice(insertAt, 0, '', ...trimTrailingBlankLines(block), ...after);
 	return lines.join('\n');
 }
 
@@ -1939,7 +1940,11 @@ export function setSceneHeadingParts(
 	if (!scene) return null;
 	const lines = text.split(/\r?\n/);
 	const current = parseSceneHeading(lines[scene.line]);
-	lines[scene.line] = renderSceneHeading({ ...current, ...updates });
+	lines[scene.line] = renderSceneHeading({
+		...current,
+		...updates,
+		location: updates.location?.toUpperCase() ?? current.location,
+	});
 	return lines.join('\n');
 }
 
@@ -2926,7 +2931,8 @@ export function appendAct(text: string, title: string): string {
  *  after the existing (trailing-whitespace-trimmed) text. Shared by every
  *  append op here and in prose.ts. */
 export function appendWithFreshId(text: string, usedIds: Set<string>, line: (id: string) => string): string {
-	return `${text.replace(/\s+$/, '')}\n\n${line(freshLoomId(usedIds))}\n`;
+	const body = text.trimEnd();
+	return `${body === '' ? '' : `${body}\n\n`}${line(freshLoomId(usedIds))}\n`;
 }
 
 /**

@@ -345,7 +345,7 @@ export class SnapshotsModal extends Modal {
 					t('snapshots.deleteAll.button')
 				).open()
 			);
-			btn.buttonEl.addClass('loom-danger-btn');
+			btn.setDestructive();
 		});
 	}
 

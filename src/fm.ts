@@ -117,8 +117,9 @@ export async function writeFmAt(
 	return true;
 }
 
-/** Matches a note's leading frontmatter block (used to split it from the body). */
-export const FRONTMATTER_RE = /^---\r?\n[\s\S]*?\r?\n---(\r?\n|$)/;
+/** Matches a note's leading frontmatter block with the blank lines after it
+ *  (used to split it from the body, which starts at its first word). */
+export const FRONTMATTER_RE = /^---\r?\n[\s\S]*?\r?\n---(\r?\n|$)(?:[ \t]*\r?\n)*/;
 
 /** A note's text without its frontmatter block. */
 export function stripFrontmatter(text: string): string {

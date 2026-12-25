@@ -44,7 +44,20 @@ import { ConfirmModal, TextInputModal, createAction, ensureFolder } from '../pro
 import { IconPickerModal } from './icon-picker';
 import type LoomLoomPlugin from '../main';
 import { LoomReactView } from './react-view';
-import { EntityChip, Icon, SearchableSelect, StartCue, ViewShell, noProjectMessage } from './common';
+import {
+	Caret,
+	CaretButton,
+	EntityChip,
+	Icon,
+	IconButton,
+	MoreButton,
+	NameLink,
+	SearchField,
+	SearchableSelect,
+	StartCue,
+	ViewShell,
+	noProjectMessage,
+} from './common';
 import { TutorialStep, advanceTutorial, currentTutorialStep } from '../tutorial';
 import { recordLabel } from '../display';
 import { resolveProject, useIndexVersion } from './hooks';
@@ -759,26 +772,27 @@ function ImagePicker({
 	return (
 		<div className="loom-map-image-browser">
 			<div className="loom-map-image-bar">
-				<input
-					type="search"
-					placeholder={t('view.map.searchImages', { count: files.length })}
-					value={query}
-					onChange={(e) => setQuery(e.target.value)}
-				/>
+				{files.length > 0 ? (
+					<SearchField
+						placeholder={t('view.map.searchImages', { count: files.length })}
+						value={query}
+						onChange={setQuery}
+					/>
+				) : (
+					<span className="loom-map-image-empty">{t('view.map.nothingImportedYet')}</span>
+				)}
 				<button className="mod-cta" onClick={onImport}>
 					{t('view.map.importImage')}
 				</button>
 			</div>
 			<div className="loom-map-image-grid">
 				{shown.map((f) => (
-					<button key={f.path} className="loom-map-image-tile" title={f.name} onClick={() => onPick(f)}>
+					<button key={f.path} className="loom-map-image-tile" aria-label={f.name} onClick={() => onPick(f)}>
 						<ImageThumb plugin={plugin} file={f} />
 						<span>{f.basename}</span>
 					</button>
 				))}
-				{files.length === 0 ? (
-					<div className="loom-map-image-empty">{t('view.map.nothingImportedYet')}</div>
-				) : shown.length === 0 ? (
+				{shown.length === 0 && files.length > 0 ? (
 					<div className="loom-map-image-empty">{t('common.noMatches')}</div>
 				) : null}
 			</div>
@@ -4341,86 +4355,57 @@ function MapCanvas({ view, projectRoot }: { view: MapView; projectRoot: string |
 		);
 	}
 
-	/**
-	 * The global (empty-space) menu's rows — the draw tools, then labels, then the
-	 * background. Shared by the right-click menu and the empty-map hint, so a new
-	 * map starts with the tools in view. `at` is where a label or image lands.
-	 */
-	const globalMenuRows = (at: () => { x: number; y: number }) => (
-		<>
-			{(
-				[
-					['rect', t('view.map.tool.rectangle'), 'square'],
-					['draw', t('view.map.tool.polygon'), 'loom-vector-polygon'],
-					['road', t('view.map.tool.road'), 'route'],
-				] as const
-			).map(([tool, title, icon]) => (
-				<button
-					key={tool}
-					className="loom-map-menu-row"
-					onClick={() => {
-						setMenu(null);
-						setTool(tool);
-					}}
-				>
-					<Icon name={icon} />
-					<span>{title}</span>
-				</button>
-			))}
-			<div className="loom-map-menu-divider" />
-			<button
-				className="loom-map-menu-row"
-				onClick={() => {
-					setMenu(null);
-					addLabel(at());
-				}}
-			>
-				<Icon name="type" />
-				<span>{t('view.map.addLabel')}</span>
-			</button>
-			<div className="loom-map-menu-divider" />
-			<button
-				className="loom-map-menu-row"
-				onClick={() => {
-					const p = at();
-					setMenu(null);
-					new ImagePickerModal(
-						plugin,
-						importedImages,
-						(f) => void placeImage(f, p),
-						() => {
-							pendingImageAt.current = p;
-							fileInputRef.current?.click();
-						}
-					).open();
-				}}
-			>
-				<Icon name="image" />
-				<span>{t('view.map.backgroundImage')}</span>
-			</button>
-			{/* Icon + swatch only (named by its tooltip), so this row doesn't
-			    widen the menu. */}
-			<div className="loom-map-menu-row loom-map-menu-row-static">
-				<Icon name="paint-bucket" />
-				<input
-					type="color"
-					className="loom-map-color loom-map-bg-color"
-					aria-label={t('view.map.backgroundColor')}
-					// A colour input needs a hex, so the theme default is read off
-					// the canvas itself when the page has no colour of its own.
-					value={pageBg ?? cssColorToHex(wrapRef.current ? getComputedStyle(wrapRef.current).backgroundColor : '')}
-					onChange={(e) => putActive({ bg: e.target.value })}
-				/>
-				<button
-					className="loom-map-icon-btn loom-map-reset"
-					aria-label={t('view.map.resetBackgroundColor')}
-					disabled={!pageBg}
-					onClick={() => putActive({ bg: null })}
-				>
-					<Icon name="rotate-ccw" />
-				</button>
-			</div>
-		</>
+	/** The middle of the view: where a label or a picture picked from the toolbar lands. */
+	const viewMiddle = (): Pt => {
+		const el = wrapRef.current;
+		return toWorld((el?.clientWidth ?? 0) / 2, (el?.clientHeight ?? 0) / 2);
+	};
+	const pickTool = (next: typeof tool) => {
+		cancelDraft();
+		setMenu(null);
+		setTool(next);
+	};
+	const pickImage = (at: Pt) => {
+		setMenu(null);
+		new ImagePickerModal(
+			plugin,
+			importedImages,
+			(f) => void placeImage(f, at),
+			() => {
+				pendingImageAt.current = at;
+				fileInputRef.current?.click();
+			}
+		).open();
+	};
+	const bgInput = (
+		<input
+			type="color"
+			className="loom-map-color loom-map-bg-color"
+			aria-label={t('view.map.backgroundColor')}
+			// A colour input needs a hex, so the theme default is read off
+			// the canvas itself when the page has no colour of its own.
+			value={pageBg ?? cssColorToHex(wrapRef.current ? getComputedStyle(wrapRef.current).backgroundColor : '')}
+			onChange={(e) => putActive({ bg: e.target.value })}
+		/>
+	);
+	const bgReset = (
+		<IconButton
+			icon="rotate-ccw"
+			label={t('view.map.resetBackgroundColor')}
+			disabled={!pageBg}
+			onClick={() => putActive({ bg: null })}
+		/>
+	);
+	const drawTools = [
+		['rect', t('view.map.tool.rectangle'), 'square'],
+		['draw', t('view.map.tool.polygon'), 'loom-vector-polygon'],
+		['road', t('view.map.tool.road'), 'route'],
+	] as const;
+	const menuRow = (icon: string, title: string, onClick: () => void) => (
+		<button key={title} className="loom-map-menu-row" onClick={onClick}>
+			<Icon name={icon} />
+			<span>{title}</span>
+		</button>
 	);
 
 	const menuZone = menu?.kind === 'zone' ? zones.find((z) => z.id === menu.id) ?? null : null;
@@ -4435,6 +4420,32 @@ function MapCanvas({ view, projectRoot }: { view: MapView; projectRoot: string |
 				: menuLabel
 					? screenOf(menuLabel.x, menuLabel.y - menuLabel.size / 2)
 					: null;
+	/** The "⋯" beside whatever is selected: what its right-click menu has. It
+	 *  stands at the top-right corner, and only while that is in view. */
+	const more = ((): { x: number; y: number; open: (e: ReactMouseEvent) => void } | null => {
+		if (tool !== 'select' || menu || dragActive) return null;
+		const beside = (w: Pt, open: (e: ReactMouseEvent) => void) => {
+			const at = screenOf(w.x, w.y);
+			const el = wrapRef.current;
+			if (!el || at.x < 0 || at.y < 0 || at.x > el.clientWidth || at.y > el.clientHeight) return null;
+			return { x: Math.min(at.x + 8, el.clientWidth - 40), y: Math.max(at.y - 34, 6), open };
+		};
+		const zone = zones.find((z) => z.id === selectedZone);
+		if (zone && squishOf(zone) <= 0.5) {
+			const corner = zone.points.reduce((a, b) => (b.x - b.y > a.x - a.y ? b : a));
+			return beside(corner, () =>
+				setMenu({ kind: 'zone', id: zone.id, wx: zoneCenter(zone).x, wy: Math.min(...zone.points.map((p) => p.y)) })
+			);
+		}
+		const label = labels.find((l) => l.id === selectedLabel);
+		if (label)
+			return beside({ x: label.x, y: label.y - label.size / 2 }, () =>
+				setMenu({ kind: 'label', id: label.id, focus: false })
+			);
+		return selImage
+			? beside({ x: selImage.x + selImage.w, y: selImage.y }, (e) => openImageMenu(e, selImage))
+			: null;
+	})();
 	/** Collapses a zone's contents toward its node (or centroid) as it folds. */
 	const squishProps = (z: MapZone): { transform?: string; opacity?: number } => {
 		// A sub-zone folds into its parent's node, and shows when its markers do.
@@ -4652,7 +4663,53 @@ function MapCanvas({ view, projectRoot }: { view: MapView; projectRoot: string |
 	};
 
 	return (
-		<ViewShell view={view} project={project} title={mapsLabel()} railActive="map" tutorialPage="map">
+		<ViewShell
+			view={view}
+			project={project}
+			title={pages.find((p) => p.id === activeId)?.name || mapsLabel()}
+			railActive="maps"
+			tutorialPage="map"
+			titleExtra={
+				<>
+					<SearchableSelect
+						search
+						placeholder={t('view.map.searchPlaceholder')}
+						onQueryChange={setElementQuery}
+						// Everything on the page with a name: locations, named zones and
+						// paths, and free labels — each with its kind as a faded hint.
+						options={[
+							...zones
+								.filter((z) => z.location || (z.named && z.name))
+								.map((z) => ({
+									value: `zone:${z.id}`,
+									label: z.location ? locationName(z.location) : z.name,
+									hint: z.location
+										? t('view.map.searchKind.location')
+										: z.kind === 'road'
+											? t('view.map.searchKind.path')
+											: t('view.map.searchKind.zone'),
+								})),
+							...labels.map((lb) => ({
+								value: `label:${lb.id}`,
+								label: lb.text,
+								hint: t('view.map.searchKind.label'),
+							})),
+						].sort((a, b) => a.label.localeCompare(b.label))}
+						onPick={(value) => {
+							const id = value.slice(value.indexOf(':') + 1);
+							if (value.startsWith('label:')) {
+								const lb = labels.find((l) => l.id === id);
+								if (lb) goToLabel(lb);
+								return;
+							}
+							const z = zones.find((zz) => zz.id === id);
+							if (z) goToZone(z);
+						}}
+					/>
+					<IconButton icon="maximize" name={t('view.map.fitName')} label={t('view.map.fitAllAria')} onClick={fitAll} />
+				</>
+			}
+		>
 			<div className={`loom-map-frame${dragActive ? ' loom-map-frame-dragging' : ''}`}>
 			{/* The padding between the nav rail and the canvas: hovering it opens the
 			    Maps drawer too, so overshooting the edge tab still works. */}
@@ -5206,7 +5263,8 @@ function MapCanvas({ view, projectRoot }: { view: MapView; projectRoot: string |
 												y={minY - 12 / camera.k}
 												textAnchor="middle"
 												className="loom-map-region-label"
-												style={{ fontSize: `${17 / camera.k}px`, fill: darker(fill) }}
+												// Leaning towards the text colour, so it reads on either theme.
+												style={{ fontSize: `${17 / camera.k}px`, fill: `color-mix(in srgb, ${fill}, var(--text-normal))` }}
 											>
 												{region.name}
 											</text>
@@ -5533,83 +5591,68 @@ function MapCanvas({ view, projectRoot }: { view: MapView; projectRoot: string |
 						)
 					: null}
 
-				{/* Top-right controls: fit-all + search, in a row. They step aside
-				    (left) while the Elements drawer is out. */}
-				<div className="loom-map-controls">
-					{/* What Alt, Ctrl and the right button do, for a finger. */}
-					{tool !== 'select' ? (
-						<button
-							className="loom-map-icon-btn loom-touch-only"
-							aria-label={t('view.map.stopDrawing')}
-							onClick={() => {
-								cancelDraft();
-								setTool('select');
-							}}
-						>
-							<Icon name="x" />
-						</button>
-					) : null}
-					<button
-						className={tool === 'corners' ? 'loom-map-icon-btn loom-touch-only loom-filter-active' : 'loom-map-icon-btn loom-touch-only'}
-						aria-label={t('view.map.selectCorners')}
-						onClick={() => {
-							cancelDraft();
-							setMenu(null);
-							setTool('corners');
-						}}
-					>
-						<Icon name="square-dashed-mouse-pointer" />
-					</button>
-					<button
-						className={snapOff ? 'loom-map-icon-btn loom-touch-only' : 'loom-map-icon-btn loom-touch-only loom-filter-active'}
-						aria-label={t('view.map.snapping')}
-						aria-pressed={!snapOff}
-						onClick={() => setSnapOff(!snapOff)}
-					>
-						<Icon name="magnet" />
-					</button>
-					{/* Fit-all sits left of the search, clear of the right edge (where
-					    the Elements drawer's hover strip is). */}
-					<button className="loom-map-icon-btn" aria-label={t('view.map.fitAllAria')} onClick={fitAll}>
-						<Icon name="maximize" />
-					</button>
-					<div className="loom-map-search">
-						<SearchableSelect
-							placeholder={t('view.map.searchPlaceholder')}
-							onQueryChange={setElementQuery}
-							// Everything on the page with a name: locations, named zones and
-							// paths, and free labels — each with its kind as a faded hint.
-							options={[
-								...zones
-									.filter((z) => z.location || (z.named && z.name))
-									.map((z) => ({
-										value: `zone:${z.id}`,
-										label: z.location ? locationName(z.location) : z.name,
-										hint: z.location
-											? t('view.map.searchKind.location')
-											: z.kind === 'road'
-												? t('view.map.searchKind.path')
-												: t('view.map.searchKind.zone'),
-									})),
-								...labels.map((lb) => ({
-									value: `label:${lb.id}`,
-									label: lb.text,
-									hint: t('view.map.searchKind.label'),
-								})),
-							].sort((a, b) => a.label.localeCompare(b.label))}
-							onPick={(value) => {
-								const id = value.slice(value.indexOf(':') + 1);
-								if (value.startsWith('label:')) {
-									const lb = labels.find((l) => l.id === id);
-									if (lb) goToLabel(lb);
-									return;
-								}
-								const z = zones.find((zz) => zz.id === id);
-								if (z) goToZone(z);
-							}}
+				{/* The tools, at the bottom like the ones on Obsidian's own Canvas. */}
+				<div className="loom-map-tools" role="toolbar" aria-label={t('view.map.tools')}>
+					<IconButton
+						icon="mouse-pointer-2"
+						name={t('view.map.tool.select')}
+						label={`${t('view.map.tool.select')}: ${t('view.map.toolHint.select')}`}
+						active={tool === 'select'}
+						onClick={() => pickTool('select')}
+					/>
+					{drawTools.map(([id, name, icon]) => (
+						<IconButton
+							key={id}
+							icon={icon}
+							name={name}
+							label={`${name}: ${t(`view.map.toolHint.${id}`)}`}
+							active={tool === id}
+							onClick={() => pickTool(id)}
 						/>
-					</div>
+					))}
+					<span className="loom-map-sep" />
+					<IconButton
+						icon="type"
+						name={t('view.map.tool.label')}
+						label={t('view.map.addLabel')}
+						onClick={() => {
+							pickTool('select');
+							addLabel(viewMiddle());
+						}}
+					/>
+					<IconButton
+						icon="image"
+						name={t('view.map.tool.image')}
+						label={t('view.map.backgroundImage')}
+						onClick={() => {
+							pickTool('select');
+							pickImage(viewMiddle());
+						}}
+					/>
+					<label className="clickable-icon loom-icon-btn loom-map-bg">
+						<Icon name="paint-bucket" />
+						{bgInput}
+					</label>
+					{pageBg ? bgReset : null}
+					<span className="loom-map-sep" />
+					<IconButton icon="undo-2" label={t('view.map.undo')} onClick={undo} />
+					<IconButton icon="redo-2" label={t('view.map.redo')} onClick={redo} />
+					<IconButton icon="magnet" label={t('view.map.snapping')} active={!snapOff} onClick={() => setSnapOff(!snapOff)} />
+					{/* What Ctrl does, for a finger. */}
+					<IconButton
+						icon="square-dashed-mouse-pointer"
+						label={t('view.map.selectCorners')}
+						active={tool === 'corners'}
+						className="loom-touch-only"
+						onClick={() => pickTool('corners')}
+					/>
 				</div>
+				{more ? (
+					<div className="loom-map-more" style={{ left: more.x, top: more.y }}>
+						<IconButton icon="ellipsis" label={t('common.moreActions')} onClick={more.open} />
+					</div>
+				) : null}
+				{tool !== 'select' ? <div className="loom-map-tip">{t(`view.map.toolHint.${tool}`)}</div> : null}
 
 				{/* Elements drawer (right) — every element on the page grouped by kind,
 				    so nothing is lost even when it's hard to see (an unnamed path, a
@@ -5869,7 +5912,20 @@ function MapCanvas({ view, projectRoot }: { view: MapView; projectRoot: string |
 				    browser (its own window), split by separators. */}
 				{menu?.kind === 'empty' && menuPos ? (
 					<div ref={emptyMenuRef} className="loom-map-menu loom-map-menu-vert" style={{ left: menuPos.x, top: menuPos.y }}>
-						{globalMenuRows(() => menuWorld.current ?? { x: 0, y: 0 })}
+						{drawTools.map(([id, name, icon]) => menuRow(icon, name, () => pickTool(id)))}
+						<div className="loom-map-menu-divider" />
+						{menuRow('type', t('view.map.addLabel'), () => {
+							setMenu(null);
+							addLabel(menuWorld.current ?? viewMiddle());
+						})}
+						{menuRow('image', t('view.map.backgroundImage'), () => pickImage(menuWorld.current ?? viewMiddle()))}
+						{/* Icon + swatch only (named by its tooltip), so this row doesn't
+						    widen the menu. */}
+						<div className="loom-map-menu-row loom-map-menu-row-static">
+							<Icon name="paint-bucket" />
+							{bgInput}
+							{bgReset}
+						</div>
 					</div>
 				) : null}
 
@@ -5890,16 +5946,7 @@ function MapCanvas({ view, projectRoot }: { view: MapView; projectRoot: string |
 				/>
 
 				{tool === 'select' && zones.length === 0 && images.length === 0 && labels.length === 0 ? (
-					<div className="loom-map-hint loom-empty-guide">
-						<div>{t('view.map.rightClickHint')}</div>
-						<div className="loom-map-menu loom-map-menu-vert loom-map-menu-inline">
-							{globalMenuRows(() => {
-								// Labels and images land in the middle of the view.
-								const el = wrapRef.current;
-								return toWorld((el?.clientWidth ?? 0) / 2, (el?.clientHeight ?? 0) / 2);
-							})}
-						</div>
-					</div>
+					<div className="loom-map-hint">{t('view.map.emptyHint')}</div>
 				) : null}
 			</div>
 			</div>
@@ -6153,9 +6200,7 @@ function LabelPanel({
 				onEditEnd={onEditEnd}
 			/>
 			<span className="loom-map-sep" />
-			<button className="loom-map-icon-btn loom-map-danger" aria-label={t('view.map.labelMenu.delete')} onClick={onDelete}>
-				<Icon name="trash-2" />
-			</button>
+			<IconButton icon="trash-2" label={t('view.map.labelMenu.delete')} danger onClick={onDelete} />
 		</div>
 	);
 }
@@ -6276,7 +6321,7 @@ function ZonePanel({
 		<div ref={rootRef} className="loom-map-menu loom-map-zone-menu" style={{ left, top }}>
 			{/* Grip — a drag handle, not a button (no hover box, grab cursor). */}
 			<button
-				className="loom-map-icon-btn loom-map-grip"
+				className="clickable-icon loom-icon-btn loom-map-grip"
 				aria-label={zone.locked ? t('view.map.zoneAria.locked') : t('view.map.zoneAria.moveZone')}
 				disabled={zone.locked}
 				onPointerDown={onGripDown}
@@ -6287,16 +6332,14 @@ function ZonePanel({
 			    the other is kept for when it's switched back. A sub-zone's
 			    location is fixed: it's the sublocation it was made from. */}
 			{zone.parentZone ? null : (
-				<button
-					className="loom-map-icon-btn"
-					aria-label={zone.named ? t('view.map.zoneAria.useLocation') : t('view.map.zoneAria.useName')}
+				<IconButton
+					icon={zone.named ? 'tag' : 'map-pin'}
+					label={zone.named ? t('view.map.zoneAria.useLocation') : t('view.map.zoneAria.useName')}
 					onClick={() => {
 						setEditingLoc(false);
 						onToggleNamed();
 					}}
-				>
-					<Icon name={zone.named ? 'tag' : 'map-pin'} />
-				</button>
+				/>
 			)}
 			{/* Location association — a road is its own zone too, so it can carry
 			    its own location just like a polygon zone (its start/end endpoints
@@ -6341,33 +6384,31 @@ function ZonePanel({
 						}}
 					/>
 					{editingLoc ? (
-						<button
-							className="loom-map-icon-btn"
-							aria-label={t('view.entity.faction.clearLocation')}
+						<IconButton
+							icon="eraser"
+							label={t('view.entity.faction.clearLocation')}
 							onClick={() => {
 								onClearLocation();
 								setEditingLoc(false);
 							}}
-						>
-							<Icon name="eraser" />
-						</button>
+						/>
 					) : null}
 				</div>
 			) : (
 				<div className="loom-map-loc">
 					<EntityChip plugin={plugin} record={locationRecord} label={locationName} onOpen={onOpenLocation} />
 					{zone.parentZone ? (
-						<button className="loom-map-icon-btn" aria-label={t('view.map.zoneAria.turnBackIntoNode')} onClick={onRevertSub}>
-							<Icon name="circle-dot" />
-						</button>
+						<IconButton
+							icon="circle-dot"
+							label={t('view.map.zoneAria.turnBackIntoNode')}
+							onClick={onRevertSub}
+						/>
 					) : (
-						<button
-							className="loom-map-icon-btn"
-							aria-label={t('view.map.zoneAria.changeLocation')}
+						<IconButton
+							icon="square-pen"
+							label={t('view.map.zoneAria.changeLocation')}
 							onClick={() => setEditingLoc(true)}
-						>
-							<Icon name="square-pen" />
-						</button>
+						/>
 					)}
 				</div>
 			)}
@@ -6375,13 +6416,12 @@ function ZonePanel({
 			{/* Sublocations of the zone’s location, shown as nodes inside it. */}
 			{sublocations.length > 0 ? (
 				<div className="loom-map-palette">
-					<button
-						className={openPanel === 'subs' ? 'loom-map-icon-btn loom-filter-active' : 'loom-map-icon-btn'}
-						aria-label={t('view.map.zoneAria.sublocationsInZone')}
+					<IconButton
+						icon="list"
+						label={t('view.map.zoneAria.sublocationsInZone')}
+						active={openPanel === 'subs'}
 						onClick={() => togglePanel('subs')}
-					>
-						<Icon name="list" />
-					</button>
+					/>
 					{openPanel === 'subs' ? (
 						<ZonePinList
 							columnLabel={t('view.map.columnLocation')}
@@ -6401,13 +6441,12 @@ function ZonePanel({
 			) : null}
 			{/* Doors: portal links to other map pages. */}
 			<div className="loom-map-palette">
-				<button
-					className={openPanel === 'doors' ? 'loom-map-icon-btn loom-filter-active' : 'loom-map-icon-btn'}
-					aria-label={t('view.map.zoneAria.doorsToOtherMaps')}
+				<IconButton
+					icon="door-open"
+					label={t('view.map.zoneAria.doorsToOtherMaps')}
+					active={openPanel === 'doors'}
 					onClick={() => togglePanel('doors')}
-				>
-					<Icon name="door-open" />
-				</button>
+				/>
 				{openPanel === 'doors' ? (
 					<ZonePinList
 						columnLabel={t('view.map.columnMap')}
@@ -6427,13 +6466,12 @@ function ZonePanel({
 			</div>
 			{/* Items dropped inside the zone. */}
 			<div className="loom-map-palette">
-				<button
-					className={openPanel === 'items' ? 'loom-map-icon-btn loom-filter-active' : 'loom-map-icon-btn'}
-					aria-label={t('view.map.zoneAria.itemsInZone')}
+				<IconButton
+					icon="gem"
+					label={t('view.map.zoneAria.itemsInZone')}
+					active={openPanel === 'items'}
 					onClick={() => togglePanel('items')}
-				>
-					<Icon name="gem" />
-				</button>
+				/>
 				{openPanel === 'items' ? (
 					<ZonePinList
 						columnLabel={t('view.map.columnItem')}
@@ -6468,13 +6506,12 @@ function ZonePanel({
 				</label>
 			) : null}
 			<div className="loom-map-palette">
-				<button
-					className={openPanel === 'style' ? 'loom-map-icon-btn loom-filter-active' : 'loom-map-icon-btn'}
-					aria-label={t('view.map.zoneAria.style')}
+				<IconButton
+					icon="palette"
+					label={t('view.map.zoneAria.style')}
+					active={openPanel === 'style'}
 					onClick={() => togglePanel('style')}
-				>
-					<Icon name="palette" />
-				</button>
+				/>
 				{openPanel === 'style' ? (
 					<div className="loom-map-palette-pop">
 						{/* Presets: a polygon's terrain (colour + texture), a path's kind. */}
@@ -6486,39 +6523,36 @@ function ZonePanel({
 											const ps = PATH_STYLES[key];
 											const color = ps.color ?? plugin.settings.mapsColor;
 											return (
-												<button
+												<IconButton
+													icon={ps.icon}
+													label={t(`view.map.pathStyle.${key}`)}
+													active={zone.terrain === ps.texture}
 													key={key}
-													className={zone.terrain === ps.texture ? 'loom-map-icon-btn loom-filter-active' : 'loom-map-icon-btn'}
-													aria-label={t(`view.map.pathStyle.${key}`)}
 													onClick={() => onPreset({ color, alpha: ps.alpha, terrain: ps.texture })}
-												>
-													<Icon name={ps.icon} />
-												</button>
+												/>
 											);
 										})
 									: (
 										<>
-											<button
-												className={zone.terrain === null ? 'loom-map-icon-btn loom-filter-active' : 'loom-map-icon-btn'}
-												aria-label={t('view.map.terrain.plain')}
+											<IconButton
+												icon="square"
+												label={t('view.map.terrain.plain')}
+												active={zone.terrain === null}
 												// Plain = the map's own default look, not just "no texture".
 												onClick={() =>
 													onPreset({ terrain: null, color: plugin.settings.mapsColor, alpha: DEFAULT_ALPHA })
 												}
-											>
-												<Icon name="square" />
-											</button>
+											/>
 											{(Object.keys(TERRAINS) as Terrain[]).map((key) => (
-												<button
+												<IconButton
+													icon={TERRAINS[key].icon}
+													label={t(`view.map.terrain.${key}`)}
+													active={zone.terrain === key}
 													key={key}
-													className={zone.terrain === key ? 'loom-map-icon-btn loom-filter-active' : 'loom-map-icon-btn'}
-													aria-label={t(`view.map.terrain.${key}`)}
 													onClick={() =>
 														onPreset({ terrain: key, color: TERRAINS[key].color, alpha: TERRAINS[key].alpha })
 													}
-												>
-													<Icon name={TERRAINS[key].icon} />
-												</button>
+												/>
 											))}
 										</>
 									)}
@@ -6544,13 +6578,11 @@ function ZonePanel({
 								step={1}
 								onChange={(v) => onAlpha(Math.round(v) / 100)}
 							/>
-							<button
-								className="loom-map-icon-btn loom-map-reset"
-								aria-label={t('view.map.zoneAria.resetTransparency')}
+							<IconButton
+								icon="rotate-ccw"
+								label={t('view.map.zoneAria.resetTransparency')}
 								onClick={onResetAlpha}
-							>
-								<Icon name="rotate-ccw" />
-							</button>
+							/>
 						</div>
 						{isRoad ? (
 							<div className="loom-map-palette-row">
@@ -6563,46 +6595,35 @@ function ZonePanel({
 									max={SIZE_MAX}
 									onChange={onWidth}
 								/>
-								<button
-									className="loom-map-icon-btn loom-map-reset"
-									aria-label={t('view.map.zoneAria.resetWidth')}
+								<IconButton
+									icon="rotate-ccw"
+									label={t('view.map.zoneAria.resetWidth')}
 									onClick={onResetWidth}
-								>
-									<Icon name="rotate-ccw" />
-								</button>
+								/>
 							</div>
 						) : null}
 					</div>
 				) : null}
 			</div>
 			<span className="loom-map-sep" />
-			<button className="loom-map-icon-btn" aria-label={t('view.map.zoneAria.bringToFront')} onClick={onFront}>
-				<Icon name="arrow-up-to-line" />
-			</button>
-			<button className="loom-map-icon-btn" aria-label={t('view.map.zoneAria.sendToBack')} onClick={onBack}>
-				<Icon name="arrow-down-to-line" />
-			</button>
+			<IconButton icon="arrow-up-to-line" label={t('view.map.zoneAria.bringToFront')} onClick={onFront} />
+			<IconButton icon="arrow-down-to-line" label={t('view.map.zoneAria.sendToBack')} onClick={onBack} />
 			<span className="loom-map-sep" />
-			<button
-				className={zone.locked ? 'loom-map-icon-btn loom-filter-active' : 'loom-map-icon-btn'}
-				aria-label={zone.locked ? t('view.map.zoneAria.unlockZone') : t('view.map.zoneAria.lockZone')}
+			<IconButton
+				icon={zone.locked ? 'lock' : 'lock-open'}
+				label={zone.locked ? t('view.map.zoneAria.unlockZone') : t('view.map.zoneAria.lockZone')}
+				active={zone.locked}
 				onClick={onToggleLock}
-			>
-				<Icon name={zone.locked ? 'lock' : 'lock-open'} />
-			</button>
+			/>
 			<span className="loom-map-sep" />
-			<button
-				className="loom-map-icon-btn loom-map-danger"
-				aria-label={t('view.map.zoneAria.deleteZone')}
-				onClick={onDelete}
-			>
-				<Icon name="trash-2" />
-			</button>
+			<IconButton icon="trash-2" label={t('view.map.zoneAria.deleteZone')} danger onClick={onDelete} />
 		</div>
 	);
 }
 
 type Drawer = 'maps' | 'elements';
+/** Up to this many maps are seen at a glance, without a search. */
+const FEW_PAGES = 6;
 const DRAWER_MODE_KEY = 'loom-map-drawer-click';
 
 /** A drawer's root classes: pinned stays out; click mode turns hover-opening
@@ -6619,10 +6640,24 @@ const drawerClass = (right: boolean, pinned: boolean, clickMode: boolean, open: 
 		.join(' ');
 
 /** In click mode, a click on the drawer's tab or hover margin (not its card)
- *  toggles it. */
-const drawerTabClick = (clickMode: boolean, onToggleOpen: () => void) => (e: ReactMouseEvent<HTMLDivElement>) => {
-	if (clickMode && !(e.target as HTMLElement).closest('.loom-map-panel-inner')) onToggleOpen();
-};
+ *  toggles it; where it opens on hover, a click on the tab keeps it out. */
+const drawerTabClick =
+	(clickMode: boolean, onToggleOpen: () => void, togglePin: () => void) => (e: ReactMouseEvent<HTMLDivElement>) => {
+		const at = e.target as HTMLElement;
+		if (at.closest('.loom-map-panel-inner')) return;
+		if (clickMode) onToggleOpen();
+		else if (at.closest('.loom-map-panel-edge')) togglePin();
+	};
+
+/** A drawer's tab at the edge of the map, with its name. */
+function DrawerTab({ icon, name, out }: { icon: string; name: string; out: boolean }) {
+	return (
+		<button className="clickable-icon loom-edge-tab loom-map-panel-edge" aria-expanded={out}>
+			<Icon name={icon} />
+			<span>{name}</span>
+		</button>
+	);
+}
 
 /** A drawer header's opening-mode + pin buttons. */
 function DrawerButtons({
@@ -6638,20 +6673,18 @@ function DrawerButtons({
 }) {
 	return (
 		<>
-			<button
-				className="loom-map-icon-btn"
-				aria-label={clickMode ? t('view.map.drawerMode.click') : t('view.map.drawerMode.hover')}
+			<IconButton
+				icon="mouse-pointer-click"
+				label={clickMode ? t('view.map.drawerMode.click') : t('view.map.drawerMode.hover')}
+				active={clickMode}
 				onClick={onToggleMode}
-			>
-				<Icon name={clickMode ? 'target' : 'circle-dot'} />
-			</button>
-			<button
-				className={pinned ? 'loom-map-icon-btn loom-filter-active' : 'loom-map-icon-btn'}
-				aria-label={pinned ? t('view.map.unpinPanel') : t('view.map.pinPanelOpen')}
+			/>
+			<IconButton
+				icon="pin"
+				label={pinned ? t('view.map.unpinPanel') : t('view.map.pinPanelOpen')}
+				active={pinned}
 				onClick={onPin}
-			>
-				<Icon name={pinned ? 'pin' : 'pin-off'} />
-			</button>
+			/>
 		</>
 	);
 }
@@ -6660,7 +6693,7 @@ function DrawerButtons({
  *  pin button); rows, buttons and fields keep their own right-click. */
 function pinOnEmptyRightClick(togglePin: () => void) {
 	return (e: ReactMouseEvent<HTMLDivElement>) => {
-		if ((e.target as HTMLElement).closest('button, input, .loom-map-page-row')) return;
+		if ((e.target as HTMLElement).closest('button:not(.loom-map-panel-edge), input, .loom-map-page-row')) return;
 		e.preventDefault();
 		togglePin();
 	};
@@ -6701,7 +6734,7 @@ function ElementsPanel({
 	return (
 		<div
 			className={drawerClass(true, pinned, clickMode, open)}
-			onClick={drawerTabClick(clickMode, onToggleOpen)}
+			onClick={drawerTabClick(clickMode, onToggleOpen, () => setPinned((v) => !v))}
 			onContextMenu={pinOnEmptyRightClick(() => setPinned((v) => !v))}
 			data-tutorial-target={tutorialLit ? '' : undefined}
 		>
@@ -6722,7 +6755,8 @@ function ElementsPanel({
 					return (
 						<div key={g.key} className="loom-map-elements-group">
 							<button
-								className="loom-map-elements-head"
+								className="clickable-icon loom-map-elements-head"
+								aria-expanded={!isCollapsed}
 								onClick={() =>
 									setCollapsed((cur) => {
 										const next = new Set(cur);
@@ -6732,7 +6766,7 @@ function ElementsPanel({
 									})
 								}
 							>
-								<Icon name={isCollapsed ? 'chevron-right' : 'chevron-down'} />
+								<Caret open={!isCollapsed} />
 								<span>{g.title}</span>
 								<span className="loom-map-elements-count">{g.items.length}</span>
 							</button>
@@ -6744,7 +6778,7 @@ function ElementsPanel({
 										.map((it) => (
 											<button
 												key={it.key}
-												className={it.active ? 'loom-map-elements-row loom-map-elements-row-on' : 'loom-map-elements-row'}
+												className={it.active ? 'clickable-icon loom-map-elements-row is-active' : 'clickable-icon loom-map-elements-row'}
 												onClick={it.onPick}
 											>
 												<span>{it.label}</span>
@@ -6759,9 +6793,7 @@ function ElementsPanel({
 				) : null}
 			</div>
 			</div>
-			<div className="loom-map-panel-edge" aria-hidden="true">
-				<Icon name="file-box" />
-			</div>
+			<DrawerTab icon="shapes" name={t('view.map.elementsPanel.title')} out={pinned || open} />
 		</div>
 	);
 }
@@ -6867,7 +6899,9 @@ function MapsPanel({
 					onRename(id, suggestion);
 					setRenaming(null);
 				},
-				t('view.map.createNamed', { name: suggestion })
+				t('view.map.createNamed', { name: suggestion }),
+				undefined,
+				false
 			).open();
 			return;
 		}
@@ -6888,8 +6922,7 @@ function MapsPanel({
 			else n.add(id);
 			return n;
 		});
-	const openMenu = (e: ReactMouseEvent<HTMLElement>, p: MapPage) => {
-		e.preventDefault();
+	const pageMenu = (p: MapPage): ObsidianMenu => {
 		const menu = new ObsidianMenu();
 		menu.addItem((i) => i.setTitle(t('view.map.newMapInside')).setIcon('plus').onClick(() => onCreate(p.id)));
 		menu.addItem((i) => i.setTitle(t('view.list.rename')).setIcon('pencil').onClick(() => startRename(p)));
@@ -6897,6 +6930,7 @@ function MapsPanel({
 			i
 				.setTitle(t('project.common.delete'))
 				.setIcon('trash-2')
+				.setWarning(true)
 				.onClick(() =>
 					new ConfirmModal(
 						plugin.app,
@@ -6910,9 +6944,10 @@ function MapsPanel({
 		// Keep the panel from auto-hiding while the menu is up.
 		setMenuOpen(true);
 		menu.onHide(() => setMenuOpen(false));
-		menu.showAtMouseEvent(e.nativeEvent);
+		return menu;
 	};
 
+	const nested = pages.some((p) => p.parentId !== null);
 	const row = (p: MapPage, depth: number, flat: boolean): ReactElement => {
 		const kids = flat ? [] : childrenOf(p.id);
 		const isCollapsed = collapsed.has(p.id);
@@ -6954,23 +6989,20 @@ function MapsPanel({
 						if (renaming !== p.id) onSwitch(p.id);
 					}}
 					onDoubleClick={() => startRename(p)}
-					onContextMenu={(e) => openMenu(e, p)}
+					onContextMenu={(e) => {
+						e.preventDefault();
+						pageMenu(p).showAtMouseEvent(e.nativeEvent);
+					}}
 				>
 					{kids.length > 0 ? (
-						<button
-							className="loom-map-page-caret"
-							aria-label={isCollapsed ? t('view.map.expand') : t('view.map.collapse')}
-							onClick={(e) => {
-								e.stopPropagation();
-								toggleCollapse(p.id);
-							}}
-						>
-							<Icon name={isCollapsed ? 'chevron-right' : 'chevron-down'} />
-						</button>
-					) : (
+						<CaretButton
+							open={!isCollapsed}
+							label={isCollapsed ? t('common.expand') : t('common.collapse')}
+							onClick={() => toggleCollapse(p.id)}
+						/>
+					) : nested ? (
 						<span className="loom-map-page-caret-empty" />
-					)}
-					<Icon name="map" />
+					) : null}
 					{renaming === p.id ? (
 						<input
 							className="loom-map-page-rename"
@@ -6987,7 +7019,10 @@ function MapsPanel({
 							onClick={(e) => e.stopPropagation()}
 						/>
 					) : (
-						<span className="loom-map-page-name">{p.name}</span>
+						<>
+							<NameLink text={p.name} onOpen={() => onSwitch(p.id)} />
+							<MoreButton menu={() => pageMenu(p)} />
+						</>
 					)}
 				</div>
 				{kids.length > 0 && !isCollapsed ? kids.map((k) => row(k, depth + 1, false)) : null}
@@ -7001,16 +7036,14 @@ function MapsPanel({
 	return (
 		<div
 			className={drawerClass(false, forceOpen, clickMode, open)}
-			onClick={drawerTabClick(clickMode, onToggleOpen)}
+			onClick={drawerTabClick(clickMode, onToggleOpen, () => setPinned((v) => !v))}
 			onContextMenu={pinOnEmptyRightClick(() => setPinned((v) => !v))}
 		>
 			<div className="loom-map-panel-inner">
 				<div className="loom-map-panel-head">
 					<span className="loom-map-panel-title">{mapsLabel()}</span>
 					<div className="loom-shell-spacer" />
-					<button className="loom-map-icon-btn" aria-label={t('view.map.newMap')} onClick={() => onCreate(null)}>
-						<Icon name="plus" />
-					</button>
+					<IconButton icon="plus" label={t('view.map.newMap')} onClick={() => onCreate(null)} />
 					<DrawerButtons
 						pinned={pinned}
 						onPin={() => setPinned((v) => !v)}
@@ -7018,13 +7051,9 @@ function MapsPanel({
 						onToggleMode={onToggleMode}
 					/>
 				</div>
-				<input
-					className="loom-map-panel-search"
-					type="text"
-					placeholder={t('view.map.searchMapsPlaceholder')}
-					value={query}
-					onChange={(e) => setQuery(e.target.value)}
-				/>
+				{pages.length > FEW_PAGES ? (
+					<SearchField placeholder={t('view.map.searchMapsPlaceholder')} value={query} onChange={setQuery} />
+				) : null}
 				<div
 					className="loom-map-panel-list"
 					onDragOver={(e) => {
@@ -7044,9 +7073,7 @@ function MapsPanel({
 					{pages.length === 0 ? <div className="loom-map-panel-empty">{t('view.map.noMaps')}</div> : null}
 				</div>
 			</div>
-			<div className="loom-map-panel-edge" aria-hidden="true">
-				<Icon name="map" />
-			</div>
+			<DrawerTab icon="map" name={mapsLabel()} out={forceOpen || open} />
 		</div>
 	);
 }

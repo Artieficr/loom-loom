@@ -5,6 +5,7 @@ import { FountainFieldHandle } from './fountain-field';
 import { t } from '../i18n';
 import type { App } from 'obsidian';
 import { ConfirmModal } from '../project';
+import { IconButton } from './ui';
 
 /**
  * The modular branch editor's DRAFT overlay: `position: fixed` opaque panels
@@ -201,7 +202,7 @@ export function BranchOverlay({
 	const [obscureRect, setObscureRect] = useState<{ right: number; bottom: number } | null>(null);
 	const destroyedRef = useRef(false);
 	const syncQueuedRef = useRef(false);
-	/** Each currently-open draft's own `.loom-branch-card-draft` DOM node,
+	/** Each currently-open draft's own `.loom-branch-card` DOM node,
 	 *  keyed by its own id — used only by the outside-click cancel effect
 	 *  right below. Plain callback-ref map, not React state: nothing here
 	 *  needs to trigger a re-render on its own. */
@@ -452,7 +453,7 @@ export function BranchOverlay({
 			const windowHeight = clipRect.bottom - clipRect.top;
 			let obscureRight = 0;
 			let obscureBottom = 0;
-			for (const panelEl of wrap.querySelectorAll<HTMLElement>('.loom-script-nav-toggle, .loom-script-nav')) {
+			for (const panelEl of wrap.querySelectorAll<HTMLElement>('.loom-script-nav')) {
 				const panelRect = panelEl.getBoundingClientRect();
 				obscureRight = Math.max(obscureRight, Math.min(windowWidth, panelRect.right - clipRect.left));
 				obscureBottom = Math.max(obscureBottom, Math.min(windowHeight, panelRect.bottom - clipRect.top));
@@ -693,7 +694,7 @@ export function BranchOverlay({
 				return (
 					<div
 						key={dr.draftId}
-						className="loom-branch-card loom-branch-card-draft"
+						className="loom-branch-card"
 						style={{ top: dr.top, left: dr.left, width: dr.width, height: 'auto' }}
 						ref={(el) => {
 							if (el) draftElsRef.current.set(draft.id, el);
@@ -703,60 +704,51 @@ export function BranchOverlay({
 							if (e.key === 'Escape') onDismissDraft(draft.id);
 						}}
 					>
-						<div className="loom-branch-card-header">
-							<div className="loom-branch-label-row">
-								<input
-									type="text"
-									className="loom-branch-input loom-branch-title-input"
-									placeholder={t('view.script.branch.titlePlaceholder')}
-									value={draft.title}
-									autoFocus
-									onChange={(e) => onDraftField(draft.id, { title: e.target.value })}
-								/>
-								<button
-									type="button"
-									className="clickable-icon loom-branch-draft-dismiss"
-									aria-label={t('common.remove')}
-									onClick={() => onDismissDraft(draft.id)}
-								>
-									✕
-								</button>
-							</div>
-							<div className="loom-branch-combo-row">
-								<input
-									type="text"
-									className="loom-branch-input"
-									placeholder={t('view.script.branch.identifierPlaceholder')}
-									value={draft.identifier}
-									onChange={(e) => onDraftField(draft.id, { identifier: e.target.value })}
-								/>
-								<input
-									type="text"
-									className="loom-branch-input"
-									placeholder={t('view.script.branch.subidentifierPlaceholder')}
-									value={draft.subidentifier}
-									onChange={(e) => onDraftField(draft.id, { subidentifier: e.target.value })}
-								/>
-								<input
-									type="text"
-									className="loom-branch-input loom-branch-number-input"
-									placeholder={
-										numberPreview !== null ? String(numberPreview) : t('view.script.branch.numberPlaceholder')
-									}
-									value={draft.numberOverride}
-									onChange={(e) => onDraftField(draft.id, { numberOverride: e.target.value })}
-								/>
-							</div>
-							<div className="loom-branch-draft-actions">
-								<button
-									type="button"
-									className="mod-cta loom-branch-create-btn"
-									disabled={!ready}
-									onClick={() => onCreateDraft(draft.id)}
-								>
-									{t('view.script.branch.createButton')}
-								</button>
-							</div>
+						<div className="loom-branch-label-row">
+							<input
+								type="text"
+								className="loom-branch-input loom-branch-title-input"
+								placeholder={t('view.script.branch.titlePlaceholder')}
+								value={draft.title}
+								autoFocus
+								onChange={(e) => onDraftField(draft.id, { title: e.target.value })}
+							/>
+							<IconButton icon="x" label={t('common.remove')} onClick={() => onDismissDraft(draft.id)} />
+						</div>
+						<div className="loom-branch-combo-row">
+							<input
+								type="text"
+								className="loom-branch-input"
+								placeholder={t('view.script.branch.identifierPlaceholder')}
+								value={draft.identifier}
+								onChange={(e) => onDraftField(draft.id, { identifier: e.target.value })}
+							/>
+							<input
+								type="text"
+								className="loom-branch-input"
+								placeholder={t('view.script.branch.subidentifierPlaceholder')}
+								value={draft.subidentifier}
+								onChange={(e) => onDraftField(draft.id, { subidentifier: e.target.value })}
+							/>
+							<input
+								type="text"
+								className="loom-branch-input loom-branch-number-input"
+								placeholder={
+									numberPreview !== null ? String(numberPreview) : t('view.script.branch.numberPlaceholder')
+								}
+								value={draft.numberOverride}
+								onChange={(e) => onDraftField(draft.id, { numberOverride: e.target.value })}
+							/>
+						</div>
+						<div className="loom-branch-draft-actions">
+							<button
+								type="button"
+								className="mod-cta loom-branch-create-btn"
+								disabled={!ready}
+								onClick={() => onCreateDraft(draft.id)}
+							>
+								{t('view.script.branch.createButton')}
+							</button>
 						</div>
 					</div>
 				);

@@ -465,9 +465,9 @@ function renderWindow(plugin: LoomLoomPlugin, state: ProjectState, el: HTMLEleme
 	}
 	if (anyMissing) legend.push([t('outsideDelete.checkAgain'), t('outsideDelete.checkAgainDesc')]);
 	for (const [name, desc] of legend) {
-		const line = card.createEl('p', { cls: 'loom-choice-desc' });
+		const line = card.createEl('p', { cls: 'loom-od-choice' });
 		line.createEl('strong', { text: name });
-		line.appendText(` — ${desc}`);
+		line.appendText(`: ${desc}`);
 	}
 
 	const button = (parent: HTMLElement, action: Action, paths: string[], forAll = false) => {
@@ -475,8 +475,10 @@ function renderWindow(plugin: LoomLoomPlugin, state: ProjectState, el: HTMLEleme
 		// A row with no kept copy can only come back from the trash.
 		const fromTrash = action === 'putBack' && !forAll && state.rows.get(paths[0])?.row.copy === null;
 		const label = t(fromTrash ? 'outsideDelete.restoreFromTrash' : forAll ? all : single);
-		// Removing text is the destructive one — red; everything else accent.
-		const btn = parent.createEl('button', { cls: action === 'removeText' ? 'mod-warning' : 'mod-cta', text: label });
+		const btn = parent.createEl('button', { text: label });
+		btn.toggleClass('mod-destructive', action === 'removeText');
+		// The safe way out stands out, once: for the only note, or for all of them.
+		btn.toggleClass('mod-cta', action === 'putBack' && paths.length === entries.length);
 		btn.disabled = state.busy;
 		btn.addEventListener('click', () =>
 			void run(plugin, state, async () => {
@@ -540,7 +542,7 @@ function renderWindow(plugin: LoomLoomPlugin, state: ProjectState, el: HTMLEleme
  *  the same type, picked from the project — for a note renamed or replaced
  *  outside Loom, where Clean up would throw the references away. */
 function linkToButton(plugin: LoomLoomPlugin, state: ProjectState, parent: HTMLElement, row: Row): void {
-	const btn = parent.createEl('button', { cls: 'mod-cta', text: t('outsideDelete.linkTo') });
+	const btn = parent.createEl('button', { text: t('outsideDelete.linkTo') });
 	btn.disabled = state.busy;
 	btn.addEventListener('click', () => {
 		const candidates = plugin.indexer

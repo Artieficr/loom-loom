@@ -1,31 +1,37 @@
+import type { TFile } from 'obsidian';
 import { CSSProperties, Fragment, ReactElement } from 'react';
 import {
-	BOOK_ICON,
-	ENTITY_META,
-	EntityType,
+	type EntityRecord,
+	type EntityType,
 	LOOM_EXTENSION,
-	MAPS_ICON,
-	SCRIPT_ICON,
-	PC_GROUP_ICON,
 	VIEW_GRAPH,
-	VIEW_GROUP,
 	VIEW_HOME,
-	VIEW_LIST,
-	VIEW_MAP,
-	bookLabel,
-	entityPlural,
-	mapsLabel,
-	scriptLabel,
+	VIEW_PROJECTS,
+	entityLabel,
+	newEntityTitle,
 } from '../types';
-import { groupNameOf } from '../calendar';
-import { features, projectTypes } from '../project-kind';
+import { CreateEntityModal, createMenu } from '../project';
+import { projectRoleType } from '../project-kind';
+import { locationLabel, recordLabel } from '../display';
 import { LoomFileReactView } from './react-view';
-import { Icon, NavRail, StartCue, TutorialSpotlight, tutorialCueText } from './common';
+import { projectMenu } from './projects-view';
+import {
+	AddButton,
+	EntityChip,
+	Icon,
+	IconButton,
+	MoreButton,
+	NavRail,
+	SearchableSelect,
+	StartCue,
+	TutorialSpotlight,
+	projectPlaces,
+	showUnder,
+	tutorialCueText,
+} from './common';
 import { currentTutorialStep, tutorialRouteKey } from '../tutorial';
 import { useIndexVersion, useVaultFileText } from './hooks';
 import { mapPageCount, mapsFilePath } from './map-view';
-import { createScriptFile } from './script-buffer';
-import { createBookFile } from './book-view';
 import { t } from '../i18n';
 import type LoomLoomPlugin from '../main';
 
@@ -56,6 +62,9 @@ export class HomeView extends LoomFileReactView {
 	}
 }
 
+/** How many of the notes last worked on Home offers. */
+const RECENT = 6;
+
 /**
  * The project's map-page count for the wheel's Maps entry. Maps live in a JSON
  * file, not in the entity index, so this reads that file directly and re-reads it
@@ -77,109 +86,35 @@ function Home({ view }: { view: HomeView }) {
 		return <div className="loom-empty">{t('view.home.loadingProject')}</div>;
 	}
 
-	const state = { project: project.root };
-	const openList = (type: EntityType) => view.navigateTo(VIEW_LIST, { ...state, entityType: type });
-
 	// The tutorial goes on through the satellite leading to its step.
 	const tutorialStep = currentTutorialStep(project.config);
 	const tutorialSatellite = tutorialStep ? tutorialRouteKey(tutorialStep, project.config) : null;
 
-	// The wheel's satellites: Group first (12 o'clock), then the entity types
-	// clockwise in their canonical order. Positions distribute evenly, so a
-	// future entry just narrows the angle step. Each carries its node color
-	// (Group wears the faction color, like its chips).
-	const satellites: {
-		key: string;
-		icon: string;
-		label: string;
-		color: string;
-		count?: number;
-		open: () => void;
-	}[] = [
-		// The script takes the 12 o'clock slot the Group holds in the other
-		// kinds, so every entity satellite below keeps its usual place. It counts
-		// its scenes — the one satellite that isn't an entity list.
-		...(features(project.config).script
-			? [
-					{
-						key: 'script',
-						icon: SCRIPT_ICON,
-						label: scriptLabel(),
-						color: plugin.settings.groupColor,
-						// No count: a project has exactly one script, so "1" is noise.
-						open: () => void createScriptFile(plugin, project).then((f) => view.openLoomFile(f.path)),
-					},
-				]
-			: []),
-		// Writer/Prose's own 12 o'clock entry, mirroring Script's — mutually
-		// exclusive with it (never both in one project), same slot. Like
-		// Script, a project has exactly one Book, so no count (noise).
-		// Chapters keep their own normal entry further down the wheel too —
-		// this is a separate "whole book" entry point, not a replacement for it.
-		...(project.config.kind === 'writer' && project.config.writerMode === 'prose'
-			? [
-					{
-						key: 'book',
-						icon: BOOK_ICON,
-						label: bookLabel(),
-						color: plugin.settings.groupColor,
-						// No count: a project has exactly one Book, so "1" is noise —
-						// same reasoning as Script's own entry above.
-						open: () => void createBookFile(plugin, project).then((f) => view.openLoomFile(f.path)),
-					},
-				]
-			: []),
-		// The Group is the party — it only exists in kinds that have one.
-		...(features(project.config).group
-			? [
-					{
-						key: 'group',
-						icon: PC_GROUP_ICON,
-						label: groupNameOf(project.config),
-						color: plugin.settings.groupColor,
-						count: plugin.indexer.getGroupMembers(project.root).length,
-						open: () =>
-							view.navigateTo(VIEW_GROUP, {
-								...state,
-								origin: { type: view.getViewType(), state: view.getState() },
-							}),
-					},
-				]
-			: []),
-		// Maps sits right after Locations, counting the project's map PAGES (its
-		// entities aren't notes, so the count comes from the Maps file, not the
-		// index). Regions are reached through Locations (the location list groups by
-		// region) and Decision Points through Events (same grouping, one tier
-		// down), so neither gets its own wheel satellite. Chapter keeps its
-		// normal satellite here too — the "Book" 12-o'clock entry above is an
-		// additional whole-book entry point, not a replacement for this one.
-		...projectTypes(project.config)
-			.filter((t) => t !== 'region' && t !== 'decisionPoint')
-			.flatMap((type) => {
-			const entry = {
-				key: type,
-				icon: ENTITY_META[type].icon,
-				label: entityPlural(type),
-				color: plugin.settings.nodeColors[type],
-				count: plugin.indexer.getAll(type, project.root).length,
-				open: () => openList(type),
-			};
-			if (type === 'location') {
-				return [
-					entry,
-					{
-						key: 'maps',
-						icon: MAPS_ICON,
-						label: mapsLabel(),
-						color: plugin.settings.mapsColor,
-						count: mapCount,
-						open: () => view.navigateTo(VIEW_MAP, state),
-					},
-				];
-			}
-			return [entry];
-		}),
-	];
+	const records = plugin.indexer.getAll(undefined, project.root);
+	const open = (path: string) => view.openEntity(path);
+	const label = (r: EntityRecord) => (r.type === 'location' ? locationLabel(r, plugin) : recordLabel(r, project));
+	const recent = [...records].sort((a, b) => b.modified - a.modified).slice(0, RECENT);
+
+	/** How much each place holds, shown once there's something. A project has one
+	 *  script or book, so a "1" on it would say nothing. */
+	const countOf = (key: string): number => {
+		if (key === 'script' || key === 'book') return 0;
+		if (key === 'maps') return mapCount;
+		if (key === 'group') return plugin.indexer.getGroupMembers(project.root).length;
+		return records.filter((r) => r.type === key).length;
+	};
+	// The wheel's satellites, clockwise from 12 o'clock.
+	const { story, world } = projectPlaces(view, project);
+	const satellites = [...story, ...world].map((place, i, all) => {
+		const angle = ((-90 + (360 / all.length) * i) * Math.PI) / 180;
+		return { ...place, x: Math.cos(angle), y: Math.sin(angle), count: countOf(place.key) };
+	});
+
+	const opened = { onCreated: (file: TFile) => view.openEntity(file.path) };
+	const create = (type: EntityType) => new CreateEntityModal(plugin, type, project, opened).open();
+	/** What a new project usually starts with: a player with the session just
+	 *  played, the others with something to happen. */
+	const first = projectRoleType(project.config, project.config.kind === 'player' ? 'anchor' : 'beat');
 
 	// Loom button colors: "original" carries no inline colors — CSS supplies
 	// the plum/cream pair and flips it with the app theme (body.theme-dark),
@@ -189,67 +124,122 @@ function Home({ view }: { view: HomeView }) {
 	return (
 		<div className="loom-shell-row">
 		<TutorialSpotlight plugin={plugin} project={project} />
-		{/* No entity-list/script/graph buttons here — the wheel below already
-		    covers that navigation — just Quick Notes, so its trigger lands in
-		    the exact spot every other page's does instead of a hand-tuned
-		    stand-in position. */}
+		{/* The wheel is Home's way around, so the rail holds only Quick Notes. */}
 		<NavRail navigator={view} project={project} minimal tutorialPage="home" />
 		<div className="loom-home">
-			<h2>{project.name}</h2>
-			<div className="loom-home-wheel">
-				<button
-					className={
-						loomCustom
-							? 'loom-card loom-wheel-center'
-							: 'loom-card loom-wheel-center loom-wheel-center-original'
-					}
-					style={
-						loomCustom
-							? ({
-									'--wheel-center-bg': plugin.settings.loomButtonBg,
-									'--wheel-center-icon': plugin.settings.loomButtonIcon,
-								} as CSSProperties)
-							: undefined
-					}
-					onClick={() => view.navigateTo(VIEW_GRAPH, state)}
-					data-tutorial-target={tutorialSatellite === 'graph' ? '' : undefined}
-				>
-					<Icon name="spool" />
-					<span className="loom-card-label">{t('common.loomGraph')}</span>
-				</button>
-				{tutorialSatellite === 'graph' ? (
-					<div className="loom-wheel-cue loom-wheel-cue-center">
-						<StartCue inline text={tutorialCueText(tutorialStep)} />
+			<button className="clickable-icon loom-link loom-home-up" onClick={() => view.navigateTo(VIEW_PROJECTS)}>
+				<Icon name="arrow-left" />
+				{t('view.home.allProjects')}
+			</button>
+			<div className="loom-home-head">
+				<h2 className="loom-home-title">{project.name}</h2>
+				<MoreButton menu={() => projectMenu(plugin, project)} />
+			</div>
+			{records.length > 0 ? (
+				<>
+					<div className="loom-home-find">
+						<SearchableSelect
+							search
+							placeholder={t('view.home.find')}
+							options={records
+								.map((r) => ({ value: r.path, label: label(r), hint: entityLabel(r.type) }))
+								.sort((x, y) => x.label.localeCompare(y.label))}
+							onPick={open}
+						/>
+						<IconButton
+							icon="plus"
+							label={t('view.graph.newHint')}
+							name={t('view.graph.newName')}
+							onClick={(e) => showUnder(createMenu(plugin, project, opened), e.currentTarget)}
+						/>
 					</div>
-				) : null}
-				{satellites.map((s, i) => {
-					const angle = ((-90 + (360 / satellites.length) * i) * Math.PI) / 180;
-					const style = {
-						'--wheel-x': Math.cos(angle).toFixed(4),
-						'--wheel-y': Math.sin(angle).toFixed(4),
-						'--wheel-color': s.color,
-					} as CSSProperties;
-					const lit = s.key === tutorialSatellite;
-					return (
-						<Fragment key={s.key}>
-							<button
-								className="loom-card loom-wheel-card"
-								style={style}
-								onClick={s.open}
-								data-tutorial-target={lit ? '' : undefined}
-							>
-								<Icon name={s.icon} />
-								<span className="loom-card-label">{s.label}</span>
-								{s.count !== undefined ? <span className="loom-card-count">{s.count}</span> : null}
-							</button>
-							{lit ? (
-								<div className="loom-wheel-cue" style={style}>
-									<StartCue side="left" text={tutorialCueText(tutorialStep)} />
-								</div>
-							) : null}
-						</Fragment>
-					);
-				})}
+					<div className="loom-home-recent">
+						<h3 className="loom-field-label">{t('view.home.recent')}</h3>
+						<div className="loom-chips">
+							{recent.map((r) => (
+								<EntityChip key={r.path} plugin={plugin} record={r} label={label(r)} onOpen={() => open(r.path)} />
+							))}
+						</div>
+					</div>
+				</>
+			) : (
+				<>
+					<p className="loom-home-start">{t('view.home.start')}</p>
+					<div className="loom-empty-actions">
+						<button className="mod-cta" onClick={() => create(first)}>
+							{newEntityTitle(first)}
+						</button>
+						<AddButton label={newEntityTitle('character')} onClick={() => create('character')} />
+						<AddButton label={newEntityTitle('location')} onClick={() => create('location')} />
+					</div>
+				</>
+			)}
+			<div className="loom-home-space">
+				<div className="loom-home-wheel">
+					{/* A thread runs from the spool to each of them. */}
+					<svg className="loom-home-threads" viewBox="-50 -50 100 100" aria-hidden="true">
+						{satellites.map((s) => (
+							<path
+								key={s.key}
+								style={{ stroke: s.color }}
+								d={`M0 0Q${(s.x * 20 - s.y * 7).toFixed(2)} ${(s.y * 20 + s.x * 7).toFixed(2)} ${(s.x * 39).toFixed(2)} ${(s.y * 39).toFixed(2)}`}
+							/>
+						))}
+					</svg>
+					<button
+						className={
+							loomCustom
+								? 'loom-wheel-btn loom-wheel-center'
+								: 'loom-wheel-btn loom-wheel-center loom-wheel-center-original'
+						}
+						style={
+							loomCustom
+								? ({
+										'--wheel-center-bg': plugin.settings.loomButtonBg,
+										'--wheel-center-icon': plugin.settings.loomButtonIcon,
+									} as CSSProperties)
+								: undefined
+						}
+						onClick={() => view.navigateTo(VIEW_GRAPH, { project: project.root })}
+						data-tutorial-target={tutorialSatellite === 'graph' ? '' : undefined}
+					>
+						<Icon name="spool" />
+						<span className="loom-wheel-btn-label">{t('common.loomGraph')}</span>
+						<span className="loom-wheel-btn-count">{t('view.home.loomHint')}</span>
+					</button>
+					{tutorialSatellite === 'graph' ? (
+						<div className="loom-wheel-cue loom-wheel-cue-center">
+							<StartCue inline text={tutorialCueText(tutorialStep)} />
+						</div>
+					) : null}
+					{satellites.map((s) => {
+						const style = {
+							'--wheel-x': s.x.toFixed(4),
+							'--wheel-y': s.y.toFixed(4),
+							'--wheel-color': s.color,
+						} as CSSProperties;
+						const lit = s.key === tutorialSatellite;
+						return (
+							<Fragment key={s.key}>
+								<button
+									className="loom-wheel-btn loom-wheel-card"
+									style={style}
+									onClick={s.open}
+									data-tutorial-target={lit ? '' : undefined}
+								>
+									<Icon name={s.icon} />
+									<span className="loom-wheel-btn-label">{s.label}</span>
+									{s.count ? <span className="loom-wheel-btn-count">{s.count}</span> : null}
+								</button>
+								{lit ? (
+									<div className="loom-wheel-cue" style={style}>
+										<StartCue side="left" text={tutorialCueText(tutorialStep)} />
+									</div>
+								) : null}
+							</Fragment>
+						);
+					})}
+				</div>
 			</div>
 		</div>
 		</div>

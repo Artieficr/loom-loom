@@ -16,14 +16,15 @@ import { moveBookChapterToAct, reorderBookChaptersInAct } from '../prose';
 import { editScriptAndSync, entityBacking } from './script-view';
 import { editBookAndSync } from './book-view';
 import { projectRoleType, roleOf } from '../project-kind';
-import { WorldDate, buildColumns, buildWorld, sameDateOrder, storyCalendar } from '../columns';
+import { WorldColumn, WorldDate, buildColumns, buildWorld, sameDateOrder, storyCalendar } from '../columns';
 import { dateKey, dateSpot, isSettled, spotBetween, storeSpot } from '../story-date';
 import { ProjectDef, extractLinkpath, linkTargetOf } from '../indexer';
 import { editLoomList, newNoteEntry, withoutRelationships, writeFmAt } from '../fm';
 import { ConfirmModal, CreateEntityModal, CreateEntityOptions, RecordSuggestModal } from '../project';
 import { LoomNavigator } from './react-view';
-import { Icon, Truncated, dealOrder, scrollAtEdges, usePickUp } from './common';
-import { CalendarModal, addStoryDateItem, openStoryDate, storyDateLabel, writeStoryDate } from './story-date-field';
+import { AddButton, Icon, Truncated, cx, dealOrder, scrollAtEdges, usePickUp } from './common';
+import { EVENT_KIND_ICONS } from './entity-menu';
+import { CalendarModal, openStoryDate, storyDateLabel, writeStoryDate } from './story-date-field';
 import { notesPreview, recordLabel } from '../display';
 import { useIndexVersion } from './hooks';
 import { t } from '../i18n';
@@ -35,8 +36,9 @@ const TOOLTIP_MAX_WORDS = 30;
  *  the order they happened in. */
 export type TimelineMode = 'told' | 'world';
 
-/** "Not placed" panel state, remembered across re-mounts within the session. */
-let unplacedOpen = true;
+/** "Not placed" panel state, remembered across re-mounts within the session.
+ *  Until it's opened or closed by hand, it's out while something waits in it. */
+let unplacedOpen: boolean | null = null;
 let unplacedWidth = 170;
 const UNPLACED_MIN = 120;
 const UNPLACED_MAX = 400;
@@ -53,7 +55,7 @@ interface StripColumn {
 	/** Its drop zone. */
 	key: string;
 	anchor?: EntityRecord;
-	date?: WorldDate;
+	date?: WorldColumn;
 	bubbles: EntityRecord[];
 }
 
@@ -62,12 +64,12 @@ const handPlace = (date: WorldDate): number | null =>
 	date.records.find((r) => r.storyPos !== null)?.storyPos ?? null;
 
 /** Fallback slide distance when a list has too few bubbles to measure. */
-const DEFAULT_SLOT = 34;
+const DEFAULT_SLOT = 32;
 /** CSS geometry of `.loom-col-events`, in unzoomed px (scaled by `zoom` when
  *  estimating positions for columns with too few bubbles to measure). */
 const RAIL_INSET = 12; // padding-left: bubble edge → nesting rail
 const EVENTS_INDENT = 36; // margin-left(24) + padding-left(12): column edge → bubble
-const COL_GAP = 4; // .loom-col gap: header bottom → events top
+const COL_GAP = 6; // .loom-col gap: header bottom → events top
 const EVENTS_GAP = 6; // .loom-col-events gap: between event bubbles
 
 function truncateWords(text: string, max: number): string {
@@ -110,8 +112,19 @@ interface LiveDrag {
 	ghost: { x: number; y: number; width: number } | null;
 }
 
-/** Node color as a translucent fill + solid border, exactly like EntityChip. */
-const bubbleColors = (color: string): CSSProperties => ({ background: color + '40', borderColor: color });
+/** What a bubble shows; a GM's locked event shows its lock. */
+const bubbleFace = (record: EntityRecord, label: string) => (
+	<>
+		<Icon name={isLocked(record) ? EVENT_KIND_ICONS.locked : ENTITY_META[record.type].icon} />
+		<span className="loom-chip-text">{label}</span>
+	</>
+);
+const isLocked = (record: EntityRecord): boolean => record.type === 'event' && record.eventKind === 'locked';
+const bubbleClass = (record: EntityRecord, more?: string): string =>
+	cx('loom-chip loom-bubble', isLocked(record) && 'loom-bubble-locked', more);
+/** A chip's colour goes by its type. */
+const chipColor = (navigator: LoomNavigator, record: EntityRecord): CSSProperties =>
+	isLocked(record) ? {} : ({ '--chip': navigator.plugin.settings.nodeColors[record.type] } as CSSProperties);
 
 function Bubble({
 	record,
@@ -132,15 +145,10 @@ function Bubble({
 	style?: CSSProperties;
 	onDragDown?: (e: ReactPointerEvent<HTMLButtonElement>) => void;
 }) {
-	// GM projects: a Locked event greys out (still fully clickable) — the
-	// eventKind field is '' for every non-GM record, so this is a no-op
-	// everywhere else.
-	const locked = record.type === 'event' && record.eventKind === 'locked';
 	return (
 		<button
-			className={['loom-bubble', locked ? 'loom-bubble-locked' : '', className ?? ''].filter(Boolean).join(' ')}
-			// Incoming style (drag transform / visibility) wins.
-			style={{ ...bubbleColors(navigator.plugin.settings.nodeColors[record.type]), ...style }}
+			className={cx('clickable-icon', bubbleClass(record, className))}
+			style={{ ...chipColor(navigator, record), ...style }}
 			data-bubble-path={record.path}
 			onPointerDown={onDragDown}
 			onClick={() => navigator.openEntity(record.path)}
@@ -169,7 +177,7 @@ function Bubble({
 			}}
 			onMouseLeave={() => setTooltip(null)}
 		>
-			<span className="loom-bubble-name">{label}</span>
+			{bubbleFace(record, label)}
 		</button>
 	);
 }
@@ -252,11 +260,7 @@ export const TimelineStrip = memo(function TimelineStrip({
 	const anchorLabel = entityLabel(anchorType).toLowerCase();
 	const beatLabel = entityLabel(beatType).toLowerCase();
 	const [tooltip, setTooltip] = useState<TooltipState | null>(null);
-	const [open, setOpenState] = useState(unplacedOpen);
-	const setOpen = (v: boolean) => {
-		unplacedOpen = v;
-		setOpenState(v);
-	};
+	const [openChoice, setOpenChoice] = useState(unplacedOpen);
 	const [panelWidth, setPanelWidthState] = useState(unplacedWidth);
 	const setPanelWidth = (w: number) => {
 		unplacedWidth = w;
@@ -878,65 +882,58 @@ export const TimelineStrip = memo(function TimelineStrip({
 		return () => el.removeEventListener('wheel', onWheel);
 	}, []);
 
-	/**
-	 * Right-click menu (graph-style, timeline-scoped):
-	 * - on a note → its date; an event also goes "Move to…" a session (searchable
-	 *   picker), a session gets "New event in <session>";
-	 * - on a date of the World timeline, or beneath it → "New event on this date";
-	 * - on empty space (including the area below a session's events) → create a
-	 *   session or an event.
-	 */
+	const create = (type: EntityType, options: CreateEntityOptions = {}) =>
+		new CreateEntityModal(plugin, type, project, { onCreated: () => {}, ...options }).open();
+	/** A new note told in a session or act. */
+	const createIn = (anchor: EntityRecord) => create(beatType, { noteSession: anchor, defaultAct: anchor });
+	/** A new event on a date of the World timeline. */
+	const createOn = (date?: WorldColumn) =>
+		create('event', {
+			storyDate: date && { text: date.date, pos: date.key === '' ? 0 : handPlace(date), past: date.spot.pos < 0 },
+		});
+
+	/** A right-click: a note's own menu, with "Move to…" for one that's told in
+	 *  a session or act; a new note anywhere else. */
 	const onStripContextMenu = (e: ReactMouseEvent<HTMLDivElement>) => {
 		e.preventDefault();
 		const target = e.target as HTMLElement;
 		const bubble = indexer.get(target.closest<HTMLElement>('[data-bubble-path]')?.dataset.bubblePath ?? '');
+		if (bubble) {
+			plugin
+				.noteMenu(bubble, (menu) => {
+					if (bubble.type !== beatType) return;
+					menu.addItem((item) =>
+						item
+							.setTitle(t('timeline.moveToMenuItem'))
+							.setIcon('move')
+							.onClick(() => {
+								const sessions = indexer
+									.getAll(anchorType, project.root)
+									.slice()
+									.sort((a, b) => (b.date?.sortKey ?? 0) - (a.date?.sortKey ?? 0) || bySeq(a, b));
+								new RecordSuggestModal(
+									plugin.app,
+									sessions,
+									(session) => handleDropPath(bubble.path, session),
+									t('timeline.moveToPickerTitle', { beat: beatLabel, anchor: anchorLabel }),
+									(s) => recordLabel(s, project)
+								).open();
+							})
+					);
+				})
+				?.showAtMouseEvent(e.nativeEvent);
+			return;
+		}
 		const menu = new Menu();
-		const create = (type: EntityType, title: string, options: CreateEntityOptions = {}) =>
-			menu.addItem((item) =>
-				item
-					.setTitle(title)
-					.setIcon(ENTITY_META[type].icon)
-					.onClick(() => new CreateEntityModal(plugin, type, project, { onCreated: () => {}, ...options }).open())
-			);
-
-		if (bubble?.type === beatType) {
-			menu.addItem((item) =>
-				item
-					.setTitle(t('timeline.moveToMenuItem'))
-					.setIcon('move')
-					.onClick(() => {
-						const sessions = indexer
-							.getAll(anchorType, project.root)
-							.slice()
-							.sort((a, b) => (b.date?.sortKey ?? 0) - (a.date?.sortKey ?? 0));
-						new RecordSuggestModal(
-							plugin.app,
-							sessions,
-							(session) => handleDropPath(bubble.path, session),
-							t('timeline.moveToPickerTitle', { beat: beatLabel, anchor: anchorLabel }),
-							(s) => recordLabel(s, project)
-						).open();
-					})
-			);
-		}
-		if (bubble?.type === anchorType) {
-			create(beatType, t('timeline.newBeatInAnchor', { beat: beatLabel, anchor: recordLabel(bubble, project) }), {
-				noteSession: bubble,
-				// Scene/chapter dialogs pick their act from this instead.
-				defaultAct: bubble,
-			});
-		}
-		if (bubble) addStoryDateItem(menu, plugin, project, bubble);
-		else if (mode === 'world') {
+		const add = (type: EntityType, title: string, onClick: () => void) =>
+			menu.addItem((item) => item.setTitle(title).setIcon(ENTITY_META[type].icon).onClick(onClick));
+		if (mode === 'world') {
 			const zone = target.closest<HTMLElement>('[data-dropzone]')?.dataset.dropzone;
 			const date = world.columns.find((c) => DATE + c.key === zone);
-			const now = date?.key === '';
-			create('event', date && !now ? t('timeline.newEventOnDate') : newEntityTitle('event'), {
-				storyDate: date && { text: date.date, pos: now ? 0 : handPlace(date), past: date.spot.pos < 0 },
-			});
+			add('event', date && date.key !== '' ? t('timeline.newEventOnDate') : newEntityTitle('event'), () => createOn(date));
 		} else {
-			create(anchorType, newEntityTitle(anchorType));
-			create(beatType, newEntityTitle(beatType));
+			add(anchorType, newEntityTitle(anchorType), () => create(anchorType));
+			add(beatType, newEntityTitle(beatType), () => create(beatType));
 		}
 		menu.showAtMouseEvent(e.nativeEvent);
 	};
@@ -963,12 +960,13 @@ export const TimelineStrip = memo(function TimelineStrip({
 	});
 	const pickedUp = drag ? indexer.get(drag.path) : undefined;
 	const pickedUpDate = drag ? dateAt(drag.path) : undefined;
-	const cx = (...names: (string | false | undefined)[]) => names.filter(Boolean).join(' ');
 
 	/** What a date's box says; '' for a place picked by hand. */
 	const dateText = (date: WorldDate): string =>
 		date.key === '' ? [t('storyDate.now'), project.config.calendar.present].filter(Boolean).join(' · ') : date.date;
-	/** A date's box on the World timeline, a dot where it has no words. Now
+	const dateClass = (date: WorldDate): string =>
+		cx('loom-chip loom-date-label', date.key === '' && 'loom-date-now', dateText(date) === '' && 'loom-date-dot');
+	/** A date's chip on the World timeline, a dot where it has no words. Now
 	 *  opens the calendar, where the story's present is set. */
 	const dateLabel = (date: WorldDate) => {
 		const key = DATE + date.key;
@@ -976,7 +974,7 @@ export const TimelineStrip = memo(function TimelineStrip({
 		const text = dateText(date);
 		return (
 			<button
-				className={cx('loom-date-label', now && 'loom-date-now', text === '' && 'loom-date-dot', drag?.path === key && 'loom-bubble-dragging')}
+				className={cx('clickable-icon', dateClass(date), drag?.path === key && 'loom-bubble-dragging')}
 				aria-label={text === '' ? t('storyDate.placedByHand') : undefined}
 				onPointerDown={now ? undefined : (e) => onPress(e, key, null, 0)}
 				onClick={() => {
@@ -984,12 +982,22 @@ export const TimelineStrip = memo(function TimelineStrip({
 					else openStoryDate(plugin, project, date.records);
 				}}
 			>
-				<Truncated className="loom-clip" text={text} />
+				{text === '' ? null : (
+					<>
+						<Icon name="calendar" />
+						<Truncated className="loom-chip-text" text={text} />
+					</>
+				)}
 			</button>
 		);
 	};
 	const gapClass = (index: number, name: string) => cx(name, drag?.overKey === GAP + index && 'loom-gap-active');
 	const waiting = unplaced.length + (mode === 'world' ? world.unread.flatMap((d) => d.records).length : 0);
+	const open = openChoice ?? waiting > 0;
+	const toggleOpen = () => {
+		unplacedOpen = !open;
+		setOpenChoice(!open);
+	};
 
 	return (
 		<div
@@ -1048,7 +1056,17 @@ export const TimelineStrip = memo(function TimelineStrip({
 					) : null}
 				</div>
 			</div>
-			<div className="loom-unplaced-bar" onClick={() => setOpen(!open)}>
+			<div className="loom-unplaced-bar">
+				<button
+					className="clickable-icon loom-edge-tab"
+					aria-label={open ? t('timeline.notPlaced') : undefined}
+					aria-expanded={open}
+					onClick={toggleOpen}
+				>
+					<Icon name={open ? 'chevron-left' : 'chevron-right'} />
+					{open ? null : <span>{t('timeline.notPlaced')}</span>}
+					{!open && waiting > 0 ? <span className="loom-count">{waiting}</span> : null}
+				</button>
 				{open ? (
 					<div
 						className="loom-unplaced-handle"
@@ -1056,15 +1074,8 @@ export const TimelineStrip = memo(function TimelineStrip({
 						onPointerMove={onResizeMove}
 						onPointerUp={onResizeUp}
 						onPointerCancel={onResizeUp}
-						onClick={(e) => e.stopPropagation()}
 					/>
 				) : null}
-				<div className="loom-unplaced-chevron">
-					<Icon name={open ? 'chevron-left' : 'chevron-right'} />
-				</div>
-				{/* Count pinned to the bar's bottom, so a collapsed panel still shows
-				    there are events waiting inside. */}
-				{waiting > 0 ? <div className="loom-unplaced-count">{waiting}</div> : null}
 			</div>
 			<div
 				className="loom-timeline-scroll"
@@ -1099,9 +1110,7 @@ export const TimelineStrip = memo(function TimelineStrip({
 										/>
 									) : null}
 									{col.date ? dateLabel(col.date) : null}
-									{/* Thread to the next node; skip the last column when there's
-									    nothing to its right to connect to. */}
-									{col.date || ci < columns.length - 1 ? <div className="loom-session-connector" /> : null}
+									<div className="loom-session-connector" />
 								</div>
 								{col.bubbles.length > 0 ? (
 									<div
@@ -1120,6 +1129,11 @@ export const TimelineStrip = memo(function TimelineStrip({
 										))}
 									</div>
 								) : null}
+								<AddButton
+									className="loom-col-add"
+									label={newEntityTitle(col.anchor ? beatType : 'event')}
+									onClick={() => (col.anchor ? createIn(col.anchor) : createOn(col.date))}
+								/>
 								{/* The space before this date, a drop target while dragging. */}
 								{col.date && ci > 0 ? <div className={gapClass(ci, 'loom-gap')} data-dropzone={GAP + ci} /> : null}
 							</div>
@@ -1128,7 +1142,13 @@ export const TimelineStrip = memo(function TimelineStrip({
 							<div className={gapClass(columns.length, 'loom-world-end')} data-dropzone={GAP + columns.length}>
 								<div className="loom-col-header">{t('timeline.later')}</div>
 							</div>
-						) : null}
+						) : (
+							<div>
+								<div className="loom-col-header">
+									<AddButton label={newEntityTitle(anchorType)} onClick={() => create(anchorType)} />
+								</div>
+							</div>
+						)}
 					</div>
 				</div>
 			</div>
@@ -1166,8 +1186,7 @@ export const TimelineStrip = memo(function TimelineStrip({
 					createPortal(
 						<div
 							className={cx(
-								pickedUp ? 'loom-bubble' : 'loom-date-label',
-								pickedUpDate?.date === '' && 'loom-date-dot',
+								pickedUp ? bubbleClass(pickedUp) : pickedUpDate && dateClass(pickedUpDate),
 								'loom-bubble-carried'
 							)}
 							style={{
@@ -1177,12 +1196,17 @@ export const TimelineStrip = memo(function TimelineStrip({
 									pressRef.current.ghostWidth,
 									pressRef.current.ghostHeight
 								),
-								...(pickedUp ? bubbleColors(plugin.settings.nodeColors[pickedUp.type]) : {}),
+								...(pickedUp ? chipColor(navigator, pickedUp) : {}),
 							}}
 						>
-							<span className="loom-bubble-name">
-								{pickedUp ? recordLabel(pickedUp, project) : pickedUpDate?.date}
-							</span>
+							{pickedUp ? (
+								bubbleFace(pickedUp, recordLabel(pickedUp, project))
+							) : pickedUpDate?.date ? (
+								<>
+									<Icon name="calendar" />
+									<span className="loom-chip-text">{pickedUpDate.date}</span>
+								</>
+							) : null}
 						</div>,
 						pressRef.current.body
 					)
@@ -1194,10 +1218,10 @@ export const TimelineStrip = memo(function TimelineStrip({
 					// the scroll container.
 					createPortal(
 						<div
-							className="loom-bubble loom-bubble-ghost"
+							className="loom-chip loom-bubble loom-bubble-ghost"
 							style={overPage(drag.ghost.x, drag.ghost.y, drag.ghost.width)}
 						>
-							<span className="loom-bubble-name">{pickedUp ? recordLabel(pickedUp, project) : ''}</span>
+							{pickedUp ? bubbleFace(pickedUp, recordLabel(pickedUp, project)) : null}
 						</div>,
 						pressRef.current.body
 					)

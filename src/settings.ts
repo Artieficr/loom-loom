@@ -185,6 +185,9 @@ export interface LoomLoomSettings {
 	 *  Files/Search/Bookmarks). The ribbon icon opens it as a main-area tab
 	 *  regardless. */
 	projectsSidebarTab: boolean;
+	/** The side rail says each page's name beside its icon (its own button at
+	 *  the rail's foot turns this on and off). */
+	railNames: boolean;
 	/** Manual order of projects in the project manager, as project roots —
 	 *  one flat list, each kind group shows its own members in this order;
 	 *  projects missing from it sort after, by name. */
@@ -278,6 +281,7 @@ export const DEFAULT_SETTINGS: LoomLoomSettings = {
 	licenseKey: '',
 	loomRoot: 'loom-loom',
 	projectsSidebarTab: true,
+	railNames: true,
 	projectOrder: [],
 	collapsedProjectKinds: [],
 	snapshotsEnabled: true,
@@ -381,6 +385,7 @@ export function mergeSettings(loaded: unknown): LoomLoomSettings {
 		base.loomRoot = normalizeLoomRoot(data.loomRoot);
 	}
 	takeBool('projectsSidebarTab');
+	takeBool('railNames');
 	if (Array.isArray(data.projectOrder)) {
 		base.projectOrder = data.projectOrder.filter((r): r is string => typeof r === 'string');
 	}
@@ -551,12 +556,13 @@ const PAGE_SETTINGS_KEYS = {
 		'locale',
 		'followThemeTextColoring',
 		'projectsSidebarTab',
+		'railNames',
 		'ambientLinkSuggestDismissMs',
+		'sessionResolvedQuests',
+		'subChipFullAncestry',
 	] as (keyof LoomLoomSettings)[],
 	entities: [
 		'questTagColors',
-		'sessionResolvedQuests',
-		'subChipFullAncestry',
 		'nodeColors',
 		'nodeSizes',
 		'groupColor',
@@ -851,6 +857,7 @@ export class LoomLoomSettingTab extends PluginSettingTab {
 							},
 						],
 					},
+					this.pagesGroup(),
 					this.restoreDefaultsRow(
 						'general',
 						t('settings.general.restore.name'),
@@ -941,17 +948,12 @@ export class LoomLoomSettingTab extends PluginSettingTab {
 	private renderLicenseSection(setting: Setting): void {
 		const containerEl = setting.settingEl;
 		containerEl.empty();
-		containerEl.addClass('loom-settings-block', 'loom-settings-block-zero-pad', 'loom-license-section');
+		containerEl.addClass('loom-settings-block', 'loom-license-section');
 		const manager = this.plugin.licenseManager;
 		const status = manager.getStatus();
 
 		// --- What's free / what a license unlocks ------------------------
-		// `createDiv`, not `createEl('p', …)` — a `<p>` carries the browser's own
-		// default top/bottom margin that `.setting-item-description` doesn't
-		// reset, which was the real source of the excess space above this block
-		// (not the group box's own padding, which already matches every other
-		// settings section). `.loom-license-text`'s own `gap` replaces it with a
-		// controlled, consistent amount instead.
+		// Not `<p>`: a paragraph's own margins would add space around the block.
 		const textBlock = containerEl.createDiv({ cls: 'loom-license-text' });
 		const freeP = textBlock.createDiv({ cls: 'setting-item-description' });
 		freeP.createEl('strong', { text: t('settings.license.freeLabel') });
@@ -1048,7 +1050,7 @@ export class LoomLoomSettingTab extends PluginSettingTab {
 		const projects = this.plugin.indexer.getProjects();
 		const cap = status.tier === 'paid' ? '∞' : '1';
 		const counts = PROJECT_KINDS.map((kind) => {
-			const n = projects.filter((p) => p.config.kind === kind).length;
+			const n = projects.filter((p) => p.config.kind === kind && !p.config.tutorialProject).length;
 			return `${n}/${cap} ${projectKindLabel(kind)}`;
 		}).join(', ');
 		projectsP.appendText(` ${counts}`);
@@ -1084,7 +1086,9 @@ export class LoomLoomSettingTab extends PluginSettingTab {
 						await this.plugin.changeLoomRoot(next);
 						this.update();
 					},
-					t('settings.projects.root.apply')
+					t('settings.projects.root.apply'),
+					undefined,
+					false
 				).open();
 			})
 		);
@@ -1168,6 +1172,58 @@ export class LoomLoomSettingTab extends PluginSettingTab {
 	}
 
 	// --- Entities ---------------------------------------------------------
+
+	/** What the notes' own pages show. */
+	private pagesGroup(): SettingDefinitionItem {
+		return {
+			type: 'group',
+			heading: t('settings.general.pagesHeading'),
+			items: [
+				{
+					name: t('settings.entities.resolvedQuests.name'),
+					desc: t('settings.entities.resolvedQuests.desc'),
+					// getControlValue/setControlValue coerce number <-> string for
+					// this one field — see their own doc comments.
+					render: (setting) => this.renderFixedWidthDropdown(setting, 'sessionResolvedQuests', [
+						['3', '3'],
+						['6', '6'],
+						['9', '9'],
+						['12', '12'],
+						['0', t('settings.entities.resolvedQuests.optAll')],
+					]),
+				},
+				{
+					name: t('settings.entities.fullAncestry.name'),
+					render: (setting) => {
+						setting.setDesc(
+							createFragment((frag) => {
+								frag.appendText(t('settings.entities.fullAncestry.desc'));
+								const chain = [
+									t('settings.entities.fullAncestry.exampleRoom'),
+									t('settings.entities.fullAncestry.exampleTavern'),
+									t('settings.entities.fullAncestry.exampleCity'),
+								];
+								const ul = frag.createEl('ul', { cls: 'loom-setting-list' });
+								const on = ul.createEl('li');
+								on.appendText(t('settings.entities.fullAncestry.on'));
+								on.createEl('code', { text: chain.join(', ') });
+								const off = ul.createEl('li');
+								off.appendText(t('settings.entities.fullAncestry.off'));
+								off.createEl('code', { text: chain[0] });
+							})
+						);
+						setting.addToggle((toggle) =>
+							toggle.setValue(this.plugin.settings.subChipFullAncestry).onChange(async (value) => {
+								this.plugin.settings.subChipFullAncestry = value;
+								await this.plugin.saveSettings();
+								this.plugin.indexer.refreshViews();
+							})
+						);
+					},
+				},
+			],
+		};
+	}
 
 	private entitiesItems(): SettingDefinitionItem[] {
 		// Only the types the vault's projects actually hold — a vault with no
@@ -1308,60 +1364,6 @@ export class LoomLoomSettingTab extends PluginSettingTab {
 						name: t('settings.entities.customIcon'),
 						visible: () => this.plugin.settings.loomButtonStyle === 'custom',
 						control: { type: 'color', key: 'loomButtonIcon', defaultValue: DEFAULT_SETTINGS.loomButtonIcon },
-					},
-				],
-			},
-			{
-				type: 'group',
-				heading: t('settings.entities.questsHeading'),
-				items: [
-					{
-						name: t('settings.entities.resolvedQuests.name'),
-						desc: t('settings.entities.resolvedQuests.desc'),
-						// getControlValue/setControlValue coerce number <-> string for
-						// this one field — see their own doc comments.
-						render: (setting) => this.renderFixedWidthDropdown(setting, 'sessionResolvedQuests', [
-							['3', '3'],
-							['6', '6'],
-							['9', '9'],
-							['12', '12'],
-							['0', t('settings.entities.resolvedQuests.optAll')],
-						]),
-					},
-				],
-			},
-			{
-				type: 'group',
-				heading: t('settings.entities.locationsHeading'),
-				items: [
-					{
-						name: t('settings.entities.fullAncestry.name'),
-						render: (setting) => {
-							setting.setDesc(
-								createFragment((frag) => {
-									frag.appendText(t('settings.entities.fullAncestry.desc'));
-									const chain = [
-										t('settings.entities.fullAncestry.exampleRoom'),
-										t('settings.entities.fullAncestry.exampleTavern'),
-										t('settings.entities.fullAncestry.exampleCity'),
-									];
-									const ul = frag.createEl('ul', { cls: 'loom-setting-list' });
-									const on = ul.createEl('li');
-									on.appendText(t('settings.entities.fullAncestry.on'));
-									on.createEl('code', { text: chain.join(', ') });
-									const off = ul.createEl('li');
-									off.appendText(t('settings.entities.fullAncestry.off'));
-									off.createEl('code', { text: chain[0] });
-								})
-							);
-							setting.addToggle((toggle) =>
-								toggle.setValue(this.plugin.settings.subChipFullAncestry).onChange(async (value) => {
-									this.plugin.settings.subChipFullAncestry = value;
-									await this.plugin.saveSettings();
-									this.plugin.indexer.refreshViews();
-								})
-							);
-						},
 					},
 				],
 			},
@@ -1521,7 +1523,7 @@ export class LoomLoomSettingTab extends PluginSettingTab {
 					render: (setting) => {
 						setting.addButton((btn) => {
 							btn.setButtonText(t('settings.common.restoreButton'));
-							btn.buttonEl.addClass('loom-danger-btn');
+							btn.setDestructive();
 							btn.onClick(() =>
 								new ConfirmModal(
 									this.app,

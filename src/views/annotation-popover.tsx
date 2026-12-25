@@ -1,23 +1,21 @@
 import { Menu } from 'obsidian';
-import { MouseEvent as ReactMouseEvent, ReactElement, ReactNode, useEffect, useRef, useState } from 'react';
+import { ReactElement, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { t } from '../i18n';
-import { CommentEntry, UnresolvedCommentRow, UndecidedAltRow } from './script-notes';
-import { AnnotationSpan } from '../fountain';
-import { Icon } from './common';
+import { CommentEntry } from './script-notes';
+import { autoGrowTextarea } from '../display';
+import { IconButton, MoreButton } from './ui';
 
 const POPOVER_W = 320;
 
 /**
- * A comment THREAD's card, anchored with its TOP-RIGHT corner on the icon
- * that opened it. Portalled to `document.body`: Obsidian's workspace-leaf DOM
- * applies CSS `contain`, which re-bases `position: fixed` to the leaf.
+ * A comment's card, under the margin icon that opened it (over it where there's
+ * more room above): what was said so far, each with "resolved" and a menu, and
+ * a box for the next one. `entries` is empty for a comment just being made.
  *
- * `entries` is the marker id's full `CommentEntry[]` (a marked range is a
- * thread). Each entry is a compact row (text, a resolve check, an ellipsis
- * menu for edit/delete); the reply box at the bottom always appends another.
- * `entries` is `[]` for a brand-new marker, where the reply box alone is the
- * compose surface.
+ * What's typed is kept however the card is left; only Cancel drops an edit.
+ * Portalled to the body: a leaf's CSS containment would re-base
+ * `position: fixed`.
  */
 export function CommentPopover({
 	anchorRect,
@@ -36,255 +34,143 @@ export function CommentPopover({
 	onAddEntry: (text: string) => void;
 	onClose: () => void;
 }): ReactElement {
-	/** Which row (by index) is currently swapped into its own edit textarea —
-	 *  at most one at a time, per row rather than for the whole card. */
-	const [editingIndex, setEditingIndex] = useState<number | null>(null);
-	const [editDraft, setEditDraft] = useState('');
-	const [replyDraft, setReplyDraft] = useState('');
-
+	/** The comment being reworded, one at a time. */
+	const [editing, setEditing] = useState<{ index: number; text: string } | null>(null);
+	const [reply, setReply] = useState('');
 	const rootRef = useRef<HTMLDivElement | null>(null);
+
+	const save = () => {
+		if (editing && editing.text.trim() !== '' && editing.text !== entries[editing.index]?.text) {
+			onSaveEntry(editing.index, editing.text);
+		}
+		setEditing(null);
+	};
+	const add = () => {
+		if (reply.trim() !== '') onAddEntry(reply);
+		setReply('');
+	};
+	const leave = () => {
+		save();
+		add();
+		onClose();
+	};
+	const leaveRef = useRef(leave);
+	useLayoutEffect(() => {
+		leaveRef.current = leave;
+	});
+
 	useEffect(() => {
+		const root = rootRef.current;
+		if (!root) return;
+		// For the keyboard: Tab goes on from here, Escape goes back.
+		if (!root.contains(root.doc.activeElement)) root.focus({ preventScroll: true });
 		const onDocMouseDown = (e: MouseEvent) => {
 			const target = e.target as Node;
-			if (rootRef.current?.contains(target)) return;
-			// An open row menu's ("Edit"/"Delete") own dropdown renders straight
-			// to `document.body` too (Obsidian's `Menu` class), OUTSIDE this
-			// popover's root — so clicking "Edit" in it looked exactly like an
-			// outside click and closed the whole popover before the menu item's
-			// own `onClick` (which needs the popover still mounted to enter edit
-			// mode) ever got to run.
-			if (target.instanceOf(Element) && target.closest('.menu')) return;
-			onClose();
+			// The rows' menus are drawn outside the card.
+			if (root.contains(target) || (target.instanceOf(Element) && target.closest('.menu'))) return;
+			leaveRef.current();
 		};
-		// Capture phase — a click on the gutter/margin icon that opened this
-		// (or a DIFFERENT one) would otherwise reach this listener AFTER
-		// React's own onClick has already fired a state update, racing it.
-		const ownerDoc = rootRef.current?.doc ?? activeDocument;
-		ownerDoc.addEventListener('mousedown', onDocMouseDown, true);
-		return () => ownerDoc.removeEventListener('mousedown', onDocMouseDown, true);
-	}, [onClose]);
+		// Before the click itself, which may open another comment.
+		root.doc.addEventListener('mousedown', onDocMouseDown, true);
+		return () => root.doc.removeEventListener('mousedown', onDocMouseDown, true);
+	}, []);
 
-	const left = Math.max(8, Math.min(anchorRect.right - POPOVER_W, activeWindow.innerWidth - POPOVER_W - 8));
-	const top = Math.max(8, anchorRect.bottom + 4);
+	// Opened by a click, so the active window is the one it belongs in.
+	const win = activeWindow;
+	const below = win.innerHeight - anchorRect.bottom;
+	const over = below < 260 && anchorRect.top > below;
 
-	const openRowMenu = (event: ReactMouseEvent, index: number) => {
-		const menu = new Menu();
-		menu.addItem((item) =>
-			item
-				.setTitle(t('view.script.comment.edit'))
-				.setIcon('square-pen')
-				.onClick(() => {
-					setEditingIndex(index);
-					setEditDraft(entries[index]?.text ?? '');
-				})
-		);
-		menu.addItem((item) =>
-			item
-				.setTitle(t('project.common.delete'))
-				.setIcon('trash-2')
-				.onClick(() => onDeleteEntry(index))
-		);
-		menu.showAtMouseEvent(event.nativeEvent);
-	};
+	const field = (text: string, onText: (text: string) => void, onDone: () => void, autoFocus: boolean) => (
+		<textarea
+			ref={autoGrowTextarea}
+			rows={2}
+			value={text}
+			placeholder={t('view.script.comment.leaveCommentPlaceholder')}
+			autoFocus={autoFocus}
+			onChange={(e) => onText(e.target.value)}
+			onKeyDown={(e) => {
+				if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) onDone();
+			}}
+		/>
+	);
 
 	return createPortal(
-		<div ref={rootRef} className="loom-comment-popover" style={{ left, top, width: POPOVER_W }}>
+		<div
+			ref={rootRef}
+			className="loom-comment-card"
+			tabIndex={-1}
+			style={{
+				left: Math.max(8, Math.min(anchorRect.right - POPOVER_W, win.innerWidth - POPOVER_W - 8)),
+				width: POPOVER_W,
+				maxHeight: (over ? anchorRect.top : below) - 12,
+				...(over ? { bottom: win.innerHeight - anchorRect.top + 4 } : { top: anchorRect.bottom + 4 }),
+			}}
+			onKeyDown={(e) => {
+				if (e.key !== 'Escape') return;
+				e.stopPropagation();
+				leave();
+			}}
+		>
 			{entries.map((entry, i) => (
-				<div key={entry.id + i} className="loom-comment-popover-row">
-					{editingIndex === i ? (
+				<div key={entry.id + i} className="loom-comment">
+					{editing?.index === i ? (
 						<>
-							<textarea
-								className="loom-comment-popover-text"
-								value={editDraft}
-								onChange={(e) => setEditDraft(e.target.value)}
-								autoFocus
-							/>
-							<div className="loom-comment-popover-actions">
-								<button className="loom-rel-filter" onClick={() => setEditingIndex(null)}>
-									{t('project.common.cancel')}
-								</button>
-								<button
-									className="mod-cta"
-									disabled={editDraft.trim() === '' || editDraft === entry.text}
-									onClick={() => {
-										onSaveEntry(i, editDraft);
-										setEditingIndex(null);
-									}}
-								>
+							{field(editing.text, (text) => setEditing({ index: i, text }), save, true)}
+							<div className="loom-comment-actions">
+								<button onClick={() => setEditing(null)}>{t('project.common.cancel')}</button>
+								<button className="mod-cta" onClick={save}>
 									{t('project.common.save')}
 								</button>
 							</div>
 						</>
 					) : (
-						<div className="loom-comment-popover-row-content">
-							<div className="loom-comment-popover-row-text">{entry.text}</div>
-							<div className="loom-comment-popover-row-icons">
-								<button
-									className={
-										entry.resolved
-											? 'loom-comment-popover-icon-btn loom-comment-popover-icon-btn-resolved'
-											: 'loom-comment-popover-icon-btn'
-									}
-									// Obsidian already renders its own hover tooltip from
-									// `aria-label` alone — a `title` attribute on top of that
-									// showed the browser's OWN native tooltip at the same time
-									// (two overlapping boxes), so the dynamic "Resolved on …"
-									// text has to live in `aria-label` too, not a separate prop.
-									aria-label={
-										entry.resolved
-											? entry.resolvedAt
-												? t('view.script.comment.resolvedOnAria', { date: new Date(entry.resolvedAt).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) })
-												: t('view.script.comment.resolvedAria')
-											: t('view.script.comment.resolveThisAria')
-									}
-									onClick={() => onToggleResolvedEntry(i)}
-								>
-									<Icon name="check" />
-								</button>
-								<button
-									className="loom-comment-popover-icon-btn"
-									aria-label={t('view.script.comment.optionsAria')}
-									onClick={(e) => openRowMenu(e, i)}
-								>
-									<Icon name="ellipsis-vertical" />
-								</button>
-							</div>
-						</div>
+						<>
+							<div className="loom-comment-text">{entry.text}</div>
+							<IconButton
+								icon={entry.resolved ? 'circle-check' : 'check'}
+								label={
+									!entry.resolved
+										? t('view.script.comment.resolveThisAria')
+										: entry.resolvedAt
+											? t('view.script.comment.resolvedOnAria', {
+													date: new Date(entry.resolvedAt).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }),
+												})
+											: t('view.script.comment.resolvedAria')
+								}
+								active={entry.resolved}
+								onClick={() => onToggleResolvedEntry(i)}
+							/>
+							<MoreButton
+								menu={() =>
+									new Menu()
+										.addItem((item) =>
+											item
+												.setTitle(t('view.script.comment.edit'))
+												.setIcon('pencil')
+												.onClick(() => setEditing({ index: i, text: entry.text }))
+										)
+										.addItem((item) =>
+											item
+												.setTitle(t('project.common.delete'))
+												.setIcon('trash-2')
+												.setWarning(true)
+												.onClick(() => onDeleteEntry(i))
+										)
+								}
+							/>
+						</>
 					)}
 				</div>
 			))}
-			<div className="loom-comment-popover-reply">
-				<textarea
-					className="loom-comment-popover-text"
-					value={replyDraft}
-					onChange={(e) => setReplyDraft(e.target.value)}
-					placeholder={t('view.script.comment.leaveCommentPlaceholder')}
-					// Opening the popover IS the request to start typing — either the
-					// first comment on a brand-new marker, or the next reply.
-					autoFocus={entries.length === 0}
-				/>
-				<button
-					className="mod-cta loom-comment-popover-add"
-					disabled={replyDraft.trim() === ''}
-					onClick={() => {
-						onAddEntry(replyDraft);
-						setReplyDraft('');
-					}}
-				>
-					{t('view.script.comment.addReply')}
-				</button>
+			<div className="loom-comment">
+				{field(reply, setReply, add, entries.length === 0)}
+				<div className="loom-comment-actions">
+					<button className="mod-cta" disabled={reply.trim() === ''} onClick={add}>
+						{t('view.script.comment.addReply')}
+					</button>
+				</div>
 			</div>
 		</div>,
-		// Opened by a click, so the active window is the one it belongs in.
-		activeDocument.body
-	);
-}
-
-/**
- * The "Comments" browse-all side panel — every comment span with at least
- * one still-unresolved reply, grouped with its own unresolved replies
- * underneath. Shared by the Script view's own panel and Book's identical one
- * (script-view.tsx / book-view.tsx) — the two differ only in `onJump`'s own
- * navigation (Script scrolls a Pages-mode page number; Book scrolls to a
- * rendered `[data-loom-annotation-content]` element), which the caller
- * supplies rather than this component knowing about either.
- */
-/** The aside shell both browse-all panels share: title + close, then either
- *  the empty message or the rows. */
-function BrowserPanel({
-	title,
-	closeLabel,
-	empty,
-	onClose,
-	children,
-}: {
-	title: string;
-	closeLabel: string;
-	empty: string | null;
-	onClose: () => void;
-	children: ReactNode;
-}): ReactElement {
-	return (
-		<aside className="loom-script-nav">
-			<div className="loom-script-nav-head">
-				{title}
-				<button className="loom-rel-filter" aria-label={closeLabel} onClick={onClose}>
-					<Icon name="chevron-left" />
-				</button>
-			</div>
-			{empty !== null ? <div className="loom-script-nav-empty">{empty}</div> : children}
-		</aside>
-	);
-}
-
-export function CommentsBrowserPanel({
-	rows,
-	onJump,
-	onClose,
-}: {
-	rows: UnresolvedCommentRow[];
-	onJump: (span: AnnotationSpan) => void;
-	onClose: () => void;
-}): ReactElement {
-	return (
-		<BrowserPanel
-			title={t('view.entity.script.unresolvedComments')}
-			closeLabel={t('view.entity.script.hideComments')}
-			empty={rows.length === 0 ? t('view.entity.script.noUnresolvedComments') : null}
-			onClose={onClose}
-		>
-			{rows.map(({ span, excerpt, unresolvedEntries }) => (
-				<div key={span.id} className="loom-script-comments-panel-group">
-					<button className="loom-script-nav-act loom-script-comments-panel-excerpt" onClick={() => onJump(span)}>
-						{excerpt}
-					</button>
-					<div className="loom-script-comments-panel-nested">
-						{unresolvedEntries.map((entry) => (
-							<button
-								key={entry.id + entry.createdAt}
-								className="loom-script-comments-panel-reply"
-								onClick={() => onJump(span)}
-							>
-								{entry.text.trim() === '' ? t('view.entity.script.emptyReply') : entry.text}
-							</button>
-						))}
-					</div>
-				</div>
-			))}
-		</BrowserPanel>
-	);
-}
-
-/**
- * The "Alternatives" browse-all side panel — every alt-text span with no
- * ACCEPTED option yet ("still in doubt"). Same sharing reasoning as
- * `CommentsBrowserPanel` above.
- */
-export function AlternativesBrowserPanel({
-	rows,
-	onJump,
-	onClose,
-}: {
-	rows: UndecidedAltRow[];
-	onJump: (span: AnnotationSpan) => void;
-	onClose: () => void;
-}): ReactElement {
-	return (
-		<BrowserPanel
-			title={t('view.entity.script.unfinalizedAlternatives')}
-			closeLabel={t('view.entity.script.hideAlternatives')}
-			empty={rows.length === 0 ? t('view.entity.script.everyAlternativeAccepted') : null}
-			onClose={onClose}
-		>
-			{rows.map(({ span, excerpt }) => (
-				<button
-					key={span.id}
-					className="loom-script-nav-act loom-script-comments-panel-excerpt"
-					onClick={() => onJump(span)}
-				>
-					{excerpt}
-				</button>
-			))}
-		</BrowserPanel>
+		win.document.body
 	);
 }

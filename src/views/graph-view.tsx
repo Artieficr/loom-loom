@@ -17,7 +17,9 @@ import {
 	Displacement,
 	GraphFilter,
 	HOLD_MS,
+	NodeLabel,
 	hasRoom,
+	labelSize,
 	PanState,
 	RADII,
 	fitCamera,
@@ -28,9 +30,7 @@ import {
 	useCanvasZoom,
 	zoomAt,
 } from './mini-graph';
-import { createPortal } from 'react-dom';
 import {
-	ENTITY_META,
 	ENTITY_TYPES,
 	EntityRecord,
 	EntityType,
@@ -41,12 +41,11 @@ import {
 	questOutcomeLabel,
 	TimelineDef,
 	VIEW_GRAPH,
-	newEntityTitle,
 	entityLabel,
 	entityPlural,
 } from '../types';
 import type { LoomTextSize, SavedGraphView } from '../settings';
-import { ConfirmModal, CreateEntityModal, TextInputModal, deleteEntityNote } from '../project';
+import { ConfirmModal, CreateEntityModal, TextInputModal, createMenu, deleteEntityNote } from '../project';
 import { deleteEntity, deleteEntityMessage } from './script-view';
 import { extractLinkpath, linkTargetOf } from '../indexer';
 import { appendLoomList, fmValue, involveInFirstNote, newNoteEntry, setLoomKey, withoutRelationships, writeFmAt } from '../fm';
@@ -55,16 +54,24 @@ import { EdgeRoute, Pt, edgeEndDirs, edgePath, edgeXRange } from '../graph/routi
 import { GraphSidePanel, PANEL_MAX, PANEL_MIN } from '../graph/side-panel';
 import { LoomReactView } from './react-view';
 import {
+	AddButton,
 	EntityChip,
+	Field,
 	Icon,
+	IconButton,
+	NameLink,
+	SearchField,
 	SearchableSelect,
+	Tabs,
+	Toggle,
 	ViewShell,
 	buildEntityLinkNames,
 	buildLinkTargetLabels,
 	noProjectMessage,
 	openEntityLink,
+	EmptyPage,
+	showUnder,
 	StartCue,
-	StartGuide,
 	useCloseOnOutsideClick,
 } from './common';
 import { TutorialStep, advanceTutorial, currentTutorialStep } from '../tutorial';
@@ -332,6 +339,10 @@ const LABEL_FONT_PX: Record<LoomTextSize, number> = {
 	large: 15.4,
 };
 
+/** Lucide's pin, in its 24px box: a pinned node wears one. */
+const PIN_PATH =
+	'M12 17v5M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z';
+
 function clamp(v: number, min: number, max: number): number {
 	return Math.max(min, Math.min(max, v));
 }
@@ -483,7 +494,6 @@ interface GraphNodeProps {
 	 *  edges do (`RoutedEdge.lineStyle`) — visual parity between the two. */
 	locked: boolean;
 	label: string;
-	shortLabel: string;
 	/** Reveal opacity during the creation-order animation (1 = normal). */
 	opacity: number;
 	/** Pop-in scale during the creation-order animation (1 = normal). */
@@ -506,7 +516,6 @@ const GraphNode = memo(function GraphNode({
 	dropRemove,
 	locked,
 	label,
-	shortLabel,
 	opacity,
 	scale,
 	onPointerDown,
@@ -534,8 +543,6 @@ const GraphNode = memo(function GraphNode({
 				if ((e.nativeEvent as PointerEvent).pointerType !== 'touch') onPin(node);
 			}}
 		>
-			{/* Native SVG tooltip carries the full name when truncated. */}
-			{shortLabel !== label ? <title>{label}</title> : null}
 			{showDropRing ? (
 				<circle
 					className={dropRemove ? 'loom-drop-ring loom-drop-ring-remove' : 'loom-drop-ring'}
@@ -544,14 +551,8 @@ const GraphNode = memo(function GraphNode({
 			) : null}
 			{pinned ? <circle className="loom-node-pin-ring" r={radius + 4} /> : null}
 			<circle r={radius} fill={color} />
-			<text className="loom-node-label" y={radius + 16} textAnchor="middle">
-				{shortLabel}
-			</text>
-			{pinned ? (
-				<text className="loom-node-pin-mark" x={radius - 2} y={-radius + 4} textAnchor="middle">
-					📌
-				</text>
-			) : null}
+			<NodeLabel label={label} radius={radius} />
+			{pinned ? <path className="loom-node-pin-mark" d={PIN_PATH} transform={`translate(${radius - 4},${-radius - 12}) scale(0.7)`} /> : null}
 		</g>
 	);
 });
@@ -807,30 +808,14 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 	);
 	const [drawerResizing, setDrawerResizing] = useState(false);
 	const [defPath, setDefPath] = useState('');
-	/** "No confirmation mode": mirror of the inverse of confirmTimelineMove, so
-	 *  the drawer-bar toggle re-renders. TimelineStrip reads the setting live. */
-	const [noConfirm, setNoConfirm] = useState(!plugin.settings.confirmTimelineMove);
+	/** Mirrors the setting, so the bar's switch redraws. TimelineStrip reads the
+	 *  setting live. */
+	const [askFirst, setAskFirst] = useState(plugin.settings.confirmTimelineMove);
 	/** Timeline camera scale (1 = full; lower zooms the strip out). */
 	const [timelineZoom, setTimelineZoom] = useState(1);
-	/** Instant, bubble-styled tooltip for the no-confirm toggle (Obsidian's
-	 *  setTooltip lags on hover; this mirrors the event tooltip). */
-	const [confirmTip, setConfirmTip] = useState<{ x: number; y: number; body: HTMLElement } | null>(
-		null
-	);
 	const drawerDrag = useRef<{ pointerId: number; startY: number; startH: number } | null>(null);
 	/** True once a bar drag resized the drawer — the click that follows must not toggle. */
 	const drawerBarMoved = useRef(false);
-	const drawerBarRef = useRef<HTMLDivElement>(null);
-
-	useEffect(() => {
-		if (drawerBarRef.current) {
-			setTooltip(
-				drawerBarRef.current,
-				drawerOpen ? t('view.graph.collapseTimeline') : t('view.graph.openTimeline'),
-				{ placement: 'top' }
-			);
-		}
-	}, [drawerOpen]);
 
 	const wrapRef = useRef<HTMLDivElement>(null);
 	const cameraRef = useRef(camera);
@@ -1434,16 +1419,17 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 	// Stable node-event callbacks so memoized `GraphNode`s don't re-render just
 	// because the parent re-ran (inline arrows would be new refs every frame). The
 	// latest closures live in a ref; these wrappers never change identity.
-	const nodeCbRef = useRef({
+	const nodeCbs = {
 		down: onNodePointerDown,
 		open: (n: LayoutNode) => view.openEntity(n.id),
 		pin: togglePin,
-	});
-	nodeCbRef.current = {
-		down: onNodePointerDown,
-		open: (n: LayoutNode) => view.openEntity(n.id),
-		pin: togglePin,
+		pinPath: (path: string) => {
+			const node = nodeById.get(path);
+			if (node) togglePin(node);
+		},
 	};
+	const nodeCbRef = useRef(nodeCbs);
+	nodeCbRef.current = nodeCbs;
 	const stableNodeDown = useMemo(
 		() => (n: LayoutNode, e: ReactPointerEvent<SVGGElement>) => nodeCbRef.current.down(n, e),
 		[]
@@ -1719,7 +1705,7 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 						title: t('project.relationshipPrompt.title'),
 						desc: t('project.relationshipPrompt.desc', { from: declarerLabel, to: otherLabel }),
 						initial: 'related',
-						placeholder: t('project.createEntity.identifierPlaceholder'),
+						placeholder: t('project.addRelationship.identifierPlaceholder'),
 						cta: t('project.relationshipPrompt.connectButton'),
 						onSubmit: (relType) =>
 							writeNodeFm(declarer, (fm) =>
@@ -1769,7 +1755,7 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 
 	const onSvgPointerDown = (e: ReactPointerEvent<SVGSVGElement>) => {
 		cameraAnim.cancel();
-		// Right click opens the create menu (see onSvgContextMenu), not a pan.
+		// Right click opens the create menu, not a pan.
 		if (e.button === 2) return;
 		// Middle click would otherwise start autoscroll.
 		if (e.button === 1) e.preventDefault();
@@ -1793,29 +1779,9 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 		if (!pan.moved && e.button === 0) setSelected(null);
 	};
 
-	const createOfType = (type: EntityType) => {
-		if (!project) return;
-		new CreateEntityModal(plugin, type, project, {
-			// Stay on the graph — opening the new page would break
-			// the flow; double-clicking the node opens it anytime.
-			onCreated: () => {},
-		}).open();
-	};
-
-	const onSvgContextMenu = (e: ReactMouseEvent<SVGSVGElement>) => {
-		e.preventDefault();
-		if (!project) return;
-		const menu = new Menu();
-		for (const type of projectTypes(project.config)) {
-			menu.addItem((item) =>
-				item
-					.setTitle(newEntityTitle(type))
-					.setIcon(ENTITY_META[type].icon)
-					.onClick(() => createOfType(type))
-			);
-		}
-		menu.showAtMouseEvent(e.nativeEvent);
-	};
+	/** Making something here stays on the graph: opening its page would break
+	 *  the flow, and a double-click on the node opens it anytime. */
+	const newMenu = () => (project ? createMenu(plugin, project, { onCreated: () => {} }) : new Menu());
 
 	// --- Derived render data ---------------------------------------------------
 
@@ -1898,11 +1864,13 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 	);
 	const panelOnOpen = useCallback((path: string) => view.openEntity(path), [view]);
 	const panelOnClose = useCallback(() => setSelected(null), []);
+	const panelOnPin = useCallback((path: string) => nodeCbRef.current.pinPath(path), []);
 	const panelOnCreate = useCallback(
 		(type: EntityType) => {
 			if (!selectedRecord || !project) return;
 			new CreateEntityModal(plugin, type, project, {
 				connectTo: { record: selectedRecord, label: recordLabel(selectedRecord, project) },
+				onCreated: () => {},
 			}).open();
 		},
 		[plugin, project, selectedRecord]
@@ -2077,8 +2045,7 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 	};
 
 	const onDrawerBarClick = (e: ReactMouseEvent<HTMLDivElement>) => {
-		// The picker and the resize strip are their own affordances, not toggles.
-		if ((e.target as HTMLElement).closest('select, .loom-drawer-handle')) return;
+		if ((e.target as HTMLElement).closest('.loom-drawer-handle')) return;
 		// A resize drag ends with a click on the bar too — swallow it.
 		if (drawerBarMoved.current) return;
 		setDrawerOpen(!drawerOpen);
@@ -2136,6 +2103,8 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 			? layout.nodes.find((n) => (layout.neighbors.get(n.id)?.size ?? 0) > 0 && !pinned.has(n.id) && onScreen(n))
 			: undefined;
 
+	const nothingYet = fullLayout.nodes.length === 0;
+
 	return (
 		<ViewShell
 			view={view}
@@ -2143,117 +2112,49 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 			title={t('common.loomGraph')}
 			railActive="graph"
 			tutorialPage="graph"
-		titleExtra={
-				<>
-			<div className="loom-graph-search">
-
-						<input
-							type="search"
-							className="loom-search"
-							placeholder={t('view.graph.searchPlaceholder')}
-							value={search}
-							onChange={(e) => setSearch(e.target.value)}
-						/>
-						{search !== '' ? (
-							<button
-								className="loom-chip-remove loom-search-clear"
-								aria-label={t('view.graph.clearSearch')}
-								onClick={() => setSearch('')}
-							>
-								<Icon name="x" />
-							</button>
-						) : null}
-					</div>
+			titleExtra={
+				nothingYet ? null : <>
+					<SearchField placeholder={t('view.graph.searchPlaceholder')} value={search} onChange={setSearch} />
 					{searchResults.length > 0 ? (
 						<div className="loom-search-nav">
-							<button
-								className="loom-rel-filter"
-								aria-label={t('view.graph.fitAllSearchResults')}
-								onClick={() => fitNodes(searchResults)}
-							>
-								<Icon name="scan-search" />
-							</button>
-							<button
-								className="loom-rel-filter"
-								aria-label={t('view.graph.previousSearchResult')}
-								onClick={searchPrev}
-							>
-								<Icon name="chevron-left" />
-							</button>
+							<IconButton icon="scan-search" label={t('view.graph.fitAllSearchResults')} onClick={() => fitNodes(searchResults)} />
+							<IconButton icon="chevron-left" label={t('view.graph.previousSearchResult')} onClick={searchPrev} />
 							<span className="loom-search-count">
 								{searchIdx === null ? searchResults.length : `${searchIdx + 1}/${searchResults.length}`}
 							</span>
-							<button
-								className="loom-rel-filter"
-								aria-label={t('view.graph.nextSearchResult')}
-								onClick={searchNext}
-							>
-								<Icon name="chevron-right" />
-							</button>
+							<IconButton icon="chevron-right" label={t('view.graph.nextSearchResult')} onClick={searchNext} />
 						</div>
 					) : null}
-				<div className="loom-graph-filter loom-start-anchor" ref={viewsRef}>
-							<button
-								className="loom-rel-filter"
-								aria-label={t('view.graph.savedViews')}
-								onClick={() => setViewsOpen(!viewsOpen)}
-							>
-								<Icon name="bookmark" />
-							</button>
-							{viewsOpen ? (
-								<div className="loom-filter-pop loom-views-pop">
-									{views.length > 0 ? (
-										<div className="loom-views-list">
-											{views.map((v) => (
-												<div key={v.id} className="loom-views-row">
-													<button
-														className="loom-views-name"
-														onClick={() => applyView(v)}
-														title={t('view.graph.applyThisView')}
-													>
-														{v.name}
-													</button>
-													<button
-														className="loom-rel-filter loom-views-act"
-														aria-label={t('view.graph.updateViewToCurrent')}
-														title={t('view.graph.updateToCurrent')}
-														onClick={() => updateView(v)}
-													>
-														<Icon name="save" />
-													</button>
-													<button
-														className="loom-rel-filter loom-views-act"
-														aria-label={t('view.graph.renameViewTitle')}
-														title={t('view.list.rename')}
-														onClick={() => renameView(v)}
-													>
-														<Icon name="pencil" />
-													</button>
-													<button
-														className="loom-rel-filter loom-views-act"
-														aria-label={t('view.graph.deleteViewTitle')}
-														title={t('project.common.delete')}
-														onClick={() => deleteView(v)}
-													>
-														<Icon name="trash-2" />
-													</button>
-												</div>
-											))}
+					<IconButton icon="plus" label={t('view.graph.newHint')} name={t('view.graph.newName')} onClick={(e) => showUnder(newMenu(), e.currentTarget)} />
+					<div className="loom-graph-filter loom-start-anchor" ref={viewsRef}>
+						<IconButton
+							icon="bookmark"
+							label={t('view.graph.savedViews')}
+							name={t('view.graph.viewsName')}
+							active={viewsOpen}
+							onClick={() => setViewsOpen(!viewsOpen)}
+						/>
+						{viewsOpen ? (
+							<div className="loom-filter-pop loom-views-pop">
+								{views.length > 0 ? (
+									views.map((v) => (
+										<div key={v.id} className="loom-views-row">
+											<NameLink text={v.name} onOpen={() => applyView(v)} />
+											<div className="loom-shell-spacer" />
+											<IconButton icon="save" label={t('view.graph.updateViewToCurrent')} onClick={() => updateView(v)} />
+											<IconButton icon="pencil" label={t('view.graph.renameViewTitle')} onClick={() => renameView(v)} />
+											<IconButton icon="trash-2" label={t('view.graph.deleteViewTitle')} onClick={() => deleteView(v)} />
 										</div>
-									) : (
-										<div className="loom-views-empty">{t('view.graph.noSavedViewsYet')}</div>
-									)}
-									<button
-										className="loom-filter-clear"
-										onClick={saveCurrentAsView}
-									>
-										<Icon name="plus" />
-										{t('view.graph.saveCurrentAsViewAction')}
-									</button>
-								</div>
-							) : null}
-						</div>
+									))
+								) : (
+									<div className="loom-none">{t('view.graph.noSavedViewsYet')}</div>
+								)}
+								<AddButton label={t('view.graph.saveCurrentAsViewAction')} onClick={saveCurrentAsView} />
+							</div>
+						) : null}
+					</div>
 					<GraphFilter
+						named
 						tutorial={
 							tutorialStep === 'graphFilter'
 								? {
@@ -2269,91 +2170,57 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 						setFilterMode={setFilterMode}
 						active={filterActive || pickedPaths.size > 0}
 					>
-									{project ? (
-										<div className="loom-filter-pick">
-											<div className="loom-filter-pick-head">{t('view.graph.focusOnEntities')}</div>
-											<div className="loom-filter-pick-search">
-												<SearchableSelect
-													placeholder={t('view.graph.addAnEntityPlaceholder')}
-													options={filterPickOptions}
-													onPick={(path) => {
-														// A left-click selection dims everything not connected to
-														// it — clear it so the focus set isn't shown pre-dimmed.
-														setSelected(null);
-														setPickedPaths(new Set([...pickedPaths, path]));
-													}}
-												/>
-											</div>
-											{pickedPaths.size > 0 ? (
-												<div className="loom-tag-row loom-filter-pick-chips">
-													{[...pickedPaths]
-														.map((p) => plugin.indexer.get(p))
-														.filter((r): r is NonNullable<typeof r> => r != null)
-														.map((r) => (
-															<EntityChip
-																key={r.path}
-																plugin={plugin}
-																record={r}
-																label={recordLabel(r, project)}
-																onOpen={() => view.openEntity(r.path)}
-																onRemove={() => {
-																	const next = new Set(pickedPaths);
-																	next.delete(r.path);
-																	setPickedPaths(next);
-																}}
-																removeLabel={t('view.graph.removeFromFocus')}
-															/>
-														))}
-												</div>
-											) : null}
-											{pickedPaths.size > 0 ? (
-												<>
-													<div className="loom-filter-seg-row">
-														<span className="loom-filter-seg-label">{t('view.graph.render')}</span>
-														<div className="loom-seg">
-															<button
-																className={
-																	!pickSeparate ? 'loom-seg-btn loom-seg-on' : 'loom-seg-btn'
-																}
-																onClick={() => setPickSeparate(false)}
-															>
-																{t('view.graph.inPlace')}
-															</button>
-															<button
-																className={
-																	pickSeparate ? 'loom-seg-btn loom-seg-on' : 'loom-seg-btn'
-																}
-																onClick={() => setPickSeparate(true)}
-															>
-																{t('view.graph.separate')}
-															</button>
-														</div>
-													</div>
-													<button
-														className="loom-filter-clear"
-														onClick={() => setPickedPaths(new Set())}
-													>
-														<Icon name="eraser" />
-														{t('view.graph.clearFocus')}
-													</button>
-												</>
-											) : null}
-										</div>
-									) : null}
+						<Field label={t('view.graph.focusOnEntities')}>
+							<div className="loom-chips">
+								{[...pickedPaths]
+									.map((p) => plugin.indexer.get(p))
+									.filter((r): r is NonNullable<typeof r> => r != null)
+									.map((r) => (
+										<EntityChip
+											key={r.path}
+											plugin={plugin}
+											record={r}
+											label={recordLabel(r, project)}
+											onOpen={() => view.openEntity(r.path)}
+											onRemove={() => {
+												const next = new Set(pickedPaths);
+												next.delete(r.path);
+												setPickedPaths(next);
+											}}
+											removeLabel={t('view.graph.removeFromFocus')}
+										/>
+									))}
+								<SearchableSelect
+									quiet
+									placeholder={t('view.graph.addAnEntityPlaceholder')}
+									options={filterPickOptions}
+									onPick={(path) => {
+										// A left-click selection dims everything not connected to
+										// it — clear it so the focus set isn't shown pre-dimmed.
+										setSelected(null);
+										setPickedPaths(new Set([...pickedPaths, path]));
+									}}
+								/>
+							</div>
+							{pickedPaths.size > 0 ? (
+								<Tabs
+									label={t('view.graph.render')}
+									value={pickSeparate ? 'separate' : 'inPlace'}
+									options={[
+										{ id: 'inPlace', label: t('view.graph.inPlace') },
+										{ id: 'separate', label: t('view.graph.separate') },
+									]}
+									onPick={(id) => setPickSeparate(id === 'separate')}
+								/>
+							) : null}
+						</Field>
 					</GraphFilter>
-					{pinned.size > 0 ? (
-						<button
-							className="loom-rel-filter loom-filter-active"
-							aria-label={tn('view.graph.clearPinnedNodes', pinned.size)}
-							onClick={unpinAll}
-						>
-							<Icon name="pin-off" />
-						</button>
-					) : null}
 					<div className="loom-start-anchor">
-						<button
-							className={animActive ? 'loom-rel-filter loom-filter-active' : 'loom-rel-filter'}
-							aria-label={animActive ? t('view.graph.stopAnimation') : t('view.graph.startAnimation')}
+						<IconButton
+							icon={animActive ? 'square' : 'play'}
+							label={t(animActive ? 'view.graph.stopAnimation' : 'view.graph.startAnimation')}
+							name={t('view.graph.replayName')}
+							active={animActive}
 							onClick={() => {
 								if (animActive) finishAnimation();
 								else {
@@ -2361,17 +2228,19 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 									tutorialDone('graphAnimate');
 								}
 							}}
-							data-tutorial-target={tutorialStep === 'graphAnimate' ? '' : undefined}
-						>
-							<Icon name={animActive ? 'square' : 'play'} />
-						</button>
-						{tutorialStep === 'graphAnimate' ? (
-							<StartCue text={t('tutorial.graphAnimate')} />
-						) : null}
+							lit={tutorialStep === 'graphAnimate'}
+						/>
+						{tutorialStep === 'graphAnimate' ? <StartCue text={t('tutorial.graphAnimate')} /> : null}
 					</div>
-					<button className="loom-rel-filter" aria-label={t('view.graph.fitView')} onClick={fitAll}>
-						<Icon name="scan" />
-					</button>
+					{pinned.size > 0 ? (
+						<IconButton
+							icon="pin-off"
+							label={tn('view.graph.clearPinnedNodes', pinned.size)}
+							name={t('view.graph.unpinName')}
+							onClick={unpinAll}
+						/>
+					) : null}
+					<IconButton icon="scan" label={t('view.graph.fitView')} name={t('view.graph.fitName')} onClick={fitAll} />
 				</>
 			}
 		>
@@ -2409,7 +2278,10 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 						onPointerMove={onSvgPointerMove}
 						onPointerUp={onSvgPointerUp}
 						onPointerCancel={() => (panRef.current = null)}
-						onContextMenu={onSvgContextMenu}
+						onContextMenu={(e) => {
+							e.preventDefault();
+							newMenu().showAtMouseEvent(e.nativeEvent);
+						}}
 					>
 						<defs>
 							{/* Soft halo behind an off-screen pin indicator; `currentColor`
@@ -2420,7 +2292,10 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 								<stop offset="100%" stopColor="currentColor" stopOpacity="0" />
 							</radialGradient>
 						</defs>
-						<g transform={`translate(${camera.tx},${camera.ty}) scale(${camera.k})`}>
+						<g
+							transform={`translate(${camera.tx},${camera.ty}) scale(${camera.k})`}
+							style={{ '--loom-label': labelSize(camera.k, LABEL_FONT_PX[plugin.settings.textSize]) } as CSSProperties}
+						>
 							{animActive && animRef.current
 								? (() => {
 										const st = animRef.current;
@@ -2469,8 +2344,6 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 													const a = st.an.get(node.id);
 													if (!a) return null;
 													const label = recordLabel(node.record, project);
-													const shortLabel =
-														label.length > 24 ? label.slice(0, 23).trimEnd() + '…' : label;
 													return (
 														<GraphNode
 															key={node.id}
@@ -2487,7 +2360,6 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 															dropRemove={false}
 															locked={node.record.type === 'event' && node.record.eventKind === 'locked'}
 															label={label}
-															shortLabel={shortLabel}
 															opacity={1}
 															scale={a.s}
 															onPointerDown={stableNodeDown}
@@ -2601,7 +2473,6 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 										!passesFilter(node) &&
 										searchMatches?.has(node.id) !== true);
 								const label = recordLabel(node.record, project);
-								const shortLabel = label.length > 24 ? label.slice(0, 23).trimEnd() + '…' : label;
 								const showDropRing = dropRef.current === node.id && dragRef.current !== null;
 								const dropRemove =
 									showDropRing && dragRef.current
@@ -2633,7 +2504,6 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 										dropRemove={dropRemove}
 										locked={locked}
 										label={label}
-										shortLabel={shortLabel}
 										opacity={1}
 										scale={1}
 										onPointerDown={stableNodeDown}
@@ -2735,7 +2605,7 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 				</div>
 				{selectedRecord ? (
 					<GraphSidePanel
-						app={plugin.app}
+						plugin={plugin}
 						record={selectedRecord}
 						label={recordLabel(selectedRecord, project)}
 						connections={panelConnections}
@@ -2749,6 +2619,8 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 						onOpen={panelOnOpen}
 						onClose={panelOnClose}
 						onCreate={panelOnCreate}
+						pinned={pinned.has(selectedRecord.path)}
+						onPin={panelOnPin}
 						tutorialTarget={tutorialStep === 'graphPanel'}
 					/>
 				) : null}
@@ -2757,17 +2629,13 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 						<StartCue key={tutorialStep} inline text={canvasCue.text} onNext={canvasCue.next} />
 					</div>
 				) : null}
-				{layout.nodes.length === 0 ? (
-					<div className="loom-empty loom-graph-empty">
-						{/* The right-click menu's rows, in place, so there's a start. */}
-						<StartGuide
-							label={t('view.graph.noEntitiesYet')}
-							actions={(project ? projectTypes(project.config) : []).map((type) => ({
-								icon: ENTITY_META[type].icon,
-								label: newEntityTitle(type),
-								onClick: () => createOfType(type),
-							}))}
-						/>
+				{nothingYet ? (
+					<div className="loom-graph-empty">
+						<EmptyPage icon="spool" text={t('view.graph.empty')}>
+							<button className="mod-cta" onClick={(e) => showUnder(newMenu(), e.currentTarget)}>
+								{t('view.graph.newFirst')}
+							</button>
+						</EmptyPage>
 					</div>
 				) : null}
 				</div>
@@ -2778,7 +2646,6 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 					}
 				>
 					<div
-						ref={drawerBarRef}
 						className={drawerOpen ? 'loom-drawer-bar loom-drawer-bar-open' : 'loom-drawer-bar'}
 						onPointerDown={onDrawerBarPointerDown}
 						onPointerMove={onDrawerBarPointerMove}
@@ -2793,93 +2660,66 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 								}}
 							/>
 						) : null}
-						{drawerOpen ? (
-							// The order the story is told in, or the one it happened in.
-							<div
-								className="loom-seg"
-								onPointerDown={(e) => e.stopPropagation()}
-								onClick={(e) => e.stopPropagation()}
-							>
-								{(['told', 'world'] as const).map((m) => (
-									<button
-										key={m}
-										className={m === timelineMode ? 'loom-seg-btn loom-seg-on' : 'loom-seg-btn'}
-										onClick={() => setTimelineMode(m)}
-									>
-										{m === 'told' ? entityPlural(projectRoleType(project.config, 'anchor')) : t('timeline.world')}
-									</button>
-								))}
-							</div>
-						) : null}
-						{drawerOpen && timelineMode === 'told' && defs.length > 1 ? (
-							<select className="dropdown" value={activeDef?.path ?? ''} onChange={(e) => setDefPath(e.target.value)}>
-								{defs.map((d) => (
-									<option key={d.path} value={d.path}>
-										{d.name}
-									</option>
-								))}
-							</select>
-						) : null}
-						<div className="loom-drawer-chevron">
+						{/* A click on it goes on to the bar, which opens and closes. */}
+						<button className="clickable-icon loom-link loom-drawer-toggle" aria-expanded={drawerOpen}>
+							<Icon name="chart-no-axes-gantt" />
+							{t('view.graph.timelineName')}
 							<Icon name={drawerOpen ? 'chevron-down' : 'chevron-up'} />
-						</div>
+						</button>
 						{drawerOpen ? (
-							// Left of the toggle: binoculars + a slider that zooms the strip
-							// out (scales every element). Reversed: rests at full (left),
-							// zooms out toward the right (value = 1.4 − zoom).
 							<div
-								className="loom-timeline-zoom-wrap"
+								className="loom-drawer-tools"
 								onPointerDown={(e) => e.stopPropagation()}
 								onClick={(e) => e.stopPropagation()}
 							>
-								<span className="loom-timeline-zoom-icon">
-									<Icon name="binoculars" />
-								</span>
-								<input
-									type="range"
-									className="slider loom-timeline-zoom"
-									min={0.4}
-									max={1}
-									step={0.05}
-									value={1.4 - timelineZoom}
-									aria-label={t('view.graph.zoomTimeline')}
-									onChange={(e) => setTimelineZoom(1.4 - parseFloat(e.target.value))}
+								{/* The order the story is told in, or the one it happened in. */}
+								<Tabs
+									label={t('view.graph.timelineName')}
+									value={timelineMode}
+									options={[
+										{ id: 'told', label: entityPlural(projectRoleType(project.config, 'anchor')) },
+										{ id: 'world', label: t('timeline.world') },
+									]}
+									onPick={setTimelineMode}
 								/>
-							</div>
-						) : null}
-						{drawerOpen ? (
-							// Rightmost of the bar: toggles "no confirmation mode" (skip the
-							// move-confirm prompt). The state icon sits opposite the knob —
-							// pencil (left) when enabled, shield-question (right) when off.
-							// Its own click must not toggle the drawer.
-							<div
-								className="loom-drawer-noconfirm"
-								onPointerDown={(e) => e.stopPropagation()}
-								onClick={(e) => {
-									e.stopPropagation();
-									const next = !noConfirm;
-									setNoConfirm(next);
-									plugin.settings.confirmTimelineMove = !next;
-									void plugin.saveSettings();
-								}}
-								onMouseEnter={(e) => {
-									const rect = e.currentTarget.getBoundingClientRect();
-									setConfirmTip({
-										x: rect.left + rect.width / 2,
-										y: rect.top,
-										body: e.currentTarget.doc.body,
-									});
-								}}
-								onMouseLeave={() => setConfirmTip(null)}
-							>
-								<div className={noConfirm ? 'checkbox-container is-enabled' : 'checkbox-container'}>
-									<input type="checkbox" tabIndex={-1} readOnly checked={noConfirm} />
-									{noConfirm ? (
-										<span className="loom-noconfirm-icon loom-noconfirm-icon-left">
-											<Icon name="pencil" />
-										</span>
-									) : null}
-								</div>
+								{timelineMode === 'told' && defs.length > 1 ? (
+									<select
+										className="dropdown"
+										value={activeDef?.path ?? ''}
+										onChange={(e) => setDefPath(e.target.value)}
+									>
+										{defs.map((d) => (
+											<option key={d.path} value={d.path}>
+												{d.name}
+											</option>
+										))}
+									</select>
+								) : null}
+								<div className="loom-shell-spacer" />
+								<Toggle
+									label={t('view.graph.askBeforeMoving')}
+									on={askFirst}
+									onClick={() => {
+										setAskFirst(!askFirst);
+										plugin.settings.confirmTimelineMove = !askFirst;
+										void plugin.saveSettings();
+									}}
+								/>
+								{/* Zooms the strip out, down to 40%. */}
+								<label className="loom-timeline-zoom">
+									<Icon name="zoom-out" />
+									<input
+										type="range"
+										className="slider"
+										min={0.4}
+										max={1}
+										step={0.05}
+										value={timelineZoom}
+										aria-label={t('view.graph.zoomTimeline')}
+										onChange={(e) => setTimelineZoom(parseFloat(e.target.value))}
+									/>
+									<Icon name="zoom-in" />
+								</label>
 							</div>
 						) : null}
 					</div>
@@ -2904,22 +2744,6 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 					</div>
 				</div>
 			</div>
-			{confirmTip
-				? // Bubble-styled instant tooltip, portalled to the body so it isn't
-					// clipped by the drawer; sits above the toggle.
-					createPortal(
-						<div
-							className="loom-tooltip loom-tooltip-above"
-							style={{ left: confirmTip.x, top: confirmTip.y }}
-						>
-							<div className="loom-tooltip-name">
-								{noConfirm ? t('view.graph.noConfirmModeEnabled') : t('view.graph.noConfirmModeDisabled')}
-							</div>
-							<div>{t('view.graph.noConfirmModeDesc')}</div>
-						</div>,
-						confirmTip.body
-					)
-				: null}
 		</ViewShell>
 	);
 }

@@ -1,5 +1,5 @@
-import { Menu, normalizePath, TFile } from 'obsidian';
-import { ReactElement, useEffect, useMemo, useRef, useState } from 'react';
+import { normalizePath, TFile } from 'obsidian';
+import { ComponentProps, ReactElement, useEffect, useMemo, useRef, useState } from 'react';
 import {
 	BOOK_EXTENSION,
 	BOOK_ICON,
@@ -7,8 +7,9 @@ import {
 	FM,
 	VIEW_PROSE,
 	bookLabel,
-	pcGroupStub,
 	bySeq,
+	newEntityTitle,
+	pcGroupStub,
 } from '../types';
 import {
 	ParsedBook,
@@ -23,7 +24,6 @@ import {
 	removeBookAct,
 	removeBookChapter,
 	removeBookPageBreak,
-	reorderBookChaptersInAct,
 	reorderBookTopLevelEntries,
 } from '../prose';
 import { ProjectDef, linkTargetOf } from '../indexer';
@@ -38,38 +38,39 @@ import { managedEntityFileName, projectPath } from '../naming';
 import { LoomFileReactView, LoomNavigator } from './react-view';
 import { MarkdownField } from './markdown-field';
 import {
-	EmptyActMessage,
 	Icon,
 	ViewShell,
 	buildEntityLinkNames,
 	buildLinkTargetLabels,
-	moveItem,
 	openEntityLink,
-	useSeqDrag,
 	SearchNav,
 	MatchStat,
-	AnnotationPanelToggles,
 	scrollIntoContainer,
+	EmptyPage,
 	StartCue,
-	useCloseOnOutsideClick,
 	WriterTabs,
+	AddButton,
+	Field,
+	EntityChip,
 } from './common';
 import { IdeaBoard } from './idea-board';
-import { useIndexVersion, usePersistedChoice, useRememberedScroll, useVaultFileText } from './hooks';
+import { useIndexVersion, usePersistedChoice, useVaultFileText } from './hooks';
 import { t, tn } from '../i18n';
 import { advanceTutorial, currentTutorialStep } from '../tutorial';
 import { AnnotationSpan, cleanAnnotationMarkers, findAnnotationSpans } from '../fountain';
 import {
-	type UndecidedAltRow,
-	type UnresolvedCommentRow,
 	undecidedAltRows,
 	unresolvedCommentRows,
 	useAnnotationHandlers,
 	pruneScriptNotes,
 } from './script-notes';
-import { AlternativesBrowserPanel, CommentPopover, CommentsBrowserPanel } from './annotation-popover';
+import { CommentPopover } from './annotation-popover';
+import { Outline, OutlineAct, OutlineBreak } from './outline';
+import { PanelRow, WriterPanel, WriterPanelKind, WriterPanelToggles } from './writer-panel';
 import type { LinkOption } from './markdown-field';
 import type LoomLoomPlugin from '../main';
+
+const BOOK_TABS = ['pages', 'outline', 'ideas'] as const;
 
 /**
  * The project's Book: `<root>/<Project>.loomprose`, registered like the
@@ -581,7 +582,6 @@ export function ActChapterBlocks({
 	names,
 	linkLabels,
 	onOpenLink,
-	emptyMessage,
 	annotations,
 	highlightedAnnotationId,
 	onOpenChapter,
@@ -592,7 +592,6 @@ export function ActChapterBlocks({
 	names: LinkOption[];
 	linkLabels?: Map<string, string>;
 	onOpenLink: (target: string, newTab?: boolean) => void;
-	emptyMessage: ReactElement | null;
 	/** Comments/alternative-text — optional, same as `MarkdownField`'s own
 	 *  props (omitting it leaves every chapter's field exactly as before).
 	 *  Alt-text cycling/picking uses `handleCycleAltReadOnly` (not
@@ -607,19 +606,25 @@ export function ActChapterBlocks({
 	 *  page's own standalone Preview has nothing further to open FROM. */
 	onOpenChapter?: (chapterId: string, offset: number) => void;
 }): ReactElement {
-	if (chapters.length === 0) return emptyMessage ?? <></>;
 	return (
 		<>
 			{chapters.map((ch) => {
 				const excerpt = bookText !== null && ch.chapterId !== '' ? chapterBookText(bookText, ch.chapterId) : null;
 				if (excerpt === null) return null;
 				return (
-					<div key={ch.path} className="loom-field loom-field-sep" data-chapter-id={ch.chapterId}>
-						{/* Plain, non-interactive text — Preview reads like Script's own
-						    Pages preview (a wikilink in the body is already inert via
-						    `plainLinks`; a click-to-open button here was the one thing
-						    still behaving like a link, a real reported inconsistency). */}
-						<span className="loom-subloc-link">{ch.name}</span>
+					<div key={ch.path} className="loom-book-chapter" data-chapter-id={ch.chapterId}>
+						<h3 className="loom-book-heading">
+							{onOpenChapter ? (
+								<button
+									className="clickable-icon loom-paper-btn loom-paper-open"
+									aria-label={t('view.script.openThisChapterAction')}
+									onClick={() => onOpenChapter(ch.chapterId, 0)}
+								>
+									<Icon name="square-pen" />
+								</button>
+							) : null}
+							{ch.name}
+						</h3>
 						<MarkdownField
 							app={plugin.app}
 							value={excerpt}
@@ -667,6 +672,50 @@ export class BookView extends LoomFileReactView {
 	}
 }
 
+/** The writing panel of the book and of an act's page: its contents are the
+ *  acts with their chapters, found in the pages by `data-book-act` and
+ *  `data-chapter-id`. */
+export function BookPanel({
+	open,
+	onClose,
+	acts,
+	chaptersOf,
+	scroller,
+	comments,
+	alternatives,
+	onJump,
+	scrollKey,
+}: Omit<ComponentProps<typeof WriterPanel>, 'children'> & {
+	acts: EntityRecord[];
+	chaptersOf: (act: EntityRecord) => EntityRecord[];
+	scroller: { current: HTMLElement | null };
+}): ReactElement {
+	const jump = (selector: string) => {
+		const container = scroller.current;
+		const el = container?.querySelector(selector);
+		if (container && el) scrollIntoContainer(container, el, 'smooth');
+	};
+	return (
+		<WriterPanel {...{ open, onClose, comments, alternatives, onJump, scrollKey }}>
+			{acts.map((act) => (
+				<div key={act.path}>
+					<PanelRow level="act" text={act.name} onOpen={() => jump(`[data-book-act="${act.actId}"]`)} />
+					<div className="loom-panel-nest">
+						{chaptersOf(act).map((ch, i) => (
+							<PanelRow
+								key={ch.path}
+								num={i + 1}
+								text={ch.name}
+								onOpen={() => jump(`[data-chapter-id="${ch.chapterId}"]`)}
+							/>
+						))}
+					</div>
+				</div>
+			))}
+		</WriterPanel>
+	);
+}
+
 /**
  * The whole-book view: Preview shows every Act in order with its own
  * Chapters (`ActChapterBlocks`, read-only) and Outline is a drag-reorder
@@ -681,99 +730,6 @@ export class BookView extends LoomFileReactView {
  * Outline. Acts reorder at the top level; a chapter reorders within its own
  * act.
  */
-/** Which side drawer is open on a Book surface — at most one. */
-export type BookSidePanel = 'nav' | 'comments' | 'alt' | null;
-
-/**
- * The Preview's left-margin drawer slot (Script's `navPanel`, for prose): a
- * toggle opening an act → chapter jump list, plus whichever comments/
- * alternatives browser is open. Jumps scroll `scroller` to the act's or
- * chapter's block (`data-book-act` / `data-chapter-id`). Closes on an
- * outside click.
- */
-export function BookSidePanels({
-	panel,
-	setPanel,
-	acts,
-	chaptersOf,
-	scroller,
-	commentRows,
-	altRows,
-	onJumpAnnotation,
-	scrollKey,
-}: {
-	panel: BookSidePanel;
-	setPanel: (next: BookSidePanel) => void;
-	acts: EntityRecord[];
-	chaptersOf: (act: EntityRecord) => EntityRecord[];
-	scroller: { current: HTMLElement | null };
-	commentRows: UnresolvedCommentRow[];
-	altRows: UndecidedAltRow[];
-	onJumpAnnotation: (span: AnnotationSpan) => void;
-	/** localStorage key the jump list's scroll position is kept under. */
-	scrollKey?: string;
-}): ReactElement {
-	const ref = useRef<HTMLDivElement | null>(null);
-	const navScrollRef = useRememberedScroll(scrollKey ?? null);
-	useCloseOnOutsideClick(ref, panel !== null, () => setPanel(null));
-	const jump = (selector: string) => {
-		const container = scroller.current;
-		const el = container?.querySelector(selector);
-		if (container && el) scrollIntoContainer(container, el, 'smooth');
-		setPanel(null);
-	};
-	return (
-		<div ref={ref} className="loom-script-nav-sticky loom-script-nav-sticky-inset">
-			<button
-				className="loom-script-nav-toggle"
-				aria-label={panel === 'nav' ? t('view.entity.script.hideNavigation') : t('view.entity.script.showNavigation')}
-				onClick={() => setPanel(panel === 'nav' ? null : 'nav')}
-			>
-				<Icon name={panel === 'nav' ? 'panel-left-close' : 'panel-left-open'} />
-			</button>
-			{panel === 'nav' ? (
-				<aside ref={navScrollRef} className="loom-script-nav">
-					<div className="loom-script-nav-head">
-						{t('view.entity.script.navigate')}
-						<button
-							className="loom-rel-filter"
-							aria-label={t('view.entity.script.hideNavigation')}
-							onClick={() => setPanel(null)}
-						>
-							<Icon name="chevron-left" />
-						</button>
-					</div>
-					{acts.length === 0 ? <div className="loom-script-nav-empty">{t('view.script.noActsYetBook')}</div> : null}
-					{acts.map((act) => (
-						<div key={act.path}>
-							<button className="loom-script-nav-act" onClick={() => jump(`[data-book-act="${act.actId}"]`)}>
-								{act.name}
-							</button>
-							<div className="loom-script-nav-children">
-								{chaptersOf(act).map((ch) => (
-									<button
-										key={ch.path}
-										className="loom-script-nav-scene"
-										onClick={() => jump(`[data-chapter-id="${ch.chapterId}"]`)}
-									>
-										{ch.name}
-									</button>
-								))}
-							</div>
-						</div>
-					))}
-				</aside>
-			) : null}
-			{panel === 'comments' ? (
-				<CommentsBrowserPanel rows={commentRows} onJump={onJumpAnnotation} onClose={() => setPanel(null)} />
-			) : null}
-			{panel === 'alt' ? (
-				<AlternativesBrowserPanel rows={altRows} onJump={onJumpAnnotation} onClose={() => setPanel(null)} />
-			) : null}
-		</div>
-	);
-}
-
 function Book({ view }: { view: BookView }): ReactElement {
 	const plugin = view.plugin;
 	const version = useIndexVersion(plugin.indexer);
@@ -814,8 +770,8 @@ function Book({ view }: { view: BookView }): ReactElement {
 
 	const [mode, setMode] = usePersistedChoice(
 		file ? `loom-book-mode:${file.path}` : null,
-		['preview', 'outline', 'ideas'] as const,
-		'preview'
+		BOOK_TABS,
+		'pages'
 	);
 	const [query, setQuery] = useState('');
 	/** Comment/alt-text search, separate from the plain-text search above
@@ -828,10 +784,8 @@ function Book({ view }: { view: BookView }): ReactElement {
 	const [matchIndex, setMatchIndex] = useState(0);
 	const [highlightedAnnotationId, setHighlightedAnnotationId] = useState<string | null>(null);
 	const contentRef = useRef<HTMLDivElement | null>(null);
-	const [collapsedActs, setCollapsedActs] = useState<Set<string>>(new Set());
-	/** The Preview's left drawer — navigation or a comments/alternatives
-	 *  browser, one at a time (`BookSidePanels`). */
-	const [sidePanel, setSidePanel] = useState<BookSidePanel>(null);
+	/** The panel over the pages' left edge. */
+	const [sidePanel, setSidePanel] = useState<WriterPanelKind | null>(null);
 
 	/** Preview mode's own scroller — mirrors Script's `.loom-screenplay`. */
 	const previewWrapperRef = useRef<HTMLDivElement | null>(null);
@@ -846,12 +800,6 @@ function Book({ view }: { view: BookView }): ReactElement {
 		if (next !== mode) setMode(next);
 		window.requestAnimationFrame(scrollTabsIntoView);
 	};
-
-	// loomSeq drag-reorder — groups: 'book-top-level' (acts AND page breaks,
-	// interleaved) and `book-chapters:<actId>` (one act's own chapters).
-	const { drag: seqDrag, rowStyle: seqRowStyle, grip } = useSeqDrag();
-	const seqGrip = <T,>(group: string, i: number, records: T[], onCommit: (reordered: T[]) => void) =>
-		grip(group, i, records.length, (from, over) => onCommit(moveItem(records, from, over)));
 
 	const linkNames = useMemo<LinkOption[]>(
 		() => (project ? buildEntityLinkNames(plugin, project) : []),
@@ -891,56 +839,58 @@ function Book({ view }: { view: BookView }): ReactElement {
 		(parsed?.chapters ?? []).flatMap((c) => (c.actId === actId ? (chapterNotes.get(c.loomId ?? '') ?? []) : []));
 	const chaptersOf = (act: EntityRecord): EntityRecord[] => chaptersUnder(act.actId);
 	const actlessChapters = chaptersUnder(null);
+	const bookEmpty = acts.length === 0 && (parsed?.chapters.length ?? 0) === 0;
+	/** Opens what was made, except for an act made on the idea board, which
+	 *  keeps the writer there. */
+	const create = (type: 'chapter' | 'act') =>
+		new CreateEntityModal(plugin, type, project, {
+			onCreated: mode === 'ideas' ? () => {} : (file) => view.openEntity(file.path),
+		}).open();
 	const orphans = parsed ? orphanedBookEntities(plugin, project, parsed) : { acts: [], chapters: [] };
 
-	/** The Outline's own top-level list — every Act AND every act-boundary
-	 *  page break, interleaved in document order, mirrors `topLevelRows`
-	 *  (script-view.tsx). Only acts already backed by an indexed note are
-	 *  included (an id-less/not-yet-synced one has nothing to show). */
-	type BookTopLevelRow =
-		| { kind: 'act'; id: string; line: number; act: EntityRecord }
-		| { kind: 'page-break'; id: string; line: number };
 	// The tutorial lights the Outline with "+ New chapter".
 	const tutBeat = tutorialStep === 'openBeat' && mode === 'outline';
-	const topLevelRows: BookTopLevelRow[] = (() => {
-		if (!parsed) return [];
-		const actByLoomId = new Map(acts.map((a) => [a.actId, a]));
-		const rows: BookTopLevelRow[] = [];
-		for (const a of parsed.acts) {
-			if (a.loomId === null) continue;
-			const rec = actByLoomId.get(a.loomId);
-			if (rec) rows.push({ kind: 'act', id: a.loomId, line: a.line, act: rec });
-		}
-		for (const pb of parsed.pageBreaks) {
-			if (pb.loomId === null) continue;
-			rows.push({ kind: 'page-break', id: pb.loomId, line: pb.line });
-		}
-		return rows.sort((a, b) => a.line - b.line);
-	})();
-	/** The "manual page" a top-level line falls under — 1 + however many page
-	 *  breaks sit before it. Prose has no real pagination (see prose.ts's own
-	 *  doc comment), so this is a much simpler stand-in than Script's actual
-	 *  typeset page ranges: a plain count of `===` markers crossed so far,
-	 *  shared by an act row and every one of its own chapter rows (a chapter
-	 *  never has its own page break — only acts do). */
-	const pageOfLine = (line: number): number =>
-		1 + (parsed ? parsed.pageBreaks.filter((pb) => pb.line < line).length : 0);
-	/** Preview mode's own act groups, split at every page break — each group
-	 *  renders in its OWN `.loom-book-page` sheet, so a page break actually
-	 *  reads as a page break there (a fresh sheet, `.loom-screenplay`'s own
-	 *  `gap`/box-shadow already visually separating them) instead of every
-	 *  act sharing one continuous sheet regardless of any `===` markers.
-	 *  Derived straight from `topLevelRows` (already in document order) —
-	 *  no page breaks anywhere in the book collapses back to the original
-	 *  single-group behavior. */
-	const previewPageGroups: EntityRecord[][] = (() => {
-		const groups: EntityRecord[][] = [[]];
-		for (const row of topLevelRows) {
-			if (row.kind === 'page-break') groups.push([]);
-			else groups[groups.length - 1].push(row.act);
-		}
-		return groups.filter((g) => g.length > 0);
-	})();
+	/** The sheet a line is on. The book isn't laid out page by page, so that's
+	 *  one more with every page break before it. */
+	const pageLabel = (line: number): string =>
+		t('view.entity.script.pageAbbrev', {
+			range: String(1 + (parsed?.pageBreaks.filter((pb) => pb.line < line).length ?? 0)),
+		});
+	/** The acts and the page breaks between them, in the text's order. */
+	const rows: ((OutlineAct & { line: number }) | (OutlineBreak & { line: number }))[] = [
+		...(parsed?.acts ?? []).flatMap(({ line, loomId, title }) =>
+			loomId === null
+				? []
+				: {
+						line,
+						id: loomId,
+						title,
+						note: acts.find((act) => act.actId === loomId),
+						pages: pageLabel(line),
+						beats: (parsed?.chapters ?? []).flatMap((ch) =>
+							ch.actId !== loomId || ch.loomId === null
+								? []
+								: { id: ch.loomId, title: ch.title, note: chapterNotes.get(ch.loomId), pages: pageLabel(ch.line) }
+						),
+					}
+		),
+		...(parsed?.pageBreaks ?? []).flatMap(({ line, loomId }) =>
+			loomId === null ? [] : { line, id: loomId, pages: pageLabel(line + 1) }
+		),
+	].sort((a, b) => a.line - b.line);
+	/** The Preview's sheets: a new one after every page break. */
+	const previewPageGroups = rows
+		.reduce<EntityRecord[][]>(
+			(sheets, row) => {
+				if (!('beats' in row)) sheets.push([]);
+				else if (row.note) sheets[sheets.length - 1].push(row.note);
+				return sheets;
+			},
+			[[]]
+		)
+		.filter((sheet) => sheet.length > 0);
+	const moveChapter = (id: string, act: string, before: string | null) =>
+		queueBookEdit((raw) => moveBookChapterToAct(raw, id, act, before));
 
 	type BookAnnotationMatch = { kind: 'comment' | 'altOption'; id: string };
 	const bookMatches: BookAnnotationMatch[] = [];
@@ -997,7 +947,7 @@ function Book({ view }: { view: BookView }): ReactElement {
 	 *  open), just entered from a panel row instead of a search step. */
 	const jumpToAnnotation = (span: AnnotationSpan) => {
 		setSidePanel(null);
-		switchMode('preview');
+		switchMode('pages');
 		setHighlightedAnnotationId(span.kind === 'alt' ? span.id : null);
 		window.requestAnimationFrame(() => {
 			const el = contentRef.current?.querySelector(`[data-loom-annotation-content="${span.id}"]`);
@@ -1007,37 +957,30 @@ function Book({ view }: { view: BookView }): ReactElement {
 		});
 	};
 
-	const toggleActCollapsed = (id: string) => {
-		setCollapsedActs((cur) => {
-			const next = new Set(cur);
-			if (next.has(id)) next.delete(id);
-			else next.add(id);
-			return next;
-		});
-	};
 
 	return (
 		<ViewShell
 			view={view}
 			project={project}
-			title={`${project.name} — ${bookLabel()}`}
+			title={bookLabel()}
 			railActive="book"
 			tutorialPage="doc"
 			titleExtra={
-				parsed ? (
+				parsed && !bookEmpty ? (
 					<span className="loom-writer-stat">
 						{tn('view.script.actCount', parsed.acts.length)} · {tn('view.script.chapterCount', parsed.chapters.length)}
 					</span>
 				) : null
 			}
 		>
-			<div className="loom-writer-layout">
-				<div className="loom-writer-main" ref={contentRef}>
+			<div className="loom-writer-main" ref={contentRef}>
 					<div className="loom-writer-tabs" ref={tabsRef}>
-						{mode === 'preview' ? (
+						<WriterTabs value={mode} tabs={BOOK_TABS} onPick={switchMode} step={tutorialStep} />
+						{mode === 'pages' && !bookEmpty ? (
 							<>
+								<WriterPanelToggles open={sidePanel} onToggle={setSidePanel} nav />
 								<SearchNav
-									placeholder={t('project.common.searchPlaceholder')}
+									placeholder={t('view.script.searchBookPlaceholder')}
 									query={query}
 									onQuery={(q) => {
 										setQuery(q);
@@ -1058,222 +1001,78 @@ function Book({ view }: { view: BookView }): ReactElement {
 									onPrev={() => gotoMatch(matchIndex - 1)}
 									onNext={() => gotoMatch(matchIndex + 1)}
 								/>
-								<AnnotationPanelToggles open={sidePanel === 'nav' ? null : sidePanel} onToggle={setSidePanel} />
+								<MatchStat query={query} count={bookMatches.length} index={matchIndex} />
 							</>
-						) : (
-							// The way back to the pages.
-							<button className="loom-writer-outline-btn" onClick={() => switchMode('preview')}>
-								{t('view.entity.script.preview')}
-							</button>
-						)}
-						{mode === 'preview' ? (
-							<MatchStat query={query} count={bookMatches.length} index={matchIndex} />
 						) : null}
 						<div className="loom-shell-spacer" />
-						{/* To the left of the creation buttons, which own the far right. */}
-						<WriterTabs mode={mode} onPick={switchMode} step={tutorialStep} />
-						{/* A chapter starts from a card on the idea board, and an act made
-						    there keeps the writer on it. */}
-						{mode !== 'ideas' ? (
-							<button
-								className="loom-rel-add"
-								onClick={() => new CreateEntityModal(plugin, 'chapter', project, {}).open()}
-								data-tutorial-target={tutBeat ? '' : undefined}
-							>
-								{t('view.entity.script.newChapterAction')}
-							</button>
-						) : null}
-						<button
-							className="loom-rel-add"
-							onClick={() =>
-								new CreateEntityModal(plugin, 'act', project, mode === 'ideas' ? { onCreated: () => {} } : {}).open()
-							}
-						>
-							{t('project.newActStub')}
-						</button>
-						{/* Page breaks are an Outline-only concept — the Editor already
-						    writes a bare `===` by hand, and this button exists so a
-						    manually-placed one isn't the only way onto the drag list.
-						    Mirrors Script's own row (script-view.tsx). */}
-						{mode === 'outline' ? (
-							<button className="loom-rel-add" onClick={() => queueBookEdit((raw) => appendBookPageBreak(raw))}>
-								{t('view.script.newPageBreakAction')}
-							</button>
-						) : null}
+						{mode === 'pages' || (bookEmpty && mode !== 'ideas') ? null : (
+							// A chapter starts from a card on the idea board, and an act made
+							// there keeps the writer on it.
+							<>
+								{mode === 'outline' ? (
+									<AddButton
+										label={newEntityTitle('chapter')}
+										onClick={() => create('chapter')}
+										lit={tutBeat}
+									/>
+								) : null}
+								<AddButton
+									label={newEntityTitle('act')}
+									onClick={() => create('act')}
+								/>
+								{mode === 'outline' ? (
+									<AddButton
+										label={t('view.script.newPageBreakAction')}
+										onClick={() => queueBookEdit((raw) => appendBookPageBreak(raw))}
+									/>
+								) : null}
+							</>
+						)}
 					</div>
 					{tutBeat ? <StartCue inline text={t('tutorial.openChapter')} /> : null}
 					{mode === 'ideas' ? (
 						<IdeaBoard
 							view={view}
 							project={project}
-							acts={
-								parsed?.acts.flatMap((a) =>
-									a.loomId === null
-										? []
-										: {
-												id: a.loomId,
-												title: a.title,
-												note: acts.find((r) => r.actId === a.loomId),
-												beats: parsed.chapters.flatMap((c) =>
-													c.actId !== a.loomId || c.loomId === null
-														? []
-														: { id: c.loomId, title: c.title, note: chapterNotes.get(c.loomId), pages: '' }
-												),
-											}
-								) ?? []
-							}
+							acts={rows.filter((row): row is OutlineAct & { line: number } => 'beats' in row)}
 							saved={annotations.scriptNotes.ideas}
-							onMoveBeat={(id, act, before) => queueBookEdit((raw) => moveBookChapterToAct(raw, id, act, before))}
+							onMoveBeat={moveChapter}
 						/>
+					) : bookEmpty ? (
+						<EmptyPage icon={BOOK_ICON} color={plugin.settings.groupColor} text={t('view.script.emptyBook')}>
+							<button className="mod-cta" onClick={() => create('chapter')}>
+								{newEntityTitle('chapter')}
+							</button>
+						</EmptyPage>
 					) : mode === 'outline' ? (
-						<div
-							className={seqDrag ? 'loom-subloc-list loom-subloc-dragging loom-writer-outline' : 'loom-subloc-list loom-writer-outline'}
-							data-tutorial-target={tutBeat ? '' : undefined}
-						>
-							{topLevelRows.length === 0 ? null : (
-								topLevelRows.map((row, i) => {
-									const grabbed = seqDrag?.group === 'book-top-level' && seqDrag.from === i;
-									if (row.kind === 'page-break') {
-										return (
-											<div
-												key={row.id}
-												className={
-													grabbed
-														? 'loom-writer-outline-pagebreak loom-subloc-row-slide loom-subloc-row-dragging'
-														: 'loom-writer-outline-pagebreak loom-subloc-row-slide'
-												}
-												style={seqRowStyle('book-top-level', i)}
-												data-seq-row=""
-												// Right-click only — deleting a page break isn't
-												// destructive enough for a confirm modal (one line,
-												// trivially retyped), mirrors Script's own row.
-												onContextMenu={(e) => {
-													e.preventDefault();
-													const menu = new Menu();
-													menu.addItem((item) =>
-														item
-															.setTitle(t('project.common.delete'))
-															.setIcon('trash-2')
-															.setWarning(true)
-															.onClick(() => queueBookEdit((raw) => removeBookPageBreak(raw, row.id)))
-													);
-													menu.showAtMouseEvent(e.nativeEvent);
-												}}
-											>
-												<div className="loom-writer-outline-row">
-													{seqGrip('book-top-level', i, topLevelRows, (reordered) => {
-														queueBookEdit((raw) => reorderBookTopLevelEntries(raw, reordered.map((r) => r.id)));
-													})}
-													<span className="loom-row-caret" aria-hidden="true" />
-													<span className="loom-writer-outline-pagebreak-label">
-														<Icon name="separator-horizontal" /> {t('view.script.pageBreakLabel')}
-													</span>
-													<span className="loom-writer-outline-leader loom-writer-outline-leader-dashed" aria-hidden="true" />
-													<span className="loom-writer-row-count">
-														{t('view.entity.script.pageAbbrev', { range: String(pageOfLine(row.line) + 1) })}
-													</span>
-												</div>
-											</div>
-										);
-									}
-									const act = row.act;
-									const chapters = chaptersOf(act);
-									const collapsed = collapsedActs.has(act.actId);
-									const page = pageOfLine(row.line);
-									return (
-										<div
-											key={act.path}
-											className="loom-writer-outline-act"
-											data-act-id={act.actId}
-											data-seq-row=""
-											style={seqRowStyle('book-top-level', i)}
-										>
-											<div className={grabbed ? 'loom-writer-outline-row loom-subloc-row-slide loom-subloc-row-dragging' : 'loom-writer-outline-row loom-subloc-row-slide'}>
-												{seqGrip('book-top-level', i, topLevelRows, (reordered) => {
-													queueBookEdit((raw) => reorderBookTopLevelEntries(raw, reordered.map((r) => r.id)));
-												})}
-												{chapters.length > 0 ? (
-													<button
-														className="loom-row-caret"
-														aria-label={collapsed ? t('view.script.expandChaptersAria') : t('view.script.collapseChaptersAria')}
-														onClick={() => toggleActCollapsed(act.actId)}
-													>
-														<span className={collapsed ? 'loom-caret' : 'loom-caret loom-caret-open'}>▸</span>
-													</button>
-												) : (
-													<span className="loom-row-caret" aria-hidden="true" />
-												)}
-												<button className="loom-subloc-link" onClick={() => view.openEntity(act.path)}>
-													{act.name}
-												</button>
-												<span className="loom-writer-outline-leader loom-writer-outline-leader-dashed" aria-hidden="true" />
-												<span className="loom-writer-row-count">
-													{chapters.length} · {t('view.entity.script.pageAbbrev', { range: String(page) })}
-												</span>
-											</div>
-											{!collapsed ? (
-												<div className="loom-writer-outline-children">
-													{chapters.length === 0 ? (
-														<EmptyActMessage plugin={plugin} project={project ?? null} act={act} type="chapter" />
-													) : (
-														chapters.map((ch, j) => {
-															const chGrabbed = seqDrag?.group === `book-chapters:${act.actId}` && seqDrag.from === j;
-															return (
-																<div
-																	key={ch.path}
-																	className={chGrabbed ? 'loom-writer-outline-row loom-subloc-row-slide loom-subloc-row-dragging' : 'loom-writer-outline-row loom-subloc-row-slide'}
-																	style={seqRowStyle(`book-chapters:${act.actId}`, j)}
-																	data-seq-row=""
-																>
-																	{seqGrip(`book-chapters:${act.actId}`, j, chapters, (reordered) => {
-																		queueBookEdit((raw) =>
-																			reorderBookChaptersInAct(raw, act.actId, reordered.map((c) => c.chapterId))
-																		);
-																	})}
-																	<span className="loom-writer-row-num">{j + 1}</span>
-																	<button className="loom-subloc-link" onClick={() => view.openEntity(ch.path)}>
-																		{ch.name}
-																	</button>
-																	<span className="loom-writer-outline-leader loom-writer-outline-leader-dashed" aria-hidden="true" />
-																	<span className="loom-writer-row-count">
-																		{t('view.entity.script.pageAbbrev', { range: String(page) })}
-																	</span>
-																</div>
-															);
-														})
-													)}
-												</div>
-											) : null}
-										</div>
-									);
-								})
-							)}
-						</div>
+						<Outline
+							view={view}
+							project={project}
+							rows={rows}
+							type="chapter"
+							lit={tutBeat}
+							onOrder={(ids) => queueBookEdit((raw) => reorderBookTopLevelEntries(raw, ids))}
+							onMoveBeat={moveChapter}
+							onRemoveBreak={(id) => queueBookEdit((raw) => removeBookPageBreak(raw, id))}
+						/>
 					) : (
 						<div className="loom-screenplay" ref={previewWrapperRef}>
-							<BookSidePanels
-								panel={sidePanel}
-								setPanel={setSidePanel}
+							<BookPanel
+								open={sidePanel}
+								onClose={() => setSidePanel(null)}
 								scrollKey={file ? `loom-book-nav-scroll:${file.path}` : undefined}
 								acts={acts}
 								chaptersOf={chaptersOf}
 								scroller={previewWrapperRef}
-								commentRows={unresolvedCommentRowsList}
-								altRows={undecidedAltRowsList}
-								onJumpAnnotation={jumpToAnnotation}
+								comments={unresolvedCommentRowsList}
+								alternatives={undecidedAltRowsList}
+								onJump={jumpToAnnotation}
 							/>
-							{acts.length === 0 ? (
-								<div className="loom-writer-empty">{t('view.script.noActsYet')}</div>
-							) : (
-								previewPageGroups.map((group, gi) => (
+							{previewPageGroups.map((group, gi) => (
 									<div className="loom-book-page" key={gi}>
 										{group.map((act) => (
-											<div key={act.path} className="loom-field loom-field-sep" data-book-act={act.actId}>
-												<span className="loom-field-label">
-													{/* Plain, non-interactive text — see `ActChapterBlocks`'s own
-													    chapter-title span for the full reasoning. */}
-													<span className="loom-subloc-link">{act.name}</span>
-												</span>
+											<div key={act.path} className="loom-book-act" data-book-act={act.actId}>
+												<h2 className="loom-book-heading">{act.name}</h2>
 												<ActChapterBlocks
 													plugin={plugin}
 													bookText={bookText}
@@ -1281,7 +1080,6 @@ function Book({ view }: { view: BookView }): ReactElement {
 													names={linkNames}
 													linkLabels={linkLabels}
 													onOpenLink={openLinkTarget}
-													emptyMessage={null}
 													annotations={annotations}
 													highlightedAnnotationId={highlightedAnnotationId}
 													onOpenChapter={openThisChapterFromBook}
@@ -1289,37 +1087,37 @@ function Book({ view }: { view: BookView }): ReactElement {
 											</div>
 										))}
 									</div>
-								))
-							)}
+								))}
 						</div>
 					)}
 					{actlessChapters.length > 0 ? (
-						<div className="loom-field loom-field-sep">
-							<span className="loom-field-label">{t('view.script.chaptersWithoutAct')}</span>
-							<div className="loom-tag-row">
+						<Field
+							label={t('view.script.chaptersWithoutAct')}
+							count={actlessChapters.length}
+							className="loom-writer-strip"
+						>
+							<div className="loom-chips">
 								{actlessChapters.map((ch) => (
-									<button key={ch.path} className="loom-chip" onClick={() => view.openEntity(ch.path)}>
-										{ch.name}
-									</button>
+									<EntityChip key={ch.path} plugin={plugin} record={ch} onOpen={() => view.openEntity(ch.path)} />
 								))}
 							</div>
-							<span className="loom-field-hint">{t('view.script.chaptersWithoutActHint')}</span>
-						</div>
+							<span className="loom-none">{t('view.script.chaptersWithoutActHint')}</span>
+						</Field>
 					) : null}
 					{orphans.acts.length > 0 || orphans.chapters.length > 0 ? (
-						<div className="loom-field loom-field-sep">
-							<span className="loom-field-label">{t('view.script.chaptersNoLongerInBook')}</span>
-							<div className="loom-tag-row">
+						<Field
+							label={t('view.script.chaptersNoLongerInBook')}
+							count={orphans.acts.length + orphans.chapters.length}
+							className="loom-writer-strip"
+						>
+							<div className="loom-chips">
 								{[...orphans.acts, ...orphans.chapters].map((r) => (
-									<button key={r.path} className="loom-chip" onClick={() => view.openEntity(r.path)}>
-										{r.name}
-									</button>
+									<EntityChip key={r.path} plugin={plugin} record={r} onOpen={() => view.openEntity(r.path)} />
 								))}
 							</div>
-							<span className="loom-field-hint">{t('view.script.chaptersNoLongerHint')}</span>
-						</div>
+							<span className="loom-none">{t('view.script.chaptersNoLongerHint')}</span>
+						</Field>
 					) : null}
-				</div>
 			</div>
 			{annotations.openComment ? (
 				<CommentPopover

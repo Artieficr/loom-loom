@@ -1,16 +1,18 @@
-import { App } from 'obsidian';
 import { PointerEvent as ReactPointerEvent, memo, useRef, useState } from 'react';
 import { Connection, ENTITY_TYPES, EntityRecord, EntityType, entityPlural } from '../types';
-import { Icon, SectionHeader, Truncated } from '../views/common';
+import { connectionText } from '../display';
+import { EntityChip, IconButton, SectionHeader } from '../views/common';
 import { MarkdownField } from '../views/markdown-field';
 import type { LinkOption } from '../views/markdown-field';
 import { t } from '../i18n';
+import type LoomLoomPlugin from '../main';
 
 /** The panel's original fixed width — resizing can only widen it. */
 export const PANEL_MIN = 260;
 export const PANEL_MAX = 640;
 
-function Section({
+function Group({
+	plugin,
 	label,
 	entries,
 	threshold,
@@ -18,6 +20,7 @@ function Section({
 	onOpen,
 	onCreate,
 }: {
+	plugin: LoomLoomPlugin;
 	label: string;
 	entries: Connection[];
 	threshold: number;
@@ -27,31 +30,31 @@ function Section({
 }) {
 	const [open, setOpen] = useState(entries.length <= threshold);
 	return (
-		<div className="loom-section">
-			<div className="loom-section-head">
+		<div className="loom-group">
+			<div className="loom-sidepanel-group-head">
 				<SectionHeader open={open} onToggle={() => setOpen(!open)} label={label} count={entries.length} />
-				<button
-					className="loom-section-add"
-					aria-label={t('view.graph.newConnectedType', { label: label.toLowerCase() })}
+				<IconButton
+					icon="plus"
+					label={t('view.graph.newConnectedType', { label: label.toLowerCase() })}
 					onClick={onCreate}
-				>
-					<Icon name="plus" />
-				</button>
+				/>
 			</div>
-			{open ? (
-				<div className="loom-section-body">
-					{entries.map((conn) => (
-						<button
-							key={conn.record.path + conn.relType}
-							className="loom-link"
-							onClick={() => onOpen(conn.record.path)}
-						>
-							<Truncated className="loom-link-name" text={connectionLabel(conn.record)} />
-							<Truncated className="loom-link-rel" text={conn.relType} />
-						</button>
-					))}
-				</div>
-			) : null}
+			{open
+				? entries.map((conn) => {
+						const how = connectionText(conn);
+						return (
+							<div key={conn.record.path + conn.relType} className="loom-sidepanel-row">
+								<EntityChip
+									plugin={plugin}
+									record={conn.record}
+									label={connectionLabel(conn.record)}
+									onOpen={() => onOpen(conn.record.path)}
+								/>
+								{how ? <span className="loom-none">{how}</span> : null}
+							</div>
+						);
+					})
+				: null}
 		</div>
 	);
 }
@@ -61,7 +64,7 @@ function Section({
 // passes stable, memoized props (connections array + callbacks) so the shallow
 // compare skips it until the selection or index actually changes.
 export const GraphSidePanel = memo(function GraphSidePanel({
-	app,
+	plugin,
 	record,
 	label,
 	connections,
@@ -75,9 +78,11 @@ export const GraphSidePanel = memo(function GraphSidePanel({
 	onOpen,
 	onClose,
 	onCreate,
+	pinned,
+	onPin,
 	tutorialTarget,
 }: {
-	app: App;
+	plugin: LoomLoomPlugin;
 	record: EntityRecord;
 	label: string;
 	connections: Connection[];
@@ -97,6 +102,9 @@ export const GraphSidePanel = memo(function GraphSidePanel({
 	onClose: () => void;
 	/** Create a new entity of the given type, connected to `record`. */
 	onCreate: (type: EntityType) => void;
+	/** Held where it is on the canvas. */
+	pinned: boolean;
+	onPin: (path: string) => void;
 	/** Lit by the tutorial's spotlight. */
 	tutorialTarget?: boolean;
 }) {
@@ -148,45 +156,49 @@ export const GraphSidePanel = memo(function GraphSidePanel({
 				onPointerUp={onHandlePointerUp}
 			/>
 			<div className="loom-sidepanel-scroll">
-			<div className="loom-sidepanel-header">
-				<button className="loom-link loom-sidepanel-title" onClick={() => onOpen(record.path)}>
-					<Truncated className="loom-sidepanel-title-text" text={label} />
-				</button>
-				<button className="loom-nav-btn" onClick={onClose} aria-label={t('view.graph.closePanel')}>
-					✕
-				</button>
-			</div>
-			{record.notes !== '' ? (
-				// The start of the Notes — its first line, kept as markdown so
-				// its links stay live.
-				<div className="loom-sidepanel-desc">
-					<MarkdownField
-						app={app}
-						value={record.notes.split('\n').find((l) => l.trim() !== '') ?? ''}
-						names={names}
-						linkLabels={linkLabels}
-						onOpenLink={onOpenLink}
-						onChange={() => undefined}
-						readOnly
+				<div className="loom-sidepanel-header">
+					<EntityChip plugin={plugin} record={record} label={label} onOpen={() => onOpen(record.path)} />
+					<div className="loom-shell-spacer" />
+					<IconButton
+						icon="pin"
+						label={t(pinned ? 'view.graph.unpinNode' : 'view.graph.pinNode')}
+						active={pinned}
+						onClick={() => onPin(record.path)}
 					/>
+					<IconButton icon="x" label={t('view.graph.closePanel')} onClick={onClose} />
 				</div>
-			) : null}
-			{deduped.length === 0 ? (
-				<div className="loom-empty">{t('view.graph.noConnections')}</div>
-			) : (
-				// key on record.path so open/collapsed state resets per selection
-				ENTITY_TYPES.filter((et) => groups.has(et)).map((et) => (
-					<Section
-						key={record.path + et}
-						label={entityPlural(et)}
-						entries={groups.get(et) ?? []}
-						threshold={threshold}
-						connectionLabel={connectionLabel}
-						onOpen={onOpen}
-						onCreate={() => onCreate(et)}
-					/>
-				))
-			)}
+				{record.notes !== '' ? (
+					// The start of the Notes — its first line, kept as markdown so
+					// its links stay live.
+					<div className="loom-sidepanel-desc loom-quiet-text">
+						<MarkdownField
+							app={plugin.app}
+							value={record.notes.split('\n').find((l) => l.trim() !== '') ?? ''}
+							names={names}
+							linkLabels={linkLabels}
+							onOpenLink={onOpenLink}
+							onChange={() => undefined}
+							readOnly
+						/>
+					</div>
+				) : null}
+				{deduped.length === 0 ? (
+					<div className="loom-none">{t('view.graph.noConnections')}</div>
+				) : (
+					// key on record.path so open/collapsed state resets per selection
+					ENTITY_TYPES.filter((et) => groups.has(et)).map((et) => (
+						<Group
+							key={record.path + et}
+							plugin={plugin}
+							label={entityPlural(et)}
+							entries={groups.get(et) ?? []}
+							threshold={threshold}
+							connectionLabel={connectionLabel}
+							onOpen={onOpen}
+							onCreate={() => onCreate(et)}
+						/>
+					))
+				)}
 			</div>
 		</div>
 	);

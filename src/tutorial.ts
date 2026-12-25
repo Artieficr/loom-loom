@@ -1,5 +1,5 @@
 import type { ProjectConfig } from './calendar';
-import type { ProjectKind, WriterMode } from './project-kind';
+import { PROJECT_FORM_META, ProjectForm, projectForm } from './project-kind';
 import { parseProjectConfig, serializeProjectConfig } from './calendar';
 import { t } from './i18n';
 import type { ProjectDef } from './indexer';
@@ -102,26 +102,16 @@ export interface TutorialState {
 	openAfter?: string;
 }
 
-/** A bundled tutorial project (tutorial-project.ts): one per project type,
- *  and per Writer mode. */
-export type TutorialKind = 'writer-script' | 'writer-prose' | 'player' | 'gm';
-export const TUTORIAL_KINDS: readonly TutorialKind[] = ['player', 'gm', 'writer-script', 'writer-prose'];
-
-/** The tutorial a new project of this kind/mode would use. */
-export function tutorialKindFor(kind: ProjectKind, writerMode: WriterMode): TutorialKind {
-	if (kind === 'writer') return writerMode === 'prose' ? 'writer-prose' : 'writer-script';
-	return kind;
-}
-
-/** Whether `config` is the bundled tutorial project for `kind`. */
-export function isTutorialOf(config: ProjectConfig, kind: TutorialKind): boolean {
-	return config.tutorialProject && tutorialKindFor(config.kind, config.writerMode) === kind;
+/** Whether `config` is the bundled tutorial project (tutorial-project.ts) for `form`. */
+export function isTutorialOf(config: ProjectConfig, form: ProjectForm): boolean {
+	return config.tutorialProject && projectForm(config.kind, config.writerMode) === form;
 }
 
 /** The setup dialog's Tutorial tick starts on only for a newcomer to this
  *  kind: no tutorial project of this type yet and no project of the kind. */
-export function tutorialDefault(projects: readonly { config: ProjectConfig }[], kind: ProjectKind, tutorial: TutorialKind): boolean {
-	return !projects.some((p) => isTutorialOf(p.config, tutorial) || (!p.config.tutorialProject && p.config.kind === kind));
+export function tutorialDefault(projects: readonly { config: ProjectConfig }[], form: ProjectForm): boolean {
+	const { kind } = PROJECT_FORM_META[form];
+	return !projects.some((p) => isTutorialOf(p.config, form) || (!p.config.tutorialProject && p.config.kind === kind));
 }
 
 /** The kind's chain. Player: a session and its events, then the locations,

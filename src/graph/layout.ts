@@ -34,7 +34,7 @@ const MARGIN_X = 110;
 const SESSION_Y = 80;
 const EVENT_Y0 = 180;
 const EVENT_DY = 90;
-const GLOBAL_MIN_SPACING = 130;
+const GLOBAL_MIN_SPACING = 150;
 /** Min horizontal distance (px) between a multi-session event and other nodes in its row. */
 const MULTI_CLEARANCE = 100;
 /** Sublocation grid width: a parent's sublocations sit SUB_COLS wide under
@@ -72,8 +72,8 @@ const DEPART_DROP = 36;
 /** Average glyph width as a fraction of the label font size — used to
  *  estimate label pixel widths for the checker pass. */
 const LABEL_CHAR_W = 0.58;
-/** Node labels render truncated to this many characters (see graph-view). */
-const LABEL_MAX_CHARS = 24;
+/** A node's name takes two lines at most, of this many letters each. */
+const LABEL_LINE_CHARS = 16;
 /** Horizontal breathing room between two neighboring labels (px). */
 const LABEL_PAD = 8;
 /** x clearance a trunk keeps from any node center it passes. */
@@ -86,6 +86,21 @@ const U_TOP = 48;
 const APPROACH_BOTTOM = 36;
 /** Gap between the U-lane block and the approach-lane block of one band. */
 const BAND_MID = 24;
+
+/** A node's name as it's drawn: on one line, or broken in two where the lines
+ *  come out most even. What doesn't fit ends in "…". */
+export function labelLines(label: string): string[] {
+	if (label.length <= LABEL_LINE_CHARS) return [label];
+	const words = label.split(' ');
+	let lines = [label];
+	for (let i = 1; i < words.length; i++) {
+		const split = [words.slice(0, i).join(' '), words.slice(i).join(' ')];
+		if (lines.length === 1 || Math.max(...split.map((l) => l.length)) < Math.max(...lines.map((l) => l.length))) {
+			lines = split;
+		}
+	}
+	return lines.map((l) => (l.length > LABEL_LINE_CHARS ? l.slice(0, LABEL_LINE_CHARS - 1).trimEnd() + '…' : l));
+}
 
 interface RawEdge {
 	a: string;
@@ -888,7 +903,7 @@ function applyLabelChecker(
 		rows.get(key)?.push(n);
 	}
 	const halfWidth = (n: LayoutNode) =>
-		(Math.min(labelOf(n.record).length, LABEL_MAX_CHARS) * LABEL_CHAR_W * labelFontPx + LABEL_PAD) / 2;
+		(Math.max(...labelLines(labelOf(n.record)).map((l) => l.length)) * LABEL_CHAR_W * labelFontPx + LABEL_PAD) / 2;
 	const delta = Math.round(labelFontPx * 0.75);
 	for (const row of rows.values()) {
 		if (row.length < 2) continue;

@@ -12,7 +12,7 @@ import { projectTypes } from '../project-kind';
 import { dateKey, dateSpot, hasCalendar, storeSpot, suggestDates } from '../story-date';
 import { EntityRecord, FM } from '../types';
 import { editVaultFile } from '../write-queue';
-import { Icon, SuggestInput } from './common';
+import { AddButton, Icon, SuggestInput } from './common';
 
 /** The most suggestions listed while a date is typed. */
 const MAX_SUGGESTIONS = 8;
@@ -216,20 +216,21 @@ export function StoryDateChip({
 	}
 	if (label === '') {
 		return (
-			<button className="loom-date-add" onClick={edit}>
-				<Icon name="calendar" />
-				{t(record.type === 'session' ? 'storyDate.addInWorld' : 'storyDate.add')}
-			</button>
+			<AddButton
+				icon="calendar-plus"
+				label={t(record.type === 'session' ? 'storyDate.addInWorld' : 'storyDate.add')}
+				onClick={edit}
+			/>
 		);
 	}
 	return (
-		<span className="loom-chip loom-date-chip" ref={chipRef}>
-			<button className="loom-subloc-link" onClick={edit}>
+		<span className="loom-chip" ref={chipRef}>
+			<button className="clickable-icon loom-chip-name" onClick={edit}>
 				<Icon name="calendar" />
-				{label}
+				<span className="loom-chip-text">{label}</span>
 			</button>
 			<button
-				className="loom-chip-remove"
+				className="clickable-icon loom-chip-remove"
 				aria-label={t('storyDate.remove')}
 				onClick={() => void writeStoryDate(plugin, [record], '', null)}
 			>

@@ -1,11 +1,11 @@
 import { ViewStateResult } from 'obsidian';
-import { MouseEvent as ReactMouseEvent, ReactElement, useEffect, useState } from 'react';
+import { CSSProperties, ReactElement, useEffect, useState } from 'react';
 import {
-	ENTITY_META,
 	ENTITY_TYPES,
 	EntityOrigin,
 	EntityRecord,
 	EntityType,
+	FM,
 	PC_GROUP_ICON,
 	PC_GROUP_NAME,
 	PC_TAG,
@@ -13,28 +13,42 @@ import {
 	entityPlural,
 	pcGroupStub,
 	bySeq,
+	entityLabel,
 } from '../types';
-import { formatLoomDateShort, groupNameOf, serializeProjectConfig } from '../calendar';
+import { groupNameOf, serializeProjectConfig } from '../calendar';
 import { projectRoleType, projectTypes, roleOf, isInvolvableType } from '../project-kind';
-import { showTypeFilterMenu } from '../project';
-import { shortMonthNames, t } from '../i18n';
+import { setLoomKey, writeFmAt } from '../fm';
+import { CreateEntityModal, createAction } from '../project';
+import { article, shortMonthNames, t } from '../i18n';
+import { entityMenu } from './entity-menu';
 import { LoomReactView } from './react-view';
 import {
+	AddButton,
 	EntityChip,
+	Field,
 	Icon,
+	IconButton,
+	MoreButton,
+	NameLink,
 	NavRail,
+	SearchField,
 	SearchableSelect,
+	Section,
+	Toggle,
+	cx,
 	buildEntityLinkNames,
 	buildLinkTargetLabels,
 	noProjectMessage,
 	openEntityLink,
 	StartCue,
 	TutorialSpotlight,
+	TypeFilter,
 } from './common';
 import { TutorialStep, advanceTutorial, currentTutorialStep } from '../tutorial';
-import { locationLabel } from '../display';
+import { locationLabel, recordLabel } from '../display';
 import { MarkdownField } from './markdown-field';
 import type { LinkOption } from './markdown-field';
+import { linkTargetOf } from '../indexer';
 import { resolveProject, useIndexVersion } from './hooks';
 
 /**
@@ -173,7 +187,7 @@ function GroupPage({ view, projectRoot }: { view: GroupView; projectRoot: string
 		return d != null && monthFilter.includes(`${d.year}-${d.month}`);
 	};
 	const q = query.trim().toLowerCase();
-	const entries: GroupNoteEntry[] = plugin.indexer
+	const allEntries: GroupNoteEntry[] = plugin.indexer
 		.getAll(undefined, project.root)
 		.filter((r) => roleOf(r.type) === 'beat' || r.type === 'quest')
 		.flatMap((owner) =>
@@ -194,7 +208,8 @@ function GroupPage({ view, projectRoot }: { view: GroupView; projectRoot: string
 							return inv !== null && pcPaths.has(inv.path);
 						})
 				)
-		)
+		);
+	const entries = allEntries
 		.filter(
 			(e) =>
 				q === '' || e.owner.name.toLowerCase().includes(q) || e.text.toLowerCase().includes(q)
@@ -221,9 +236,6 @@ function GroupPage({ view, projectRoot }: { view: GroupView; projectRoot: string
 			return newestFirst ? kb - ka : ka - kb;
 		});
 	})();
-
-	const shortSessionLabel = (s: EntityRecord) =>
-		s.date ? formatLoomDateShort(s.date) : s.name;
 
 	const toggleNotesOrder = () => {
 		plugin.settings.notesNewestFirst = !plugin.settings.notesNewestFirst;
@@ -253,13 +265,11 @@ function GroupPage({ view, projectRoot }: { view: GroupView; projectRoot: string
 		filterYear ??
 		(sessionYears.length > 0 ? sessionYears[sessionYears.length - 1] : new Date().getFullYear());
 	const filtersActive = entityFilter.length > 0 || monthFilter.length > 0;
-	/** Non-PC entities picked in the filter search (PCs show as quick chips). */
+	/** Non-PC entities picked in the filter search (PCs have their switches). */
 	const pickedOthers = entityFilter
 		.filter((p) => !pcPaths.has(p))
 		.map((p) => plugin.indexer.get(p))
 		.filter((r): r is EntityRecord => r !== undefined);
-	const openFilterTypeMenu = (e: ReactMouseEvent<HTMLButtonElement>) =>
-		showTypeFilterMenu(e.nativeEvent, projectTypes(project.config).filter(isInvolvableType), filterType, setFilterType);
 
 	// Note texts render with the shared live-preview field (read-only): links,
 	// bold/italic, bullets — the same formatting the editors show.
@@ -268,17 +278,19 @@ function GroupPage({ view, projectRoot }: { view: GroupView; projectRoot: string
 	const openLinkFrom = (ownerPath: string) => (target: string, newTab = false) =>
 		openEntityLink(plugin, view, ownerPath, target, newTab);
 
-	const chipRow = (records: EntityRecord[]) => (
-		<div className="loom-tag-row">
-			{records.map((c) => (
-				<EntityChip key={c.path} plugin={plugin} record={c} onOpen={() => view.openEntity(c.path)} />
-			))}
-		</div>
+	const memberChip = (c: EntityRecord) => (
+		<EntityChip key={c.path} plugin={plugin} record={c} onOpen={() => view.openEntity(c.path)} />
 	);
+	/** The party is everyone tagged PC: joining it is getting the tag. */
+	const addToParty = (path: string) => {
+		const character = plugin.indexer.get(path);
+		if (!character) return;
+		void writeFmAt(plugin.app, path, (fm) => setLoomKey(fm, FM.tags, [...character.loomTags, PC_TAG]));
+	};
 
-	/** Read-only mirror of the entity pages' event rows: same classes, chips
-	 *  instead of pickers — editing happens on the event page (name links). */
-	const entryRow = (en: GroupNoteEntry, i: number) => {
+	/** What happened, to read here; it's written on the event's or the
+	 *  session's page. */
+	const entryCard = (en: GroupNoteEntry, i: number) => {
 		const involved = en.involved
 			.map((lp) => ({ lp, target: plugin.indexer.resolve(lp, en.owner.path) }))
 			.sort(
@@ -290,328 +302,328 @@ function GroupPage({ view, projectRoot }: { view: GroupView; projectRoot: string
 		const places = en.places
 			.map((lp) => ({ lp, target: plugin.indexer.resolve(lp, en.owner.path) }))
 			.filter((p) => p.target?.type === 'location');
+		const chip = ({ lp, target }: { lp: string; target: EntityRecord | null }) => (
+			<EntityChip
+				key={lp}
+				plugin={plugin}
+				record={target}
+				label={target ? undefined : lp}
+				onOpen={target ? () => view.openEntity(target.path) : undefined}
+			/>
+		);
+		const menu = () => entityMenu(plugin, project, en.owner);
 		return (
-			<div key={en.owner.path + String(i)} className="loom-locnote">
-				<div className="loom-locnote-body">
-					<div className="loom-locnote-head">
-						<button
-							className="loom-hub-name loom-hub-name-static loom-hub-name-link"
-							onClick={() => view.openEntity(en.owner.path)}
-						>
-							{en.owner.name}
-						</button>
-						<div className="loom-shell-spacer" />
-					</div>
-					{involved.length > 0 || en.group.length > 0 || places.length > 0 ? (
-						<div className="loom-tag-row">
-							{en.group.length > 0 ? (
-								<EntityChip
-									plugin={plugin}
-									record={pcGroupStub(project.root, groupName)}
-									label={groupName}
-								/>
-							) : null}
-							{involved.map(({ lp, target }, ii) => (
-								<EntityChip
-									key={lp + String(ii)}
-									plugin={plugin}
-									record={target}
-									label={target?.name ?? lp}
-									onOpen={target ? () => view.openEntity(target.path) : undefined}
-								/>
-							))}
-							{places.map(({ lp, target }, ii) => (
-								<EntityChip
-									key={'p' + lp + String(ii)}
-									plugin={plugin}
-									record={target}
-									label={target?.name ?? lp}
-									onOpen={target ? () => view.openEntity(target.path) : undefined}
-								/>
-							))}
-						</div>
-					) : null}
-					{en.text.trim() !== '' ? (
-						<div className="loom-note-text loom-note-text-plain">
-							<MarkdownField
-								app={plugin.app}
-								value={en.text}
-								names={linkNames}
-								linkLabels={linkLabels}
-								onOpenLink={openLinkFrom(en.owner.path)}
-								onChange={() => undefined}
-								readOnly
-							/>
-						</div>
-					) : null}
+			<div key={en.owner.path + String(i)} className="loom-card loom-event">
+				<div
+					className="loom-card-head"
+					onContextMenu={(e) => {
+						e.preventDefault();
+						menu().showAtMouseEvent(e.nativeEvent);
+					}}
+				>
+					<NameLink text={en.owner.name} onOpen={(newTab) => view.openEntity(en.owner.path, newTab)} />
+					<div className="loom-shell-spacer" />
+					<MoreButton menu={menu} />
 				</div>
+				{en.text.trim() !== '' ? (
+					<div className="loom-quiet-text">
+						<MarkdownField
+							app={plugin.app}
+							value={en.text}
+							names={linkNames}
+							linkLabels={linkLabels}
+							onOpenLink={openLinkFrom(en.owner.path)}
+							onChange={() => undefined}
+							readOnly
+						/>
+					</div>
+				) : null}
+				<dl className="loom-facts">
+					<dt>{t('view.entity.events.involved')}</dt>
+					<dd>
+						<div className="loom-chips">
+							{en.group.length > 0 ? (
+								<EntityChip plugin={plugin} record={pcGroupStub(project.root, groupName)} label={groupName} />
+							) : null}
+							{involved.map(chip)}
+						</div>
+					</dd>
+					{places.length > 0 ? (
+						<>
+							<dt>{t('view.entity.events.where')}</dt>
+							<dd>
+								<div className="loom-chips">{places.map(chip)}</div>
+							</dd>
+						</>
+					) : null}
+				</dl>
 			</div>
 		);
 	};
 
+	const beatType = projectRoleType(project.config, 'beat');
 	return (
 		<div className="loom-entity-row">
 			<TutorialSpotlight plugin={plugin} project={project} />
 			<NavRail navigator={view} project={project} active="group" tutorialPage="group" />
 			<div className="loom-entity">
-				<div className="loom-entity-header">
-					<button
-						className="loom-nav-btn"
-						disabled={!view.origin}
-						onClick={() => {
-							const origin = view.origin;
-							if (origin) view.navigateTo(origin.type, origin.state);
-						}}
-					>
-						← {t('view.entity.common.back')}
-					</button>
-					<span
-						className="loom-chip"
-						style={{
-							background: plugin.settings.groupColor + '40',
-							border: `1px solid ${plugin.settings.groupColor}`,
-						}}
-					>
-						{groupName}
-					</span>
-					<div className="loom-shell-spacer" />
-				</div>
+				<div className="loom-page">
+					<div className="loom-page-head">
+						{view.origin ? (
+							<button
+								className="clickable-icon loom-link"
+								onClick={() => {
+									const origin = view.origin;
+									if (origin) view.navigateTo(origin.type, origin.state);
+								}}
+							>
+								<Icon name="arrow-left" />
+								{t('view.entity.common.back')}
+							</button>
+						) : null}
+						<span
+							className="loom-page-type"
+							style={{ '--chip': plugin.settings.groupColor } as CSSProperties}
+						>
+							<Icon name={PC_GROUP_ICON} />
+							{PC_GROUP_NAME}
+						</span>
+					</div>
+					<div className="loom-page-title">
+						<div className="loom-title-row">
+							<textarea
+								key={groupName}
+								className="loom-quiet loom-title"
+								rows={1}
+								aria-label={t('view.entity.common.nameLabel')}
+								defaultValue={groupName}
+								onBlur={(e) => commitGroupName(e.target.value)}
+								onKeyDown={(e) => {
+									if (e.key !== 'Enter') return;
+									e.preventDefault();
+									e.currentTarget.blur();
+								}}
+							/>
+						</div>
+					</div>
 
-				<div className="loom-field">
-					<span className="loom-field-label">{t('view.entity.common.nameLabel')}</span>
-					<input
-						type="text"
-						key={groupName}
-						defaultValue={groupName}
-						onBlur={(e) => commitGroupName(e.target.value)}
-						onKeyDown={(e) => {
-							if (e.key === 'Enter') commitGroupName(e.currentTarget.value);
-						}}
-					/>
-				</div>
+					<div className="loom-cols">
+						<aside className="loom-page-side">
+							<Field
+								label={t('project.createEntity.membersLabel')}
+								count={aliveActive.length}
+								info={pcs.length > 0 ? t('view.group.membersInfo') : undefined}
+								lit={tutLit('groupMembers')}
+							>
+								{pcs.length === 0 ? <div className="loom-none">{t('view.group.membersInfo')}</div> : null}
+								<div className="loom-chips">
+									{aliveActive.map(memberChip)}
+									<SearchableSelect
+										quiet
+										placeholder={t('view.group.addPlaceholder')}
+										options={plugin.indexer
+											.getAll('character', project.root)
+											.filter((c) => !pcPaths.has(c.path))
+											.sort((a, b) => a.name.localeCompare(b.name))
+											.map((c) => ({ value: c.path, label: c.name }))}
+										onPick={addToParty}
+										action={createAction(plugin, 'character', project, {
+											tag: PC_TAG,
+											onCreated: () => undefined,
+										})}
+									/>
+								</div>
+								{tutCue('groupMembers', t('tutorial.groupMembers'))}
+							</Field>
+							{inactive.length > 0 ? (
+								<Field label={t('view.group.inactive')} count={inactive.length}>
+									<div className="loom-chips">{inactive.map(memberChip)}</div>
+								</Field>
+							) : null}
+							{dead.length > 0 ? (
+								<Field label={t('view.group.dead')} count={dead.length}>
+									{dead.map((c) => {
+										const death = c.deathSession !== null ? plugin.indexer.resolve(c.deathSession, c.path) : null;
+										return (
+											<div key={c.path} className="loom-chips">
+												{memberChip(c)}
+												{death && roleOf(death.type) === 'anchor' ? (
+													<EntityChip
+														plugin={plugin}
+														record={death}
+														label={recordLabel(death, project)}
+														onOpen={() => view.openEntity(death.path)}
+													/>
+												) : null}
+											</div>
+										);
+									})}
+								</Field>
+							) : null}
+						</aside>
 
-				<div className="loom-field loom-field-sep" data-tutorial-target={tutLit('groupMembers')}>
-					<span className="loom-field-label">{t('project.createEntity.membersLabel')}</span>
-					{tutCue('groupMembers', t('tutorial.groupMembers'))}
-					<span className="loom-field-label loom-group-sublabel">{t('view.group.alive')}</span>
-					{aliveActive.length > 0 ? (
-						chipRow(aliveActive)
-					) : (
-						<div className="loom-empty">{t('view.group.noActivePcs')}</div>
-					)}
-					{inactive.length > 0 ? (
-						<>
-							<span className="loom-field-label loom-group-sublabel">{t('view.group.inactive')}</span>
-							{chipRow(inactive)}
-						</>
-					) : null}
-					{dead.length > 0 ? (
-						<>
-							<span className="loom-field-label loom-group-sublabel">{t('view.group.dead')}</span>
-							{dead.map((c) => {
-								const death =
-									c.deathSession !== null ? plugin.indexer.resolve(c.deathSession, c.path) : null;
-								return (
-									<div key={c.path} className="loom-tag-row">
-										<EntityChip
-											plugin={plugin}
-											record={c}
-											onOpen={() => view.openEntity(c.path)}
+						<div className="loom-page-rest">
+							<Section
+								title={entityPlural('event')}
+								count={entries.length}
+								action={
+									<>
+										<AddButton
+											label={t('view.list.addBeatTitle', {
+												article: article(entityLabel(beatType)),
+												beat: entityLabel(beatType).toLowerCase(),
+											})}
+											onClick={() =>
+												new CreateEntityModal(plugin, beatType, project, {
+													defaultGroup: aliveActive.map((c) => linkTargetOf(c)),
+													onCreated: () => undefined,
+												}).open()
+											}
 										/>
-										{death && roleOf(death.type) === 'anchor' ? (
-											<EntityChip
-												plugin={plugin}
-												record={death}
-												label={shortSessionLabel(death)}
-												onOpen={() => view.openEntity(death.path)}
+										{allEntries.length > 0 ? (
+											<>
+												<IconButton
+													icon="filter"
+													label={t('view.group.filterEventsAria')}
+													active={filterOpen || filtersActive}
+													onClick={() => setFilterOpen(!filterOpen)}
+												/>
+												<IconButton
+													icon={newestFirst ? 'arrow-down-wide-narrow' : 'arrow-up-narrow-wide'}
+													label={t(newestFirst ? 'view.entity.events.newOnTop' : 'view.entity.events.newOnBottom')}
+													onClick={toggleNotesOrder}
+												/>
+											</>
+										) : null}
+									</>
+								}
+							>
+								{allEntries.length > 0 ? (
+									<SearchField placeholder={t('view.group.searchPlaceholder')} value={query} onChange={setQuery} />
+								) : null}
+								{filterOpen && allEntries.length > 0 ? (
+									<div className="loom-card loom-group-filter">
+										{pcs.length > 0 ? (
+											<Field label={t('view.group.playerCharacters')}>
+												<div className="loom-chips">
+													{pcs.map((c) => (
+														<Toggle
+															key={c.path}
+															label={c.name}
+															on={entityFilter.includes(c.path)}
+															onClick={() => toggleEntityFilter(c.path)}
+														/>
+													))}
+												</div>
+											</Field>
+										) : null}
+										<Field label={t('view.group.anyEntity')}>
+											<div className="loom-chips">
+												{pickedOthers.map((r) => (
+													<EntityChip
+														key={r.path}
+														plugin={plugin}
+														record={r}
+														label={locationLabel(r, plugin)}
+														onOpen={() => view.openEntity(r.path)}
+														onRemove={() => toggleEntityFilter(r.path)}
+														removeLabel={t('view.group.removeFromFilter')}
+													/>
+												))}
+												<div className="loom-sec-add">
+													<SearchableSelect
+														placeholder={t('view.group.filterByEntityPlaceholder')}
+														options={plugin.indexer
+															.getAll(undefined, project.root)
+															.filter((r) => isInvolvableType(r.type))
+															.filter((r) => filterType === null || r.type === filterType)
+															.filter((r) => !entityFilter.includes(r.path))
+															.sort((a, b) => a.name.localeCompare(b.name))
+															.map((r) => ({ value: r.path, label: locationLabel(r, plugin) }))}
+														onPick={(path) => toggleEntityFilter(path)}
+													/>
+													<TypeFilter
+														types={projectTypes(project.config).filter(isInvolvableType)}
+														current={filterType}
+														among={plugin.indexer.getAll(undefined, project.root).length}
+														onPick={setFilterType}
+													/>
+												</div>
+											</div>
+										</Field>
+										<Field label={t('view.group.sessionMonths')}>
+											<div className="loom-group-year">
+												<IconButton
+													icon="chevron-left"
+													label={t('view.group.previousYear')}
+													onClick={() => setFilterYear(shownYear - 1)}
+												/>
+												<span className="loom-group-year-label">{shownYear}</span>
+												<IconButton
+													icon="chevron-right"
+													label={t('view.group.nextYear')}
+													onClick={() => setFilterYear(shownYear + 1)}
+												/>
+											</div>
+											<div className="loom-month-grid">
+												{shortMonthNames().map((label, m) => {
+													const key = `${shownYear}-${m + 1}`;
+													const on = monthFilter.includes(key);
+													return (
+														<button
+															key={key}
+															className={cx('clickable-icon loom-toggle loom-month', on && 'is-on')}
+															aria-pressed={on}
+															onClick={() => toggleMonth(key)}
+														>
+															{label}
+														</button>
+													);
+												})}
+											</div>
+										</Field>
+										{filtersActive ? (
+											<AddButton
+												icon="rotate-ccw"
+												label={t('view.group.resetFilters')}
+												onClick={() => {
+													setEntityFilter([]);
+													setMonthFilter([]);
+													setFilterType(null);
+													setFilterYear(null);
+												}}
 											/>
 										) : null}
 									</div>
-								);
-							})}
-						</>
-					) : null}
-				</div>
-
-				<div className="loom-field loom-field-sep">
-					<span className="loom-field-label">{entityPlural('event')}</span>
-					<div className="loom-hub-add-row">
-						<input
-							type="text"
-							className="loom-search"
-							placeholder={t('view.group.searchPlaceholder')}
-							value={query}
-							onChange={(e) => setQuery(e.target.value)}
-						/>
-						<button
-							className={
-								filterOpen || filtersActive
-									? 'loom-rel-filter loom-group-filter-btn loom-group-filter-btn-on'
-									: 'loom-rel-filter loom-group-filter-btn'
-							}
-							aria-label={t('view.group.filterEventsAria')}
-							onClick={() => setFilterOpen(!filterOpen)}
-						>
-							<Icon name="filter" />
-						</button>
-						<button className="loom-rel-add loom-order-toggle" onClick={toggleNotesOrder}>
-							<Icon name={newestFirst ? 'arrow-up-wide-narrow' : 'arrow-down-narrow-wide'} />
-							{newestFirst
-								? t('view.entity.events.newOnTop')
-								: t('view.entity.events.newOnBottom')}
-						</button>
-					</div>
-					{filterOpen ? (
-						<div className="loom-group-filter">
-							{pcs.length > 0 ? (
-								<>
-									<span className="loom-field-label loom-group-sublabel">
-										{t('view.group.playerCharacters')}
-									</span>
-									<div className="loom-tag-row">
-										{pcs.map((c) => {
-											const on = entityFilter.includes(c.path);
-											return (
-												<button
-													key={c.path}
-													className={
-														on
-															? 'loom-chip loom-session-chip loom-entity-chip'
-															: 'loom-chip loom-session-chip loom-entity-chip loom-chip-filter-off'
-													}
-													style={
-														on
-															? {
-																	background: plugin.settings.nodeColors.character + '40',
-																	borderColor: plugin.settings.nodeColors.character,
-																}
-															: undefined
-													}
-													onClick={() => toggleEntityFilter(c.path)}
-												>
-													{c.name}
-												</button>
-											);
-										})}
+								) : null}
+								{groups.length > 0 ? (
+									<div className="loom-thread" style={{ '--thread': plugin.settings.groupColor } as CSSProperties}>
+										{groups.map((g) => (
+											<div key={g.session?.path ?? 'none'} className="loom-thread-knot">
+												<div className="loom-thread-head">
+													{g.session ? (
+														<EntityChip
+															plugin={plugin}
+															record={g.session}
+															label={recordLabel(g.session, project)}
+															onOpen={() => g.session && view.openEntity(g.session.path)}
+														/>
+													) : (
+														<span className="loom-none">{t('view.entity.events.noSession')}</span>
+													)}
+												</div>
+												<div className="loom-thread-items">{g.entries.map(entryCard)}</div>
+											</div>
+										))}
 									</div>
-								</>
-							) : null}
-							<span className="loom-field-label loom-group-sublabel">
-								{t('view.group.anyEntity')}
-							</span>
-							<div className="loom-hub-involve">
-								<SearchableSelect
-									placeholder={t('view.group.filterByEntityPlaceholder')}
-									options={plugin.indexer
-										.getAll(undefined, project.root)
-										.filter((r) => isInvolvableType(r.type))
-										.filter((r) => filterType === null || r.type === filterType)
-										.filter((r) => !entityFilter.includes(r.path))
-										.sort((a, b) => a.name.localeCompare(b.name))
-										.map((r) => ({ value: r.path, label: locationLabel(r, plugin) }))}
-									onPick={(path) => toggleEntityFilter(path)}
-								/>
-								<button
-									className="loom-rel-filter"
-									aria-label={t('project.createEntity.filterByType')}
-									onClick={openFilterTypeMenu}
-								>
-									<Icon name={filterType ? ENTITY_META[filterType].icon : 'filter'} />
-								</button>
-							</div>
-							{pickedOthers.length > 0 ? (
-								<div className="loom-tag-row">
-									{pickedOthers.map((r) => (
-										<EntityChip
-											key={r.path}
-											plugin={plugin}
-											record={r}
-											label={locationLabel(r, plugin)}
-											onOpen={() => view.openEntity(r.path)}
-											onRemove={() => toggleEntityFilter(r.path)}
-											removeLabel={t('view.group.removeFromFilter')}
-										/>
-									))}
-								</div>
-							) : null}
-							<span className="loom-field-label loom-group-sublabel">
-								{t('view.group.sessionMonths')}
-							</span>
-							<div className="loom-group-months">
-								<div className="loom-group-year">
-									<button
-										className="loom-nav-btn"
-										aria-label={t('view.group.previousYear')}
-										onClick={() => setFilterYear(shownYear - 1)}
-									>
-										‹
-									</button>
-									<span className="loom-group-year-label">{shownYear}</span>
-									<button
-										className="loom-nav-btn"
-										aria-label={t('view.group.nextYear')}
-										onClick={() => setFilterYear(shownYear + 1)}
-									>
-										›
-									</button>
-								</div>
-								<div className="loom-month-grid">
-									{shortMonthNames().map((label, m) => {
-										const key = `${shownYear}-${m + 1}`;
-										const on = monthFilter.includes(key);
-										return (
-											<button
-												key={key}
-												className={on ? 'loom-month-btn loom-month-btn-on' : 'loom-month-btn'}
-												onClick={() => toggleMonth(key)}
-											>
-												{label}
-											</button>
-										);
-									})}
-								</div>
-							</div>
-							<div className="loom-group-filter-actions">
-								<button
-									className="loom-rel-add"
-									disabled={!filtersActive}
-									onClick={() => {
-										setEntityFilter([]);
-										setMonthFilter([]);
-										setFilterType(null);
-										setFilterYear(null);
-									}}
-								>
-									<Icon name="rotate-ccw" />
-									{t('view.group.resetFilters')}
-								</button>
-							</div>
-						</div>
-					) : null}
-					{groups.map((g) => (
-						<div
-							key={g.session?.path ?? 'none'}
-							className="loom-locnote-group loom-char-event-group"
-						>
-							<div className="loom-tag-row loom-event-group-session">
-								{g.session ? (
-									<EntityChip
-										plugin={plugin}
-										record={g.session}
-										label={shortSessionLabel(g.session)}
-										onOpen={() => g.session && view.openEntity(g.session.path)}
-									/>
 								) : (
-									<EntityChip
-										plugin={plugin}
-										record={null}
-										label={t('view.entity.events.noSession')}
-									/>
+									<div className="loom-none">
+										{t(allEntries.length > 0 ? 'common.noMatches' : 'view.group.noEvents')}
+									</div>
 								)}
-							</div>
-							<div className="loom-event-nest">{g.entries.map((en, i) => entryRow(en, i))}</div>
+							</Section>
 						</div>
-					))}
+					</div>
 				</div>
 			</div>
 		</div>

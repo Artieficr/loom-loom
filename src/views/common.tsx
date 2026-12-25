@@ -1,12 +1,14 @@
-import { App, Notice, setIcon, setTooltip } from 'obsidian';
+import { App, type Menu, Notice, setTooltip } from 'obsidian';
 import {
 	CSSProperties,
 	Fragment,
+	HTMLAttributes,
 	KeyboardEvent as ReactKeyboardEvent,
 	PointerEvent as ReactPointerEvent,
 	ReactNode,
 	RefObject,
 	useEffect,
+	useId,
 	useLayoutEffect,
 	useRef,
 	useState,
@@ -15,11 +17,11 @@ import {
 	BOOK_ICON,
 	ENTITY_META,
 	EntityRecord,
+	EntityType,
 	FM,
 	MAPS_ICON,
 	SCRIPT_ICON,
 	PC_GROUP_ICON,
-	PC_GROUP_VALUE,
 	VIEW_GRAPH,
 	VIEW_GROUP,
 	VIEW_LIST,
@@ -27,11 +29,13 @@ import {
 	bookLabel,
 	entityPlural,
 	mapsLabel,
+	newEntityTitle,
+	questOutcomeLabel,
 	scriptLabel,
 	seqKey,
 } from '../types';
 import { groupNameOf } from '../calendar';
-import { features, projectRoleType, projectTypes } from '../project-kind';
+import { features, projectRoleType, projectTypes, roleOf } from '../project-kind';
 import { createScriptFile } from './script-buffer';
 import { createBookFile } from './book-view';
 import { QUICK_NOTES_ICON, QuickNotesPanel, useQuickNotesToggle } from './quick-notes';
@@ -39,8 +43,8 @@ import { ProjectDef, linkTargetOf } from '../indexer';
 import { setLoomKey, writeFmAt } from '../fm';
 import { LoomNavigator } from './react-view';
 import type { LinkOption } from './markdown-field';
-import { CreateEntityModal, EntityTypeSuggestModal } from '../project';
-import { recordLabel } from '../display';
+import { CreateEntityModal, EntityTypeSuggestModal, READABLE, showTypeFilterMenu } from '../project';
+import { chipLook, plainLine, recordLabel } from '../display';
 import { LocaleKey, t } from '../i18n';
 import {
 	TutorialPage,
@@ -55,73 +59,9 @@ import {
 import { CUE_ARROW, startSpotlight } from '../tutorial-spotlight';
 import { preventOrphans } from '../fountain';
 import type LoomLoomPlugin from '../main';
+import { AddButton, Icon, IconButton, MoreButton, NameLink, SearchField, Tabs, Tag, Truncated, cx, wantsNewTab } from './ui';
 
-
-
-/** Renders a Lucide icon by name. */
-/**
- * Pointer-driven drag-reorder for a vertical list. Rows are siblings under one
- * parent, each carrying `rowAttr`; every row's center is snapshotted at grab
- * time and the target index is the count of centers the cursor has passed, so
- * rows of varying height work. Neighbours slide by the grabbed row's own height
- * + the 8px inter-card gap. `group` keys independent lists sharing one hook.
- */
-export function useSeqDrag(rowAttr = 'data-seq-row') {
-	const [drag, setDrag] = useState<{ group: string; from: number; over: number; dy: number } | null>(null);
-	const dragRef = useRef<{ startY: number; slot: number; mids: number[] } | null>(null);
-	const rowStyle = (group: string, i: number): CSSProperties | undefined => {
-		if (!drag || drag.group !== group) return undefined;
-		if (drag.from === i) return { transform: `translateY(${drag.dy}px)`, position: 'relative', zIndex: 2 };
-		const slot = dragRef.current?.slot ?? 40;
-		const { from, over } = drag;
-		const sh = from < i && i <= over ? -1 : over <= i && i < from ? 1 : 0;
-		return sh !== 0 ? { transform: `translateY(${sh * slot}px)` } : undefined;
-	};
-	const end = (group: string, commit: boolean, onDrop: (from: number, over: number) => void) => {
-		dragRef.current = null;
-		const d = drag;
-		setDrag(null);
-		if (commit && d && d.group === group && d.from !== d.over) onDrop(d.from, d.over);
-	};
-	/** The 6-dot grab handle; `fallbackHeight` sizes the slide if the row
-	 *  element can't be found. */
-	const grip = (
-		group: string,
-		i: number,
-		length: number,
-		onDrop: (from: number, over: number) => void,
-		fallbackHeight = 40
-	) => (
-		<span
-			className="loom-subloc-grip"
-			onPointerDown={(e) => {
-				e.preventDefault();
-				e.currentTarget.setPointerCapture(e.pointerId);
-				const rowEl = e.currentTarget.closest(`[${rowAttr}]`);
-				const row = rowEl instanceof HTMLElement ? rowEl : null;
-				const rows = row?.parentElement ? [...row.parentElement.querySelectorAll(`:scope > [${rowAttr}]`)] : [];
-				const mids = rows.map((r) => {
-					const b = r.getBoundingClientRect();
-					return b.top + b.height / 2;
-				});
-				dragRef.current = { startY: e.clientY, slot: (row?.offsetHeight ?? fallbackHeight) + 8, mids };
-				setDrag({ group, from: i, over: i, dy: 0 });
-			}}
-			onPointerMove={(e) => {
-				const start = dragRef.current;
-				if (!start) return;
-				const dy = e.clientY - start.startY;
-				const over = Math.max(0, Math.min(length - 1, start.mids.filter((m) => m < e.clientY).length));
-				setDrag((cur) => (cur && cur.group === group && (cur.over !== over || cur.dy !== dy) ? { ...cur, over, dy } : cur));
-			}}
-			onPointerUp={() => end(group, true, onDrop)}
-			onPointerCancel={() => end(group, false, onDrop)}
-		>
-			<Icon name="grip-vertical" />
-		</span>
-	);
-	return { drag, rowStyle, grip };
-}
+export * from './ui';
 
 /** `list` with the item at `from` moved to `to`. */
 export function moveItem<T>(list: T[], from: number, to: number): T[] {
@@ -275,6 +215,174 @@ export function scrollAtEdges(win: Window, held: () => { el: HTMLElement; x?: nu
 	win.requestAnimationFrame(step);
 }
 
+/** A row that its handle can move, and a list of them with its heading first. */
+const ROW = '[data-seq-row]';
+const LIST = '[data-seq-list]';
+
+/** What the place `to` among the other `lines` comes to. In one list that's all
+ *  there is to it; across several, it's a place in the list whose heading is the
+ *  nearest above, never one after a line that's in no list. */
+function placeAmong(lines: HTMLElement[], to: number, across?: boolean): { to: number; index: number; list?: string } {
+	if (!across) return { to, index: to };
+	const isRow = (k: number) => lines[k].matches(ROW);
+	const listOf = (k: number) => lines[k].closest(LIST)?.getAttribute('data-seq-list') ?? undefined;
+	let at = Math.max(to, lines.findIndex((_, k) => !isRow(k)) + 1);
+	while (listOf(at - 1) === undefined) at--;
+	let head = at - 1;
+	while (isRow(head)) head--;
+	return { to: at, index: at - 1 - head, list: listOf(head) };
+}
+
+/** Lifts one of `lines`: it rides the pointer, and the others make way as it
+ *  covers half of them. All of it is written straight on the elements, so
+ *  nothing is drawn again before the drop. */
+function liftRow(row: HTMLElement, lines: HTMLElement[], x: number, y: number, across?: boolean) {
+	const rects = lines.map((el) => el.getBoundingClientRect());
+	const from = lines.indexOf(row);
+	const own = rects[from];
+	const others = lines.filter((el) => el !== row);
+	const stay = rects.filter((_, k) => k !== from);
+	// Cards that stand side by side change places; rows close up by one row.
+	const grid = rects.some((r, k) => k > 0 && r.top < rects[k - 1].bottom - 1);
+	const gaps = [rects[from + 1]?.top - own.bottom, own.top - rects[from - 1]?.bottom].filter((gap) => gap >= 0);
+	const slot = own.height + (gaps.length > 0 ? Math.min(...gaps) : 0);
+	let scroller = row.parentElement;
+	while (scroller && !(scroller.scrollHeight > scroller.clientHeight && /auto|scroll/.test(getComputedStyle(scroller).overflowY)))
+		scroller = scroller.parentElement;
+	const scrolled = scroller?.scrollTop ?? 0;
+	const mid = (r: DOMRect) => r.top + r.height / 2;
+	/** `by`, but no further than the others reach. */
+	const within = (by: number, start: 'left' | 'top', end: 'right' | 'bottom') =>
+		Math.max(
+			Math.min(...rects.map((r) => r[start])) - own[start],
+			Math.min(Math.max(...rects.map((r) => r[end])) - own[end], by)
+		);
+	row.addClass('loom-row-held');
+	for (const el of others) el.addClass('loom-row-aside');
+	const held = {
+		x,
+		y,
+		from,
+		to: from,
+		others,
+		show: () => {
+			const dx = grid ? within(held.x - x, 'left', 'right') : 0;
+			const dy = within(held.y - y + (scroller?.scrollTop ?? 0) - scrolled, 'top', 'bottom');
+			const cx = own.left + own.width / 2 + dx;
+			const cy = mid(own) + dy;
+			const passed = grid
+				? stay.filter((r) => r.bottom < cy || (r.top < cy && r.left + r.width / 2 < cx)).length
+				: from +
+					stay.filter((r, k) => k >= from && mid(r) < own.bottom + dy).length -
+					stay.filter((r, k) => k < from && mid(r) > own.top + dy).length;
+			held.to = placeAmong(others, passed, across).to;
+			row.setCssProps({ translate: `${dx}px ${dy}px` });
+			others.forEach((el, k) => {
+				const was = k < from ? k : k + 1;
+				const now = k < held.to ? k : k + 1;
+				const by = grid
+					? `${rects[now].left - rects[was].left}px ${rects[now].top - rects[was].top}px`
+					: `0 ${(now - was) * slot}px`;
+				el.setCssProps({ translate: now === was ? '' : by });
+			});
+		},
+		end: () => {
+			for (const el of lines) {
+				el.removeClasses(['loom-row-held', 'loom-row-aside']);
+				el.setCssProps({ translate: '' });
+			}
+		},
+	};
+	scrollAtEdges(row.win, () => {
+		if (!row.hasClass('loom-row-held')) return null;
+		held.show();
+		return scroller ? [{ el: scroller, y: held.y }] : [];
+	});
+	return held;
+}
+
+/** Where an arrow key has just moved a row: the handle there gets the focus back
+ *  once the list is drawn anew. */
+let stepped: { lines: () => HTMLElement[]; to: number; at: number } | null = null;
+
+/**
+ * The dots that move the row they stand in (the nearest `data-seq-row`) among
+ * its siblings, by dragging or with the arrow keys. `onMove` gets its place
+ * before and after. With `across`, the row can also go into the other lists of
+ * its outline: each is a `data-seq-list` that holds its heading first, and
+ * `onMove` gets the name of the one it has gone to.
+ */
+export function Grip({
+	onMove,
+	across,
+}: {
+	onMove: (from: number, to: number, list?: string) => void;
+	across?: boolean;
+}) {
+	const ref = useRef<HTMLButtonElement>(null);
+	const held = useRef<ReturnType<typeof liftRow> | null>(null);
+	useLayoutEffect(() => {
+		if (!stepped || Date.now() - stepped.at > 1000) return;
+		if (stepped.lines()[stepped.to] === ref.current?.closest(ROW)) ref.current?.focus({ preventScroll: true });
+	});
+	useEffect(() => () => held.current?.end(), []);
+	/** The lines `row` moves among, as they are whenever it's asked. */
+	const linesAround = (row: HTMLElement): (() => HTMLElement[]) => {
+		const root = across ? row.closest(LIST)?.parentElement : row.parentElement;
+		const lines = across ? `${LIST} > :first-child, ${ROW}:not(${LIST})` : `:scope > ${ROW}`;
+		return () => [...(root?.querySelectorAll<HTMLElement>(lines) ?? [])];
+	};
+	/** Whether that was a move: a place can be the same one as another. */
+	const move = (others: HTMLElement[], from: number, to: number): boolean => {
+		const was = placeAmong(others, from, across);
+		const now = placeAmong(others, to, across);
+		if (was.list === now.list && was.index === now.index) return false;
+		onMove(was.index, now.index, now.list === was.list ? undefined : now.list);
+		return true;
+	};
+	const end = (drop: boolean) => {
+		const row = held.current;
+		held.current = null;
+		row?.end();
+		if (row && drop) move(row.others, row.from, row.to);
+	};
+	return (
+		<button
+			ref={ref}
+			className="clickable-icon loom-grip"
+			aria-label={t('common.dragToReorder')}
+			onClick={(e) => e.stopPropagation()}
+			onKeyDown={(e) => {
+				const by = /^Arrow(Up|Left)$/.test(e.key) ? -1 : /^Arrow(Down|Right)$/.test(e.key) ? 1 : 0;
+				const row = e.currentTarget.closest<HTMLElement>(ROW);
+				if (by === 0 || !row) return;
+				e.preventDefault();
+				const lines = linesAround(row);
+				const from = lines().indexOf(row);
+				const others = lines().filter((el) => el !== row);
+				for (let to = from + by; to >= 0 && to <= others.length; to += by) {
+					stepped = { lines, to: placeAmong(others, to, across).to, at: Date.now() };
+					if (move(others, from, to)) return;
+				}
+			}}
+			onPointerDown={(e) => {
+				const row = e.currentTarget.closest<HTMLElement>(ROW);
+				if (!row || e.button !== 0) return;
+				e.preventDefault();
+				e.currentTarget.setPointerCapture(e.pointerId);
+				held.current = liftRow(row, linesAround(row)(), e.clientX, e.clientY, across);
+			}}
+			onPointerMove={(e) => {
+				if (held.current) Object.assign(held.current, { x: e.clientX, y: e.clientY }).show();
+			}}
+			onPointerUp={() => end(true)}
+			onPointerCancel={() => end(false)}
+		>
+			<Icon name="grip-vertical" />
+		</button>
+	);
+}
+
 /**
  * Saves a list's new order by dealing its own order stamps out again in the new
  * sequence, so its notes keep their places in any other list they're in. Shown
@@ -298,8 +406,7 @@ export function dealOrder(plugin: LoomLoomPlugin, reordered: EntityRecord[]): vo
 	});
 }
 
-/** The writer views' search box (✕ clears) + previous/next match buttons.
- *  `onQuery` also gets '' on clear; `onEnter` runs on Enter. */
+/** The writer views' search box + previous/next match buttons. */
 export function SearchNav({
 	placeholder,
 	query,
@@ -313,49 +420,30 @@ export function SearchNav({
 	query: string;
 	onQuery: (q: string) => void;
 	onEnter: (e: ReactKeyboardEvent<HTMLInputElement>) => void;
-	matchCount: number;
+	/** Left out when the search can't count its matches. */
+	matchCount?: number;
 	onPrev: () => void;
 	onNext: () => void;
 }) {
 	return (
 		<>
-			<div className="loom-search-wrap">
-				<input
-					className="loom-writer-search"
-					type="search"
-					placeholder={placeholder}
-					value={query}
-					onChange={(e) => onQuery(e.target.value)}
-					onKeyDown={(e) => {
-						if (e.key === 'Enter') onEnter(e);
-					}}
-				/>
-				{query !== '' ? (
-					<button
-						className="loom-chip-remove loom-search-clear"
-						aria-label={t('view.entity.script.clearSearch')}
-						onClick={() => onQuery('')}
-					>
-						<Icon name="x" />
-					</button>
-				) : null}
-			</div>
-			<button
-				className="loom-rel-filter"
-				aria-label={t('view.entity.script.previousMatch')}
-				disabled={matchCount === 0}
-				onClick={onPrev}
-			>
-				<Icon name="chevron-up" />
-			</button>
-			<button
-				className="loom-rel-filter"
-				aria-label={t('view.entity.script.nextMatch')}
-				disabled={matchCount === 0}
-				onClick={onNext}
-			>
-				<Icon name="chevron-down" />
-			</button>
+			<SearchField placeholder={placeholder} value={query} onChange={onQuery} onEnter={onEnter} />
+			{query.trim() !== '' ? (
+				<>
+					<IconButton
+						icon="chevron-up"
+						label={t('view.entity.script.previousMatch')}
+						disabled={matchCount === 0}
+						onClick={onPrev}
+					/>
+					<IconButton
+						icon="chevron-down"
+						label={t('view.entity.script.nextMatch')}
+						disabled={matchCount === 0}
+						onClick={onNext}
+					/>
+				</>
+			) : null}
 		</>
 	);
 }
@@ -369,83 +457,6 @@ export function MatchStat({ query, count, index }: { query: string; count: numbe
 				: count === 0
 					? t('view.entity.script.noMatches')
 					: t('view.entity.script.matchCount', { current: (index % count) + 1, total: count })}
-		</span>
-	);
-}
-
-/** The Comments / Alternatives browse-panel toggle pair. */
-export function AnnotationPanelToggles({
-	open,
-	onToggle,
-}: {
-	open: 'comments' | 'alt' | null;
-	onToggle: (next: 'comments' | 'alt' | null) => void;
-}) {
-	return (
-		<div className="loom-script-side-toggles">
-			<button
-				className={open === 'comments' ? 'loom-rel-filter loom-filter-active' : 'loom-rel-filter'}
-				aria-label={open === 'comments' ? t('view.entity.script.hideComments') : t('view.entity.script.browseComments')}
-				onClick={() => onToggle(open === 'comments' ? null : 'comments')}
-			>
-				<Icon name="message-square" />
-			</button>
-			<button
-				className={open === 'alt' ? 'loom-rel-filter loom-filter-active' : 'loom-rel-filter'}
-				aria-label={open === 'alt' ? t('view.entity.script.hideAlternatives') : t('view.entity.script.browseAlternatives')}
-				onClick={() => onToggle(open === 'alt' ? null : 'alt')}
-			>
-				<Icon name="repeat" />
-			</button>
-		</div>
-	);
-}
-
-export function Icon({ name }: { name: string }) {
-	const ref = useRef<HTMLSpanElement>(null);
-	useEffect(() => {
-		if (ref.current) setIcon(ref.current, name);
-	}, [name]);
-	return <span className="loom-icon" ref={ref} />;
-}
-
-/** A small `info` glyph carrying an explanatory hover tooltip — Obsidian's own
- *  styled tooltip (`setTooltip`, same as every other tooltip in this codebase),
- *  never a raw `title=` attribute, which renders the browser's own unstyled
- *  black/white tooltip instead of matching the plugin's theme. Meant to sit
- *  right after a label whose meaning isn't obvious from the label text alone,
- *  rather than putting the explanation on the label/control itself where a
- *  user has to hover the CONTROL (easy to trigger by accident while trying to
- *  click it) to learn what it means. */
-export function InfoIcon({ text }: { text: string }) {
-	const ref = useRef<HTMLSpanElement>(null);
-	useEffect(() => {
-		const el = ref.current;
-		if (!el) return;
-		setIcon(el, 'info');
-		// `delay: 1`, NOT `0`: Obsidian's `setTooltip` only writes
-		// `data-tooltip-delay` when `delay` is truthy, so `0` falls back to the
-		// default delay. 1ms is effectively instant.
-		setTooltip(el, text, { delay: 1 });
-	}, [text]);
-	return <span className="loom-info-icon" ref={ref} />;
-}
-
-/**
- * Single-line text that truncates with an ellipsis; only when actually cut
- * off does hovering reveal the full text as a tooltip. The className must
- * apply `overflow: hidden` + `text-overflow: ellipsis` for the cut to happen.
- */
-export function Truncated({ text, className }: { text: string; className: string }) {
-	const ref = useRef<HTMLSpanElement>(null);
-	useEffect(() => {
-		const el = ref.current;
-		if (!el) return;
-		setTooltip(el, el.scrollWidth > el.clientWidth ? text : '');
-	}, [text]);
-	return (
-		<span className={className} ref={ref}>
-			{text}
 		</span>
 	);
 }
@@ -476,27 +487,6 @@ export function useCloseOnOutsideClick(
 		ownerDoc.addEventListener(event, onDown, capture);
 		return () => ownerDoc.removeEventListener(event, onDown, capture);
 	}, [open, inside, event, capture]);
-}
-
-/** The ▸ caret + label (+ count) button heading a collapsible section. */
-export function SectionHeader({
-	open,
-	onToggle,
-	label,
-	count,
-}: {
-	open: boolean;
-	onToggle: () => void;
-	label: ReactNode;
-	count?: ReactNode;
-}) {
-	return (
-		<button className="loom-section-header" onClick={onToggle}>
-			<span className={open ? 'loom-caret loom-caret-open' : 'loom-caret'}>▸</span>
-			{label}
-			{count !== undefined ? <span className="loom-section-count">{count}</span> : null}
-		</button>
-	);
 }
 
 /**
@@ -579,7 +569,8 @@ export function SuggestInput({
 	};
 	const actionRow = action ? (
 		<button
-			className="loom-combo-item loom-combo-action"
+			className="clickable-icon loom-combo-item loom-combo-action"
+			tabIndex={-1}
 			onClick={() => {
 				setOpen(false);
 				action.onPick();
@@ -588,10 +579,13 @@ export function SuggestInput({
 			{action.label}
 		</button>
 	) : null;
+	const showMenu = open && (filtered.length > 0 || action !== undefined);
+	const listId = useId();
+	const menuRef = useActiveInView(activeIndex, showMenu);
 
 	return (
 		<div
-			className={className ? `loom-combo ${className}` : 'loom-combo'}
+			className={cx('loom-combo', className)}
 			ref={wrapRef}
 			data-tutorial-target={tutorialTarget ? '' : undefined}
 		>
@@ -599,6 +593,11 @@ export function SuggestInput({
 				ref={inputRef}
 				type="text"
 				placeholder={placeholder}
+				role="combobox"
+				aria-expanded={showMenu}
+				aria-controls={listId}
+				aria-autocomplete="list"
+				aria-activedescendant={showMenu && highlighted && filtered.length > 0 ? `${listId}-${activeIndex}` : undefined}
 				value={caps(value)}
 				onChange={(e) => {
 					onChange(caps(e.target.value));
@@ -640,17 +639,22 @@ export function SuggestInput({
 					}
 				}}
 			/>
-			{open && (filtered.length > 0 || action) ? (
+			{showMenu ? (
 				// preventDefault keeps focus in the input, so picking a
 				// suggestion isn't raced by the blur commit.
-				<div className="loom-combo-menu" onMouseDown={(e) => e.preventDefault()}>
+				<div className="loom-combo-menu" role="listbox" id={listId} ref={menuRef} onMouseDown={(e) => e.preventDefault()}>
 					{action?.last ? null : actionRow}
 					{filtered.map((o, i) => (
 						<button
 							key={o}
-							className={
-								highlighted && i === activeIndex ? 'loom-combo-item loom-combo-item-active' : 'loom-combo-item'
-							}
+							id={`${listId}-${i}`}
+							role="option"
+							aria-selected={highlighted && i === activeIndex}
+							tabIndex={-1}
+							className={cx(
+								'clickable-icon loom-combo-item',
+								highlighted && i === activeIndex && 'loom-combo-item-active'
+							)}
 							onMouseEnter={() => setActive(i)}
 							onClick={() => pick(o)}
 						>
@@ -665,16 +669,60 @@ export function SuggestInput({
 	);
 }
 
+/** Keeps the highlighted entry of a search field's list in sight. Only the list
+ *  scrolls, never the page around it. */
+function useActiveInView(active: number, open: boolean): RefObject<HTMLDivElement> {
+	const ref = useRef<HTMLDivElement>(null);
+	useLayoutEffect(() => {
+		const menu = ref.current;
+		const el = menu?.querySelector<HTMLElement>('.loom-combo-item-active');
+		if (!menu || !el) return;
+		if (el.offsetTop < menu.scrollTop) menu.scrollTop = el.offsetTop;
+		const bottom = el.offsetTop + el.offsetHeight;
+		if (bottom > menu.scrollTop + menu.clientHeight) menu.scrollTop = bottom - menu.clientHeight;
+	}, [active, open]);
+	return ref;
+}
+
+/** Narrows the search beside it to one type of note; away while its list is
+ *  short enough to read through. `among` is how many names that search has. */
+export function TypeFilter({
+	types,
+	current,
+	among,
+	onPick,
+}: {
+	types: readonly EntityType[];
+	current: EntityType | null;
+	among: number;
+	onPick: (type: EntityType | null) => void;
+}) {
+	if (current === null && among <= READABLE) return null;
+	return (
+		<IconButton
+			className="loom-type-filter"
+			icon={current ? ENTITY_META[current].icon : 'filter'}
+			label={t('project.createEntity.filterByType')}
+			active={current !== null}
+			onClick={(e) => showTypeFilterMenu(e.currentTarget, types, current, onPick)}
+		/>
+	);
+}
+
 /**
- * A dropdown with a search box: typing filters the options, Enter picks the
- * first match. Used where a plain <select> would grow unwieldy (e.g. linking
- * one of many sessions).
+ * A search field with a list: typing filters it, the arrow keys move through
+ * it, Enter takes what's highlighted (the first match, or "Create new" when
+ * nothing matches). `quiet` is the "+ Add …" of a page: it reads like an add
+ * button until it's typed in, and stands right after the chips it adds to.
  */
 export function SearchableSelect({
 	placeholder,
 	options,
 	onPick,
 	action,
+	quiet,
+	search,
+	icon = 'plus',
 	initialQuery,
 	autoFocus,
 	onQueryChange,
@@ -684,9 +732,14 @@ export function SearchableSelect({
 	 *  kind of thing a result is); it isn't searched. */
 	options: { value: string; label: string; hint?: string }[];
 	onPick: (value: string) => void;
-	/** Extra fixed entry pinned at the top of the list (e.g. "+ New session…"),
-	 *  so it never needs scrolling to reach. */
-	action?: { label: string; onPick: () => void };
+	/** Extra entry at the top of the list ("+ Create new …"); it's handed what
+	 *  was typed, and says so when `named`. */
+	action?: { label: string; onPick: (typed: string) => void; named?: boolean };
+	quiet?: boolean;
+	/** Looks like a search box: it finds and opens things, and adds none. */
+	search?: boolean;
+	/** A quiet field's icon, when picking does something else than add. */
+	icon?: string;
 	/** Seeds the search field on mount (e.g. the current value being edited). */
 	initialQuery?: string;
 	/** Focus (and select) the field on mount, so typing starts immediately. */
@@ -696,12 +749,15 @@ export function SearchableSelect({
 }) {
 	const [open, setOpen] = useState(false);
 	const [query, setQueryState] = useState(initialQuery ?? '');
+	const [active, setActive] = useState(0);
 	const setQuery = (q: string) => {
 		setQueryState(q);
+		setActive(0);
 		onQueryChange?.(q);
 	};
 	const wrapRef = useRef<HTMLDivElement>(null);
 	const inputRef = useRef<HTMLInputElement>(null);
+	const listId = useId();
 	useEffect(() => {
 		if (autoFocus && inputRef.current) {
 			inputRef.current.focus();
@@ -711,25 +767,55 @@ export function SearchableSelect({
 
 	useCloseOnOutsideClick(wrapRef, open, () => setOpen(false));
 
+	const typed = query.trim();
 	const filtered = options.filter((o) => o.label.toLowerCase().includes(query.toLowerCase()));
+	// The action is entry -1: a step up from the first match, and where the
+	// highlight starts when there are no matches.
+	const first = action ? -1 : 0;
+	const at = Math.max(first, Math.min(active, filtered.length - 1));
+	const menuRef = useActiveInView(at, open);
 
-	const pick = (value: string) => {
+	const choose = (i: number) => {
+		const option = filtered[i];
+		if (i >= 0 && !option) return;
 		setQuery('');
 		setOpen(false);
-		onPick(value);
+		if (option) onPick(option.value);
+		else action?.onPick(typed);
 	};
 
 	const onKeyDown = (e: ReactKeyboardEvent<HTMLInputElement>) => {
-		if (e.key === 'Enter' && filtered.length > 0) pick(filtered[0].value);
-		if (e.key === 'Escape') setOpen(false);
+		if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+			e.preventDefault();
+			setOpen(true);
+			if (open) setActive(Math.max(first, Math.min(filtered.length - 1, at + (e.key === 'ArrowDown' ? 1 : -1))));
+		} else if (e.key === 'Enter') {
+			if (open) choose(at);
+			else setOpen(true);
+		} else if (e.key === 'Escape') setOpen(false);
 	};
 
 	return (
-		<div className="loom-combo" ref={wrapRef}>
+		<div
+			className={cx('loom-combo', quiet && 'loom-quiet', search && 'search-input-container')}
+			ref={wrapRef}
+			onBlur={(e) => {
+				if (wrapRef.current?.contains(e.relatedTarget)) return;
+				setOpen(false);
+				// Words left in an add field mean nothing by themselves.
+				if (quiet) setQuery('');
+			}}
+		>
+			{quiet ? <Icon name={icon} /> : null}
 			<input
 				ref={inputRef}
-				type="text"
+				type={search ? 'search' : 'text'}
 				placeholder={placeholder}
+				role="combobox"
+				aria-expanded={open}
+				aria-controls={listId}
+				aria-autocomplete="list"
+				aria-activedescendant={open ? `${listId}-${at}` : undefined}
 				value={query}
 				onChange={(e) => {
 					setQuery(e.target.value);
@@ -742,21 +828,29 @@ export function SearchableSelect({
 				onKeyDown={onKeyDown}
 			/>
 			{open ? (
-				<div className="loom-combo-menu">
+				<div className="loom-combo-menu" role="listbox" id={listId} ref={menuRef}>
 					{action ? (
 						<button
-							className="loom-combo-item loom-combo-action"
-							onClick={() => {
-								setQuery('');
-								setOpen(false);
-								action.onPick();
-							}}
+							id={`${listId}--1`}
+							role="option"
+							aria-selected={at === -1}
+							tabIndex={-1}
+							className={cx('clickable-icon loom-combo-item loom-combo-action', at === -1 && 'loom-combo-item-active')}
+							onClick={() => choose(-1)}
 						>
-							{action.label}
+							{action.named && typed !== '' ? `${action.label}: ${typed}` : action.label}
 						</button>
 					) : null}
-					{filtered.map((o) => (
-						<button key={o.value} className="loom-combo-item" onClick={() => pick(o.value)}>
+					{filtered.map((o, i) => (
+						<button
+							key={o.value}
+							id={`${listId}-${i}`}
+							role="option"
+							aria-selected={i === at}
+							tabIndex={-1}
+							className={cx('clickable-icon loom-combo-item', i === at && 'loom-combo-item-active')}
+							onClick={() => choose(i)}
+						>
 							{o.label}
 							{o.hint ? <span className="loom-combo-hint">{o.hint}</span> : null}
 						</button>
@@ -767,7 +861,6 @@ export function SearchableSelect({
 		</div>
 	);
 }
-
 
 /**
  * `[[` autocomplete vocabulary for a markdown-field-style editor: every entity
@@ -852,13 +945,10 @@ export function openCreateLinkEntity(
 
 
 /**
- * THE entity tag. Every entity reference rendered as a tag — involved
- * entities, faction members, quest givers, memberships, session links — uses
- * this one component so they all read identically: a pill tinted with the
- * entity's node color, the name clickable when `onOpen` is given, an optional
- * ✕. Session tags keep their special sizing via `className` overrides
- * (`loom-note-session` / `loom-quest-sessions` containers) but share the
- * coloring. Don't hand-roll chip spans — extend this.
+ * THE entity chip: every entity named outside running text is one of these —
+ * its type's icon and colour, its name (a click opens it, a right-click has its
+ * note's menu) and an optional ✕ that takes it off the list it's in. Dialogs draw the same chip with
+ * `renderChipEl` (project.ts).
  */
 export function EntityChip({
 	plugin,
@@ -867,48 +957,63 @@ export function EntityChip({
 	onOpen,
 	onRemove,
 	removeLabel,
+	here,
 }: {
 	plugin: LoomLoomPlugin;
-	/** null = unresolved link; renders the label uncolored. */
+	/** null = no entity behind it (an alias, a link that leads nowhere). */
 	record: EntityRecord | null;
 	/** Display text; defaults to the record name (pass recordLabel() for sessions). */
 	label?: string;
 	onOpen?: () => void;
 	onRemove?: () => void;
 	removeLabel?: string;
+	/** Adds what only makes sense here to the menu a right-click opens. */
+	here?: (menu: Menu) => void;
 }) {
-	const text = label ?? record?.name ?? '';
-	// The virtual Group is its own entity color-wise (stub records carry the
-	// sentinel path); everything real colors by its type.
-	const color = record
-		? record.path === PC_GROUP_VALUE
-			? plugin.settings.groupColor
-			: plugin.settings.nodeColors[record.type]
-		: null;
+	const { color, icon } = chipLook(plugin, record);
+	const name = (
+		<>
+			{icon ? <Icon name={icon} /> : null}
+			<Truncated className="loom-chip-text" text={label ?? record?.name ?? ''} />
+		</>
+	);
 	return (
 		<span
-			className="loom-chip loom-session-chip loom-entity-chip"
-			style={color !== null ? { background: color + '40', borderColor: color } : undefined}
+			className="loom-chip loom-entity-chip"
+			style={color ? ({ '--chip': color } as CSSProperties) : undefined}
+			onContextMenu={(e) => {
+				const menu = record ? plugin.noteMenu(record, here) : null;
+				if (!menu) return;
+				e.preventDefault();
+				e.stopPropagation();
+				menu.showAtMouseEvent(e.nativeEvent);
+			}}
 		>
 			{onOpen ? (
 				<button
-					className="loom-subloc-link"
-					onClick={onOpen}
+					className="clickable-icon loom-chip-name"
+					onClick={(e) => {
+						if (record && wantsNewTab(e)) plugin.openEntityFile(record.path);
+						else onOpen();
+					}}
 					onAuxClick={(e) => {
-						// Middle click opens the linked entity in a new tab.
 						if (record && e.button === 1) {
 							e.preventDefault();
 							plugin.openEntityFile(record.path);
 						}
 					}}
 				>
-					{text}
+					{name}
 				</button>
 			) : (
-				text
+				<span className="loom-chip-name">{name}</span>
 			)}
 			{onRemove ? (
-				<button className="loom-chip-remove" aria-label={removeLabel ?? t('common.remove')} onClick={onRemove}>
+				<button
+					className="clickable-icon loom-chip-remove"
+					aria-label={removeLabel ?? t('common.remove')}
+					onClick={onRemove}
+				>
 					<Icon name="x" />
 				</button>
 			) : null}
@@ -923,35 +1028,115 @@ export const QUEST_TAG_ICONS: Record<string, string> = {
 	side: 'shapes',
 };
 
-/** Black or white, whichever reads better on the given #rrggbb background. */
-export function readableOn(hex: string): string {
-	const m = /^#?([0-9a-fA-F]{6})$/.exec(hex);
-	if (!m) return 'var(--text-normal)';
-	const n = parseInt(m[1], 16);
-	const lum = (0.299 * ((n >> 16) & 255) + 0.587 * ((n >> 8) & 255) + 0.114 * (n & 255)) / 255;
-	return lum > 0.6 ? '#000000' : '#ffffff';
+/** A quest's tag: its configured colour and icon. `tag` is the stored English
+ *  key ('main'/'important'/'side') — displayed through the same locale strings
+ *  the Settings quest-tag-color rows use. */
+export function QuestTagChip({ plugin, tag }: { plugin: LoomLoomPlugin; tag: string }) {
+	return (
+		<Tag
+			label={t(`settings.entities.questTagNames.${tag}` as LocaleKey)}
+			icon={QUEST_TAG_ICONS[tag]}
+			color={(plugin.settings.questTagColors as Record<string, string>)[tag]}
+		/>
+	);
 }
 
-/** A quest tag chip: configured tag color + its icon, readable text. `tag` is
- *  the stored English key ('main'/'important'/'side') — displayed through the
- *  same locale strings the Settings quest-tag-color rows use. */
-export function QuestTagChip({ plugin, tag }: { plugin: LoomLoomPlugin; tag: string }) {
-	const colors = plugin.settings.questTagColors as Record<string, string>;
-	const bg = colors[tag] ?? null;
+/**
+ * A quest at a glance: its tags, who gave it, when, how it ended and what it
+ * pays. Only what's filled in shows. Anything else given (a class, a style, a
+ * context menu) goes on the card itself.
+ */
+export function QuestCard({
+	plugin,
+	project,
+	quest,
+	onOpen,
+	here,
+	status,
+	grip,
+	className,
+	menu,
+	...card
+}: {
+	plugin: LoomLoomPlugin;
+	project: ProjectDef;
+	quest: EntityRecord;
+	onOpen: (path: string) => void;
+	/** The page the card is on, when a quest can be received or end there. */
+	here?: { path: string; label: string };
+	/** Says how the quest stands; off where it's still open at this point of the
+	 *  story, whatever becomes of it later. */
+	status?: boolean;
+	grip?: ReactNode;
+	/** What can be done with it: behind its "⋯" and on right-click. */
+	menu: () => Menu;
+} & HTMLAttributes<HTMLDivElement>) {
+	// A quest is received and ends in a session, or a writer's scene or chapter.
+	const writer = project.config.kind === 'writer';
+	const at = (linkpath: string | null): ReactNode => {
+		const r = linkpath !== null ? plugin.indexer.resolve(linkpath, quest.path) : null;
+		if (!r || roleOf(r.type) !== (writer ? 'beat' : 'anchor')) return null;
+		if (r.path === here?.path) return t('view.entity.quests.thisPage', { page: here.label });
+		return <EntityChip plugin={plugin} record={r} label={recordLabel(r, project)} onOpen={() => onOpen(r.path)} />;
+	};
+	const givers = plugin.indexer.resolveAll(quest.questGivers, quest.path).filter((r) => r.type === 'character');
+	const facts: [label: string, value: ReactNode][] = [
+		[
+			t('view.list.questGivers'),
+			givers.length > 0
+				? givers.map((g) => <EntityChip key={g.path} plugin={plugin} record={g} onOpen={() => onOpen(g.path)} />)
+				: null,
+		],
+		[t('view.list.received'), at(quest.questReceived)],
+		[t('view.list.ended'), quest.questOutcome !== '' ? at(quest.questOutcomeSession) : null],
+		[t('view.entity.quests.rewardLabel'), quest.reward !== '' ? plainLine(quest.reward, quest.path, plugin) : null],
+	];
 	return (
-		<span
-			className="loom-chip loom-quest-tag"
-			style={bg !== null ? { background: bg, borderColor: bg, color: readableOn(bg) } : undefined}
+		<div
+			{...card}
+			className={cx('loom-card', className)}
+			onContextMenu={(e) => {
+				e.preventDefault();
+				menu().showAtMouseEvent(e.nativeEvent);
+			}}
 		>
-			{QUEST_TAG_ICONS[tag] ? <Icon name={QUEST_TAG_ICONS[tag]} /> : null}
-			{t(`settings.entities.questTagNames.${tag}` as LocaleKey)}
-		</span>
+			<div className="loom-card-head">
+				{grip}
+				<NameLink text={quest.name} onOpen={() => onOpen(quest.path)} />
+				<div className="loom-shell-spacer" />
+				<MoreButton menu={menu} />
+			</div>
+			{status || quest.loomTags.length > 0 ? (
+				<div className="loom-chips">
+					{status ? (
+						<Tag label={quest.questOutcome === '' ? t('view.list.active') : questOutcomeLabel(quest.questOutcome)} />
+					) : null}
+					{quest.loomTags.map((tag) => (
+						<QuestTagChip key={tag} plugin={plugin} tag={tag} />
+					))}
+				</div>
+			) : null}
+			{facts.some(([, value]) => value !== null) ? (
+				<dl className="loom-facts">
+					{facts.map(([label, value]) =>
+						value === null ? null : (
+							<Fragment key={label}>
+								<dt>{label}</dt>
+								<dd>{value}</dd>
+							</Fragment>
+						)
+					)}
+				</dl>
+			) : null}
+		</div>
 	);
 }
 
 export function RailButton({
 	icon,
 	label,
+	hint,
+	color,
 	active,
 	onClick,
 	tutorialTarget,
@@ -959,36 +1144,140 @@ export function RailButton({
 	accent,
 }: {
 	icon: string;
-	/** Substitute icon for older Obsidian bundles missing `icon` (see Icon). */
 	label: string;
+	/** What a name that doesn't say it itself opens. */
+	hint?: string;
+	/** Its icon's colour on the page it opens. */
+	color?: string;
 	active?: boolean;
 	onClick: () => void;
 	/** Lit by the tutorial's spotlight. */
 	tutorialTarget?: boolean;
-	/** What the button opens (`script`, `book`, an entity type) — how the
-	 *  tutorial finds the button its cue points at. */
+	/** What the button opens (a `Place`'s key) — how the tutorial finds the
+	 *  button its cue points at. */
 	railKey?: string;
 	/** Drawn in the accent colour (the tutorial's pause button). */
 	accent?: boolean;
 }) {
 	const ref = useRef<HTMLButtonElement>(null);
+	const tooltip = hint ? `${label}: ${hint.toLowerCase()}` : label;
 	useEffect(() => {
-		if (ref.current) setTooltip(ref.current, label, { placement: 'right' });
-	}, [label]);
+		if (ref.current) setTooltip(ref.current, tooltip, { placement: 'right' });
+	}, [tooltip]);
 	return (
 		<button
 			ref={ref}
-			className={
-				'loom-rail-btn' + (active ? ' loom-rail-btn-active' : '') + (accent ? ' loom-rail-btn-accent' : '')
-			}
-			aria-label={label}
+			className={cx('clickable-icon loom-rail-btn', active && 'is-active', accent && 'loom-rail-btn-accent')}
+			style={color ? ({ '--chip': color } as CSSProperties) : undefined}
+			aria-label={tooltip}
+			aria-current={active && railKey !== undefined ? 'page' : undefined}
 			onClick={onClick}
 			data-tutorial-target={tutorialTarget ? '' : undefined}
 			data-rail-key={railKey}
 		>
 			<Icon name={icon} />
+			<span className="loom-rail-name">
+				{label}
+				{hint ? <small>{hint}</small> : null}
+			</span>
 		</button>
 	);
+}
+
+/** One of a project's pages, as the rail and the home wheel list it. */
+export interface Place {
+	/** What it opens: 'script', 'book', 'group', 'maps' or an entity type. */
+	key: string;
+	icon: string;
+	label: string;
+	hint?: string;
+	color: string;
+	open: () => void;
+}
+
+/**
+ * A project's pages in the order they're used: the story first (the script,
+ * the book or the party, then sessions and events, or acts and scenes), then
+ * its world. Regions are reached through Locations and Decision Points through
+ * Events, so neither is listed.
+ */
+export function projectPlaces(navigator: LoomNavigator, project: ProjectDef): { story: Place[]; world: Place[] } {
+	const { plugin } = navigator;
+	const { nodeColors, groupColor, mapsColor } = plugin.settings;
+	const { script, book, group } = features(project.config);
+	const story: EntityType[] = [projectRoleType(project.config, 'anchor'), projectRoleType(project.config, 'beat')];
+	const list = (type: EntityType): Place => ({
+		key: type,
+		icon: ENTITY_META[type].icon,
+		label: entityPlural(type),
+		color: nodeColors[type],
+		open: () => navigator.navigateTo(VIEW_LIST, { project: project.root, entityType: type }),
+	});
+	return {
+		story: [
+			// Made on demand: a project may not have its script or book yet.
+			...(script
+				? [
+						{
+							key: 'script',
+							icon: SCRIPT_ICON,
+							label: scriptLabel(),
+							color: groupColor,
+							open: () => void createScriptFile(plugin, project).then((f) => navigator.openLoomFile(f.path)),
+						},
+					]
+				: []),
+			...(book
+				? [
+						{
+							key: 'book',
+							icon: BOOK_ICON,
+							label: bookLabel(),
+							color: groupColor,
+							open: () => void createBookFile(plugin, project).then((f) => navigator.openLoomFile(f.path)),
+						},
+					]
+				: []),
+			...(group
+				? [
+						{
+							key: 'group',
+							icon: PC_GROUP_ICON,
+							label: groupNameOf(project.config),
+							color: groupColor,
+							open: () => {
+								// Navigators are views: where the Group page was opened
+								// from is where its Back button returns.
+								const nav = navigator as LoomNavigator &
+									Partial<{ getViewType: () => string; getState: () => Record<string, unknown> }>;
+								const origin =
+									typeof nav.getViewType === 'function' && typeof nav.getState === 'function'
+										? { type: nav.getViewType(), state: nav.getState() }
+										: undefined;
+								navigator.navigateTo(VIEW_GROUP, { project: project.root, origin });
+							},
+						},
+					]
+				: []),
+			...story.map(list),
+		],
+		world: projectTypes(project.config)
+			.filter((type) => type !== 'region' && type !== 'decisionPoint' && !story.includes(type))
+			.flatMap((type) =>
+				type === 'location'
+					? [
+							list(type),
+							{
+								key: 'maps',
+								icon: MAPS_ICON,
+								label: mapsLabel(),
+								color: mapsColor,
+								open: () => navigator.navigateTo(VIEW_MAP, { project: project.root }),
+							},
+						]
+					: [list(type)]
+			),
+	};
 }
 
 /** What a tutorial cue that leads on to a step's page says. */
@@ -1008,14 +1297,15 @@ export function tutorialCueText(step: TutorialStep | null): string {
 }
 
 /**
- * Icon-only navigation rail on the left of every page except home: home
- * first, then the entity lists, then the graph. Sits in normal flow, so it
- * never overlaps content; the Quick Notes panel it hosts is a SIBLING of the
- * `<nav>` (see `.loom-qn-panel-wrap`), so the rail's box isn't part of the
- * panel's open/close animation. `active` marks the current page ('graph' or
- * an entity type). `minimal` (Home's stand-in rail) still renders the full
- * button set — `.loom-rail-minimal` hides it with CSS — so the Quick Notes
- * trigger sits in exactly the same position as on a real rail. */
+ * The way around a project, on the left of every page except home: home, the
+ * project's places, then the graph. Each says its name beside its icon while
+ * the pane has room, unless the names are turned off at its foot. Sits in
+ * normal flow, so it never overlaps content; the Quick Notes panel it hosts is
+ * a SIBLING of the `<nav>` (see `.loom-qn-panel-wrap`), so the rail's box isn't
+ * part of the panel's open/close animation. `active` marks the current page (a
+ * `Place`'s key, or 'graph'). `minimal` (Home's stand-in rail) leaves only
+ * Quick Notes, where it is on every other page.
+ */
 export function NavRail({
 	navigator,
 	project,
@@ -1037,7 +1327,23 @@ export function NavRail({
 	// too).
 	const step = currentTutorialStep(project.config);
 	const routeKey = step !== null && tutorialRoute(step, tutorialPage) === 'rail' ? tutorialRouteKey(step, project.config) : null;
-	const lit = (key: string) => routeKey !== null && key === routeKey;
+	// A region is listed among the locations, a Decision Point among the events.
+	const here = active === 'region' ? 'location' : active === 'decisionPoint' ? 'event' : active;
+	const { story, world } = projectPlaces(navigator, project);
+	const placeButton = (place: Place) => (
+		<RailButton
+			key={place.key}
+			icon={place.icon}
+			label={place.label}
+			hint={place.hint}
+			color={place.color}
+			active={here === place.key}
+			railKey={place.key}
+			tutorialTarget={routeKey === place.key}
+			onClick={place.open}
+		/>
+	);
+	const named = navigator.plugin.settings.railNames;
 	const navRef = useRef<HTMLElement>(null);
 	const [cueTop, setCueTop] = useState<number | null>(null);
 	useEffect(() => {
@@ -1060,139 +1366,39 @@ export function NavRail({
 	}, [routeKey]);
 	return (
 		<>
-			<nav ref={navRef} className={minimal ? 'loom-rail loom-rail-minimal' : 'loom-rail'}>
+			<nav
+				ref={navRef}
+				className={cx('loom-rail', named && !minimal && 'loom-rail-names', minimal && 'loom-rail-minimal')}
+				aria-label={project.name}
+			>
 				{routeKey && cueTop !== null ? (
 					<div className="loom-rail-cue" style={{ '--loom-rail-cue-top': `${cueTop}px` } as CSSProperties}>
 						<StartCue side="left" text={tutorialCueText(step)} />
 					</div>
 				) : null}
-				<div className="loom-rail-buttons">
-					<RailButton
-						icon="home"
-						label={t('common.home')}
-						onClick={() => navigator.openLoomFile(project.loomPath)}
-						tutorialTarget={routeKey !== null}
-					/>
-					<div className="loom-rail-sep" />
-					{/* The script leads, in the slot the Group takes in the other kinds,
-					    so every entity button below keeps its usual position. */}
-					{features(project.config).script ? (
+				{minimal ? null : (
+					<div className="loom-rail-buttons">
 						<RailButton
-							icon={SCRIPT_ICON}
-							label={scriptLabel()}
-							active={active === 'script'}
-							railKey="script"
-							tutorialTarget={lit('script')}
-							// Created on demand: a project switched to Writer after
-							// setup has no script file yet.
-							onClick={() =>
-								void createScriptFile(navigator.plugin, project).then((f) => navigator.openLoomFile(f.path))
-							}
+							icon="home"
+							label={t('common.home')}
+							onClick={() => navigator.openLoomFile(project.loomPath)}
+							tutorialTarget={routeKey !== null}
 						/>
-					) : null}
-					{/* Writer/Prose's own rail entry, mirroring Script's above (mutually
-					    exclusive, same slot) — an additional whole-book entry point;
-					    Chapters keep their own normal entry in the generic loop below too. */}
-					{project.config.kind === 'writer' && project.config.writerMode === 'prose' ? (
-						<RailButton
-							icon={BOOK_ICON}
-							label={bookLabel()}
-							active={active === 'book'}
-							railKey="book"
-							tutorialTarget={lit('book')}
-							onClick={() =>
-								void createBookFile(navigator.plugin, project).then((f) => navigator.openLoomFile(f.path))
-							}
-						/>
-					) : null}
-					{/* Writer's own anchor/beat pair (Act, then Scene/Chapter) sits right
-					    after Script/Book — the script/book → act → scene/chapter reading
-					    order — rather than falling wherever they land in the generic
-					    entity-type loop below, which is filtered to skip them here. */}
-					{project.config.kind === 'writer'
-						? ([projectRoleType(project.config, 'anchor'), projectRoleType(project.config, 'beat')] as const).map(
-								(et) => (
-									<RailButton
-										key={et}
-										icon={ENTITY_META[et].icon}
-										label={entityPlural(et)}
-										active={active === et}
-										railKey={et}
-										tutorialTarget={lit(et)}
-										onClick={() => navigator.navigateTo(VIEW_LIST, { project: project.root, entityType: et })}
-									/>
-								)
-							)
-						: null}
-					{/* The Group is the party — present only in kinds that have one. */}
-					{features(project.config).group ? (
-						<RailButton
-							icon={PC_GROUP_ICON}
-							label={groupNameOf(project.config)}
-							active={active === 'group'}
-							railKey="group"
-							tutorialTarget={lit('group')}
-							onClick={() => {
-								// Navigators are views — record where the Group page was
-								// opened from so its Back button can return there.
-								const nav = navigator as LoomNavigator &
-									Partial<{ getViewType: () => string; getState: () => Record<string, unknown> }>;
-								const origin =
-									typeof nav.getViewType === 'function' && typeof nav.getState === 'function'
-										? { type: nav.getViewType(), state: nav.getState() }
-										: undefined;
-								navigator.navigateTo(VIEW_GROUP, { project: project.root, origin });
-							}}
-						/>
-					) : null}
-					{projectTypes(project.config)
-						.filter(
-							(et) =>
-								et !== 'region' &&
-								et !== 'decisionPoint' &&
-								et !== 'act' &&
-								et !== 'scene' &&
-								et !== 'chapter'
-						)
-						.flatMap((et) => {
-							const btn = (
-								<RailButton
-									key={et}
-									icon={ENTITY_META[et].icon}
-									label={entityPlural(et)}
-									active={active === et}
-									railKey={et}
-									tutorialTarget={lit(et)}
-									onClick={() => navigator.navigateTo(VIEW_LIST, { project: project.root, entityType: et })}
-								/>
-							);
-							// Maps sits right after Locations, matching the home wheel order.
-							if (et === 'location') {
-								return [
-									btn,
-									<RailButton
-										key="maps"
-										icon={MAPS_ICON}
-										label={mapsLabel()}
-										active={active === 'map'}
-										railKey="maps"
-										tutorialTarget={lit('maps')}
-										onClick={() => navigator.navigateTo(VIEW_MAP, { project: project.root })}
-									/>,
-								];
-							}
-							return [btn];
+						<div className="loom-rail-sep" />
+						{story.map(placeButton)}
+						<div className="loom-rail-sep" />
+						{world.map(placeButton)}
+						<div className="loom-rail-sep" />
+						{placeButton({
+							key: 'graph',
+							icon: 'spool',
+							label: t('common.loomGraph'),
+							hint: t('view.home.loomHint'),
+							color: 'var(--text-accent)',
+							open: () => navigator.navigateTo(VIEW_GRAPH, { project: project.root }),
 						})}
-					<div className="loom-rail-sep" />
-					<RailButton
-						icon="spool"
-						label={t('common.loomGraph')}
-						active={active === 'graph'}
-						railKey="graph"
-						tutorialTarget={lit('graph')}
-						onClick={() => navigator.navigateTo(VIEW_GRAPH, { project: project.root })}
-					/>
-				</div>
+					</div>
+				)}
 				<div className="loom-rail-spacer" />
 				{step !== null ? (
 					// Where "Continue tutorial" appears once paused. Clickable
@@ -1219,6 +1425,19 @@ export function NavRail({
 						</div>
 					</div>
 				) : null}
+				{minimal ? null : (
+					<div className="loom-rail-names-toggle">
+						<RailButton
+							icon={named ? 'panel-left-close' : 'panel-left-open'}
+							label={t(named ? 'common.hideNames' : 'common.showNames')}
+							onClick={() => {
+								navigator.plugin.settings.railNames = !named;
+								void navigator.plugin.saveSettings();
+								navigator.plugin.indexer.refreshViews();
+							}}
+						/>
+					</div>
+				)}
 				{/* `.loom-qn-trigger-wrap` (`display: contents`, no layout effect of
 				    its own) marks this button as Quick-Notes UI for the focus
 				    tracker in quick-notes.tsx — clicking it shifts DOM focus to the
@@ -1280,60 +1499,38 @@ export function ViewShell({
 	);
 }
 
-/**
- * An empty state that offers its first actions instead of only describing the
- * emptiness: the hint, with a menu-styled list of actions beside it (`stack`:
- * under it, for a narrow sidebar). The map's empty page builds the same layout
- * around its own right-click rows.
- */
-export function StartGuide({
-	label,
-	actions,
-	stack,
-}: {
-	label: string;
-	actions: { icon: string; label: string; onClick: () => void }[];
-	stack?: boolean;
-}): ReactNode {
-	return (
-		<div className={stack ? 'loom-empty-guide loom-empty-guide-stack' : 'loom-empty-guide'}>
-			<div>{label}</div>
-			<div className="loom-map-menu loom-map-menu-vert loom-map-menu-inline">
-				{actions.map((a) => (
-					<button key={a.label} className="loom-map-menu-row" onClick={a.onClick}>
-						<Icon name={a.icon} />
-						<span>{a.label}</span>
-					</button>
-				))}
-			</div>
-		</div>
-	);
-}
+/** What a page of writing can be looked at as. */
+export type WriterTab = 'write' | 'pages' | 'outline' | 'ideas';
 
-/** The Outline and Ideas buttons of a Script or Book page, with the tutorial's
- *  cue on the one it leads to. */
-export function WriterTabs({
-	mode,
+/** The pages of a Script, Book, act, scene or chapter: the same names in the
+ *  same order everywhere, with the tutorial's cue beside them when it leads to
+ *  one of them. */
+export function WriterTabs<T extends WriterTab>({
+	value,
+	tabs,
 	onPick,
-	step,
+	step = null,
+	lit,
 }: {
-	mode: string;
-	onPick: (tab: 'outline' | 'ideas') => void;
-	step: TutorialStep | null;
+	value: T;
+	tabs: readonly T[];
+	onPick: (tab: T) => void;
+	step?: TutorialStep | null;
+	/** Lit by the tutorial's spotlight. */
+	lit?: boolean;
 }): ReactNode {
-	const cue = tutorialTabCue(step, mode);
-	return (['outline', 'ideas'] as const).map((tab) => (
-		<Fragment key={tab}>
-			{cue?.tab === tab ? <StartCue side="right" text={cue.text} /> : null}
-			<button
-				className={mode === tab ? 'loom-writer-outline-btn loom-seg-on' : 'loom-writer-outline-btn'}
-				onClick={() => onPick(tab)}
-				data-tutorial-target={cue?.tab === tab ? '' : undefined}
-			>
-				{tab === 'ideas' ? t('view.ideas.title') : t('view.entity.script.outline')}
-			</button>
-		</Fragment>
-	));
+	const cue = tutorialTabCue(step, value);
+	return (
+		<>
+			<Tabs
+				label={t('common.tabs.label')}
+				value={value}
+				options={tabs.map((id) => ({ id, label: t(`common.tabs.${id}`), lit: lit === true || cue?.tab === id }))}
+				onPick={onPick}
+			/>
+			{cue ? <StartCue side="left" text={cue.text} /> : null}
+		</>
+	);
 }
 
 /** A drifting onboarding cue. By default it hangs under the button it
@@ -1452,18 +1649,16 @@ export function PageNav({
 	// the current page. Null = not being edited.
 	const [draft, setDraft] = useState<string | null>(null);
 	return (
-		<>
-			<button
-				className="loom-rel-filter"
-				aria-label={t('view.script.previousPage')}
+		<div className="loom-page-nav">
+			<IconButton
+				icon="chevron-left"
+				label={t('view.script.previousPage')}
 				disabled={current <= 1}
 				onClick={() => onGo(current - 1)}
-			>
-				<Icon name="chevron-left" />
-			</button>
+			/>
 			<input
-				className="loom-script-pagenum"
 				type="number"
+				aria-label={t('view.script.pageNumber')}
 				min={1}
 				max={count}
 				value={draft ?? current}
@@ -1478,15 +1673,13 @@ export function PageNav({
 				onBlur={() => setDraft(null)}
 			/>
 			<span className="loom-writer-stat">{t('view.script.ofCount', { count })}</span>
-			<button
-				className="loom-rel-filter"
-				aria-label={t('view.script.nextPage')}
+			<IconButton
+				icon="chevron-right"
+				label={t('view.script.nextPage')}
 				disabled={current >= count}
 				onClick={() => onGo(current + 1)}
-			>
-				<Icon name="chevron-right" />
-			</button>
-		</>
+			/>
+		</div>
 	);
 }
 
@@ -1506,37 +1699,40 @@ export function TutorialSpotlight({ plugin, project }: { plugin: LoomLoomPlugin;
 	return step && project ? <span ref={markerRef} hidden /> : null;
 }
 
-/** The empty-state shown when a view has no project to render. */
 /** An act's empty scene/chapter list in an Outline: says so, with a button
  *  that creates one already placed in this act — the script/book have no
  *  free-text editor to type a heading into any more. Not shown in the
  *  previews, which read as the printed page. */
 export function EmptyActMessage({
-	plugin,
+	view,
 	project,
 	act,
 	type,
 }: {
-	plugin: LoomLoomPlugin;
+	view: LoomNavigator;
 	project: ProjectDef | null;
 	act: EntityRecord;
 	type: 'scene' | 'chapter';
 }): ReactNode {
 	return (
-		<div className="loom-attendance-empty">
+		<div className="loom-none">
 			{type === 'scene' ? t('view.entity.script.noScenesInAct') : t('view.entity.script.noChaptersInAct')}{' '}
 			{project ? (
-				<button
-					className="mod-cta"
-					onClick={() => new CreateEntityModal(plugin, type, project, { defaultAct: act }).open()}
-				>
-					{type === 'scene' ? t('view.entity.script.newSceneAction') : t('view.entity.script.newChapterAction')}
-				</button>
+				<AddButton
+					label={newEntityTitle(type)}
+					onClick={() =>
+						new CreateEntityModal(view.plugin, type, project, {
+							defaultAct: act,
+							onCreated: (file) => view.openEntity(file.path),
+						}).open()
+					}
+				/>
 			) : null}
 		</div>
 	);
 }
 
+/** The empty-state shown when a view has no project to render. */
 export function noProjectMessage(): ReactNode {
 	return <div className="loom-empty">{t('common.noProjectFound')}</div>;
 }

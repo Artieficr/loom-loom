@@ -2,7 +2,7 @@ import { TFile, debounce } from 'obsidian';
 import { Dispatch, SetStateAction, useEffect, useMemo, useRef, useState } from 'react';
 import { ProjectDef } from '../indexer';
 import { LoomNavigator } from './react-view';
-import { Icon, buildEntityLinkNames, buildLinkTargetLabels, openCreateLinkEntity, openEntityLink } from './common';
+import { IconButton, buildEntityLinkNames, buildLinkTargetLabels, openCreateLinkEntity, openEntityLink } from './common';
 import { MarkdownField, MarkdownFieldHandle } from './markdown-field';
 import { useIndexVersion } from './hooks';
 import { t } from '../i18n';
@@ -217,13 +217,7 @@ export function QuickNotesPanel({
 			<div className="loom-qn-panel">
 				<div className="loom-qn-header">
 					<span className="loom-qn-title">{t('common.quickNotes')}</span>
-					<button
-						className="loom-qn-close"
-						aria-label={t('view.quickNotes.close')}
-						onClick={() => view.toggleQuickNotesPanel()}
-					>
-						<Icon name="x" />
-					</button>
+					<IconButton icon="x" label={t('view.quickNotes.close')} onClick={() => view.toggleQuickNotesPanel()} />
 				</div>
 				<div className="loom-qn-body">
 					{value === null ? null : (

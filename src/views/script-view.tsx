@@ -1,5 +1,5 @@
-import { Menu, Notice, normalizePath, setTooltip } from 'obsidian';
-import { CSSProperties, MouseEvent as ReactMouseEvent, ReactElement, useEffect, useMemo, useRef, useState } from 'react';
+import { Menu, Notice, normalizePath } from 'obsidian';
+import { ReactElement, useEffect, useMemo, useRef, useState } from 'react';
 import { t, tn } from '../i18n';
 import { advanceTutorial, currentTutorialStep } from '../tutorial';
 import {
@@ -9,7 +9,7 @@ import {
 	SCRIPT_EXTENSION,
 	SCRIPT_ICON,
 	VIEW_SCRIPT,
-	entityPlural,
+	newEntityTitle,
 	pcGroupStub,
 	scriptLabel,
 } from '../types';
@@ -40,7 +40,6 @@ import {
 	sceneAtLine,
 	sceneBodyLineOffset,
 	sceneEndLine,
-	reorderScenesInSection,
 	reorderTopLevelEntries,
 	stripAnnotationMarkers,
 	stripEntityLinksForDisplay,
@@ -49,6 +48,7 @@ import {
 	splitLocationSub,
 	splitTitlePage,
 	wrapAnnotationMarkersForDisplay,
+	renameSectionTitle,
 } from '../fountain';
 import {
 	AltTextEntry,
@@ -81,13 +81,14 @@ import {
 	createEntity,
 	deleteEntityNote,
 	findOrCreateSublocation,
+	renameEntityRecord,
 } from '../project';
 import { managedEntityFileName } from '../naming';
 import { features } from '../project-kind';
-import { deleteBookEntity } from './book-view';
+import { deleteBookEntity, editBookAndSync } from './book-view';
+import { renameBookActTitle, renameBookChapterTitle } from '../prose';
 import { LoomFileReactView } from './react-view';
 import {
-	AnnotationPanelToggles,
 	Icon,
 	MatchStat,
 	SearchNav,
@@ -96,14 +97,24 @@ import {
 	scrollIntoContainer,
 	systemOpen,
 	PageNav,
+	EmptyPage,
 	StartCue,
 	WriterTabs,
+	AddButton,
+	Caret,
+	Field,
+	EntityChip,
+	MoreButton,
 } from './common';
 import { IdeaBoard } from './idea-board';
-import { AlternativesBrowserPanel, CommentPopover, CommentsBrowserPanel } from './annotation-popover';
-import { isUnresolvedComment } from './annotation-cm6';
-import { useIndexVersion, usePersistedChoice, useRememberedScroll } from './hooks';
+import { CommentPopover } from './annotation-popover';
+import { Outline, OutlineAct, OutlineBreak, OutlineLine } from './outline';
+import { PanelRow, WriterPanel, WriterPanelKind, WriterPanelToggles } from './writer-panel';
+import { annotationButtonClass, annotationIcon, annotationLabel, isUnresolvedComment } from './annotation-cm6';
+import { useIndexVersion, usePersistedChoice } from './hooks';
 import type LoomLoomPlugin from '../main';
+
+const SCRIPT_TABS = ['pages', 'outline', 'ideas'] as const;
 
 export class ScriptView extends LoomFileReactView {
 	getViewType(): string {
@@ -497,41 +508,9 @@ function Script({ view }: { view: ScriptView }) {
 	 *  resetting to Pages. */
 	const [mode, setMode] = usePersistedChoice(
 		file ? `loom-script-mode:${file.path}` : null,
-		['pages', 'outline', 'ideas'] as const,
+		SCRIPT_TABS,
 		'pages'
 	);
-	/** Outline drag-reorder — same pointer-drag shape as the Act page's
-	 *  own scene reorder, generalized with a `group` key so it serves BOTH
-	 *  the top-level act list ('acts') and each act's own nested
-	 *  scene list ('scenes:<actId>'), the same trick `seqGrip` in
-	 *  entity-view.tsx uses for its several independent drag lists — scoped
-	 *  locally here since this view has more than one now. `hoverActId`
-	 *  is only meaningful mid-drag on a SCENE group: which act the
-	 *  pointer is currently over, tracked separately from `over` (the
-	 *  within-source-list insert index) so a scene can be dropped into a
-	 *  DIFFERENT act — appended there — instead of only ever reordering
-	 *  inside the one it started in. */
-	const [outlineDrag, setOutlineDrag] = useState<{
-		group: string;
-		from: number;
-		over: number;
-		dy: number;
-		hoverActId?: string;
-	} | null>(null);
-	const outlineDragRef = useRef<{
-		startY: number;
-		slot: number;
-		mids: number[];
-		/** Every act's own on-screen block, captured once at drag start
-		 *  (siblings only shift via CSS transform during a drag, never
-		 *  reflow, so this stays accurate for the drag's whole duration) —
-		 *  only populated when dragging a SCENE, used to tell which act
-		 *  the pointer is currently over. */
-		actRects?: { id: string; top: number; bottom: number }[];
-	} | null>(null);
-	/** Acts currently collapsed in the Outline panel (hiding their nested
-	 *  scenes) — an Act/loom-id set, default empty (everything expanded). */
-	const [collapsedActs, setCollapsedActs] = useState<Set<string>>(new Set());
 	/** Page shown in the pages preview (1-based) — remembered per file in
 	 *  `localStorage`, same UI-preference reasoning as `mode` just below, so
 	 *  reopening a script left on Pages mode restores the actual page rather
@@ -545,44 +524,14 @@ function Script({ view }: { view: ScriptView }) {
 	});
 	/** Search across the script; shared by both panes. */
 	const [query, setQuery] = useState('');
-	/** Navigation panel, overlaid rather than taking width from the page. */
-	const [navOpen, setNavOpen] = useState(false);
-	/** The Comments/Alternatives browser panels — same overlaid-panel slot as
-	 *  the nav panel (mutually exclusive with it and each other, so opening
-	 *  one always closes the other two: `openSidePanel` below). */
-	const [commentsPanelOpen, setCommentsPanelOpen] = useState(false);
-	const [altPanelOpen, setAltPanelOpen] = useState(false);
-	const openSidePanel = (panel: 'nav' | 'comments' | 'alt' | null) => {
-		setNavOpen(panel === 'nav');
-		setCommentsPanelOpen(panel === 'comments');
-		setAltPanelOpen(panel === 'alt');
-	};
-	/** The nav/comments/alt aside panels' shared wrapper — closes whichever is
-	 *  open on an outside click, same as any other popover/menu in this app.
-	 *  A click on one of the toolbar's own toggle buttons (outside this
-	 *  wrapper) still composes correctly: this listener closes the current
-	 *  panel first, then the button's own `onClick` runs immediately after
-	 *  and opens whichever one it's for — same net result as if only one
-	 *  handler had fired. */
-	const sidePanelRef = useRef<HTMLDivElement | null>(null);
-	useEffect(() => {
-		if (!navOpen && !commentsPanelOpen && !altPanelOpen) return;
-		const onDocMouseDown = (e: MouseEvent) => {
-			if (sidePanelRef.current && !sidePanelRef.current.contains(e.target as Node)) openSidePanel(null);
-		};
-		const ownerDoc = sidePanelRef.current?.doc ?? activeDocument;
-		ownerDoc.addEventListener('mousedown', onDocMouseDown, true);
-		return () => ownerDoc.removeEventListener('mousedown', onDocMouseDown, true);
-	}, [navOpen, commentsPanelOpen, altPanelOpen]);
+	/** The panel over the pages' left edge: contents, comments, alternatives. */
+	const [panel, setPanel] = useState<WriterPanelKind | null>(null);
 	/** The Title page `<details>` — a plain native element (its open/closed
 	 *  state isn't otherwise tracked in React), so jumping to it means
 	 *  reaching through this ref rather than the line-based `jumpToLine`
 	 *  every other nav target uses; it renders above the Script/Pages/Outline
 	 *  tabs regardless of mode, so opening it is the same act in all three. */
 	const titleDetailsRef = useRef<HTMLDetailsElement | null>(null);
-	/** Set once the title page has first rendered: an empty script opens it
-	 *  then, as the place to start; afterwards it's left as the user sets it. */
-	const titleInitRef = useRef(false);
 	const [matchIndex, setMatchIndex] = useState(0);
 	/** A marker id the CURRENT search match points at — highlights an
 	 *  alt-text's icon, or a comment's icon while its popover is being
@@ -646,10 +595,6 @@ function Script({ view }: { view: ScriptView }) {
 		ownerDoc.addEventListener('scroll', track, true);
 		return () => ownerDoc.removeEventListener('scroll', track, true);
 	}, [openComment?.id]);
-	/** The Outline panel's own root — scoped lookups for every act's
-	 *  on-screen block (`[data-act-id]`) during a scene drag read from
-	 *  here rather than the whole document. */
-	const outlineRef = useRef<HTMLDivElement | null>(null);
 	/** The Script/Pages/Outline tabs row — clicking any of the three scrolls
 	 *  the outer view so this row lands at the top, same as Pages preview
 	 *  already did as a side effect of its own internal `scrollIntoView`
@@ -758,7 +703,6 @@ function Script({ view }: { view: ScriptView }) {
 	}, [file?.path, project?.root, text !== null]);
 
 	// Above the early returns below: a hook after them crashes React (#310).
-	const navScrollRef = useRememberedScroll(file ? `loom-script-nav-scroll:${file.path}` : null);
 	// Tutorial: the Script is where opening it and its Outline complete.
 	const tutorialStep = currentTutorialStep(project?.config);
 	useEffect(() => {
@@ -772,8 +716,10 @@ function Script({ view }: { view: ScriptView }) {
 	if (text === null || parsed === null) return <div className="loom-empty">{t('view.script.loading')}</div>;
 
 	/** In-memory mutation + background flush — every structural edit in this
-	 *  component calls this with the already-computed next text. */
-	const write = (next: string) => {
+	 *  component calls this with the already-computed next text, or null when
+	 *  there's nothing to change. */
+	const write = (next: string | null) => {
+		if (next === null) return;
 		mutateScriptBuffer(plugin, project, () => next);
 		scheduleFlush(plugin, project);
 	};
@@ -819,21 +765,6 @@ function Script({ view }: { view: ScriptView }) {
 	const actNoteByLoomId = new Map(
 		plugin.indexer.getAll('act', project.root).map((r) => [r.actId, r])
 	);
-	/** The Outline's actual top-level drag list: acts AND the page breaks
-	 *  that sit between them, interleaved in document order — a page break's
-	 *  whole reason to exist here is to be repositioned exactly like a
-	 *  act, so both are one reorderable sequence rather than two. Only
-	 *  act-BOUNDARY page breaks (`parsed.pageBreaks`) ever show up; one
-	 *  typed inside a scene stays there, plain content, never promoted. */
-	const topLevelRows: (
-		| { kind: 'act'; sec: (typeof actSections)[number]; line: number }
-		| { kind: 'page-break'; id: string; line: number }
-	)[] = [
-		...actSections.map((sec) => ({ kind: 'act' as const, sec, line: sec.line })),
-		...parsed.pageBreaks
-			.filter((pb): pb is typeof pb & { loomId: string } => pb.loomId !== null)
-			.map((pb) => ({ kind: 'page-break' as const, id: pb.loomId, line: pb.line })),
-	].sort((a, b) => a.line - b.line);
 	/** Every scene inside one act's own stretch of the script — the same
 	 *  `[act line, next top-level section)` boundary `reorderScenesInSection`
 	 *  and `actScriptText` use. */
@@ -841,155 +772,11 @@ function Script({ view }: { view: ScriptView }) {
 		const end = nextTopSectionLine(parsed, sec.line) ?? Infinity;
 		return parsed.scenes.filter((s) => s.line > sec.line && s.line < end);
 	};
-	const isActCollapsed = (id: string) => collapsedActs.has(id);
-	const toggleActCollapsed = (id: string) => {
-		const next = new Set(collapsedActs);
-		if (next.has(id)) next.delete(id);
-		else next.add(id);
-		setCollapsedActs(next);
-	};
-	const allActsCollapsed =
-		actSections.length > 0 && actSections.every((sec) => isActCollapsed(sec.loomId));
-	const setAllActsCollapsed = (value: boolean) =>
-		setCollapsedActs(value ? new Set(actSections.map((sec) => sec.loomId)) : new Set());
-
-	/** Row transform while an outline row is being dragged — same shape as
-	 *  the Act page's own scene-reorder grip, generalized with a `group`
-	 *  key so the top-level act list and each act's own nested scene
-	 *  list can each drag independently without fighting over one piece of
-	 *  state (mirrors `seqGrip`'s `group` parameter in entity-view.tsx). */
-	const outlineRowStyle = (group: string, i: number): CSSProperties | undefined => {
-		if (!outlineDrag || outlineDrag.group !== group) return undefined;
-		const slot = outlineDragRef.current?.slot ?? 40;
-		if (outlineDrag.from === i)
-			return { transform: `translateY(${outlineDrag.dy}px)`, position: 'relative', zIndex: 2 };
-		const sourceActId = group.startsWith('scenes:') ? group.slice('scenes:'.length) : null;
-		// Once the pointer has moved into a DIFFERENT act, the drop no
-		// longer lands among these siblings at all — stop previewing a
-		// within-list shift for them.
-		if (sourceActId && outlineDrag.hoverActId && outlineDrag.hoverActId !== sourceActId) {
-			return undefined;
-		}
-		const { from, over } = outlineDrag;
-		const shift = from < i && i <= over ? -1 : over <= i && i < from ? 1 : 0;
-		return shift !== 0 ? { transform: `translateY(${shift * slot}px)` } : undefined;
-	};
-	const endOutlineDrag = (
-		group: string,
-		commit: boolean,
-		onCommit: (from: number, over: number, hoverActId?: string) => void
-	) => {
-		outlineDragRef.current = null;
-		const drag = outlineDrag;
-		setOutlineDrag(null);
-		if (!commit || !drag || drag.group !== group) return;
-		// Nothing to do only when NEITHER changed — a scene can numerically
-		// land back at its own starting index while still having crossed
-		// into a different act along the way.
-		if (drag.from === drag.over && !drag.hoverActId) return;
-		onCommit(drag.from, drag.over, drag.hoverActId);
-	};
-	/** The 6-dot grab handle placed before an outline row (act or scene).
-	 *  `sceneActId` — the scene's OWN act id — is passed only for
-	 *  scene rows; its presence is what turns on cross-act drop
-	 *  detection (acts themselves never move between acts). */
-	const outlineGrip = (
-		group: string,
-		i: number,
-		length: number,
-		onCommit: (from: number, over: number, hoverActId?: string) => void,
-		sceneActId?: string
-	) => (
-		<span
-			className="loom-subloc-grip"
-			onPointerDown={(e) => {
-				e.preventDefault();
-				e.currentTarget.setPointerCapture(e.pointerId);
-				const rowEl = e.currentTarget.closest('[data-seq-row]');
-				const row = rowEl instanceof HTMLElement ? rowEl : null;
-				const rows = row?.parentElement
-					? [...row.parentElement.querySelectorAll(':scope > [data-seq-row]')]
-					: [];
-				const mids = rows.map((r) => {
-					const b = r.getBoundingClientRect();
-					return b.top + b.height / 2;
-				});
-				// Every act's own on-screen block, captured once up front
-				// (siblings only shift via CSS transform during a drag, never
-				// reflow, so this stays accurate for the whole gesture) — only
-				// scenes need this, acts can't move between acts.
-				const actRects = sceneActId
-					? [...(outlineRef.current?.querySelectorAll<HTMLElement>('[data-act-id]') ?? [])].map((el) => {
-							const b = el.getBoundingClientRect();
-							return { id: el.dataset.actId as string, top: b.top, bottom: b.bottom };
-						})
-					: undefined;
-				outlineDragRef.current = { startY: e.clientY, slot: (row?.offsetHeight ?? 40) + 8, mids, actRects };
-				setOutlineDrag({ group, from: i, over: i, dy: 0 });
-			}}
-			onPointerMove={(e) => {
-				const start = outlineDragRef.current;
-				if (!start) return;
-				const dy = e.clientY - start.startY;
-				const over = Math.max(0, Math.min(length - 1, start.mids.filter((m) => m < e.clientY).length));
-				// The act block whose top the pointer has most recently
-				// passed — blocks are captured top-to-bottom, so the LAST one
-				// still satisfying this is the one currently under the pointer.
-				let hoverActId: string | undefined;
-				if (start.actRects && start.actRects.length > 0) {
-					hoverActId = start.actRects[0].id;
-					for (const r of start.actRects) {
-						if (r.top <= e.clientY) hoverActId = r.id;
-					}
-				}
-				setOutlineDrag((cur) =>
-					cur &&
-					cur.group === group &&
-					(cur.over !== over || cur.dy !== dy || cur.hoverActId !== hoverActId)
-						? { ...cur, over, dy, hoverActId }
-						: cur
-				);
-			}}
-			onPointerUp={() => endOutlineDrag(group, true, onCommit)}
-			onPointerCancel={() => endOutlineDrag(group, false, onCommit)}
-		>
-			<Icon name="grip-vertical" />
-		</span>
-	);
-	/** One atomic rewrite of the whole document's act order — robust to
-	 *  any drag distance, mirroring `reorderScenesInSection` one level up. */
-	const commitTopLevelOrder = (from: number, over: number) => {
-		const next = [...topLevelRows];
-		const [moved] = next.splice(from, 1);
-		next.splice(over, 0, moved);
-		const reordered = reorderTopLevelEntries(
-			text,
-			next.map((row) => (row.kind === 'act' ? row.sec.loomId : row.id))
-		);
-		if (reordered !== null) write(reordered);
-	};
-	/** Same, scoped to one act's own scene list — unless the drop lands
-	 *  in a DIFFERENT act (`hoverActId`), in which case the scene
-	 *  moves there instead of being reordered in place, via the same
-	 *  `moveSceneToSection` the Scene page's own act picker uses. */
-	const commitSceneOrder =
-		(sec: (typeof actSections)[number], scenes: ParsedScene[]) =>
-		(from: number, over: number, hoverActId?: string) => {
-			if (hoverActId && hoverActId !== sec.loomId) {
-				const moved = scenes[from];
-				if (!moved || moved.loomId === null) return;
-				const reordered = moveSceneToSection(text, moved.loomId, hoverActId);
-				if (reordered !== null) write(reordered);
-				return;
-			}
-			const next = [...scenes];
-			const [moved] = next.splice(from, 1);
-			next.splice(over, 0, moved);
-			const ids = next.map((s) => s.loomId).filter((id): id is string => id !== null);
-			const reordered = reorderScenesInSection(text, sec.loomId, ids);
-			if (reordered !== null) write(reordered);
-		};
-
+	/** Cues as the names of the characters' notes; one no note has as it's written. */
+	const castNotes = plugin.indexer.byName('character', project.root);
+	const castNames = (cues: string[]) => [
+		...new Set(cues.map((cue) => castNotes.get(cue.trim().toLowerCase())?.name ?? cue)),
+	];
 	// --- Pagination ---------------------------------------------------------
 	// The PDF puts the title page first, so the preview must too — otherwise
 	// every page number in the app is one off from the exported file.
@@ -1023,6 +810,40 @@ function Script({ view }: { view: ScriptView }) {
 		}
 		return '—';
 	};
+	/** The acts and the page breaks between them, in the text's order. Only a
+	 *  break between two acts is one: any other is a part of its scene. */
+	const outlineRows = (): (OutlineAct | OutlineBreak)[] =>
+		[
+			...actSections.map((sec) => {
+				const scenes = actScenes(sec);
+				return {
+					line: sec.line,
+					id: sec.loomId,
+					title: sec.text.trim(),
+					note: actNoteByLoomId.get(sec.loomId),
+					pages: tn('view.script.sceneCount', scenes.length),
+					cast: castNames(scenes.flatMap((scene) => scene.characters)),
+					beats: scenes.flatMap((scene) =>
+						scene.loomId === null
+							? []
+							: {
+									id: scene.loomId,
+									title: scene.heading,
+									note: sceneNote(scene),
+									pages: t('view.entity.script.pageAbbrev', { range: scenePages(scene) }),
+									cast: castNames(scene.characters),
+								}
+					),
+				};
+			}),
+			...parsed.pageBreaks.flatMap(({ line, loomId }) =>
+				loomId === null
+					? []
+					: { line, id: loomId, pages: t('view.entity.script.pageAbbrev', { range: pageBreakPage(line) }) }
+			),
+		].sort((a, b) => a.line - b.line);
+	const moveScene = (id: string, act: string, before: string | null) =>
+		write(moveSceneToSection(text, id, act, before));
 
 	// --- Search -------------------------------------------------------------
 	const annotationSpans = findAnnotationSpans(text);
@@ -1076,14 +897,11 @@ function Script({ view }: { view: ScriptView }) {
 
 	const jumpToLine = (line: number) => scrollToPage(pageOfLine(line));
 
-	/** Jumps to the Title page — Pages preview renders it as its own page 1
-	 *  (when there's anything to show), so that's a plain page scroll there;
-	 *  Outline renders the real `<details>` above the tabs regardless of
-	 *  mode, so there it's opened (native `<details>` stays collapsed until
-	 *  told otherwise) and scrolled into view. */
+	/** Jumps to the title page: page 1 of the preview once anything is on it,
+	 *  otherwise its form above the tabs, opened. */
 	const jumpToTitlePage = () => {
-		if (mode === 'pages') {
-			if (titleFirst) scrollToPage(1);
+		if (mode === 'pages' && titleFirst) {
+			scrollToPage(1);
 			return;
 		}
 		const el = titleDetailsRef.current;
@@ -1283,7 +1101,7 @@ function Script({ view }: { view: ScriptView }) {
 	 * back to in place — so the loom ids are never stripped there. Stripping
 	 * belongs to export, which produces a copy.
 	 */
-	const actionMenu = (e: ReactMouseEvent) => {
+	const actionMenu = () => {
 		const stem = file.basename;
 		const menu = new Menu();
 		menu.addItem((i) =>
@@ -1325,7 +1143,7 @@ function Script({ view }: { view: ScriptView }) {
 		);
 		menu.addSeparator();
 		menu.addItem((i) => i.setTitle(t('view.script.importScriptAction')).setIcon('file-up').onClick(pickImport));
-		menu.showAtMouseEvent(e.nativeEvent);
+		return menu;
 	};
 
 	const titleField = (label: string, field: keyof TitlePage, placeholder = '') => (
@@ -1342,10 +1160,14 @@ function Script({ view }: { view: ScriptView }) {
 		</label>
 	);
 
-	const topSections = parsed.sections.filter((sec) => sec.level === 1);
-	// A fresh script — only its title page — walks the user through starting:
-	// fill the title page, then the Outline, then the first act.
-	const scriptEmpty = topSections.length === 0 && parsed.scenes.length === 0;
+	/** Nothing written yet but, maybe, the title page. */
+	const scriptEmpty = parsed.scenes.length === 0 && !parsed.sections.some((sec) => sec.level === 1);
+	/** Opens what was made, except for an act made on the idea board, which
+	 *  keeps the writer there. */
+	const create = (type: 'scene' | 'act') =>
+		new CreateEntityModal(plugin, type, project, {
+			onCreated: mode === 'ideas' ? () => {} : (file) => view.openEntity(file.path),
+		}).open();
 
 	// The tutorial lights the Outline with "+ New scene".
 	const tutBeat = tutorialStep === 'openBeat' && mode === 'outline';
@@ -1355,10 +1177,6 @@ function Script({ view }: { view: ScriptView }) {
 	// function bounded to just one scene's line range.
 	const navTree: NavNode = buildNavTree(parsed);
 
-	// Comments/Alternatives browser panels' own row data — shared with Book's
-	// identical panels (script-notes.ts's `unresolvedCommentRows`/
-	// `undecidedAltRows`, rendered here via `CommentsBrowserPanel`/
-	// `AlternativesBrowserPanel`, annotation-popover.tsx).
 	const unresolvedCommentRowsList = unresolvedCommentRows(text, scriptNotes.comments);
 	const undecidedAltRowsList = undecidedAltRows(text, scriptNotes.altText);
 
@@ -1369,7 +1187,7 @@ function Script({ view }: { view: ScriptView }) {
 	 *  uses); an alt-text span just highlights its icon — there's no popover
 	 *  for alt-text, only the right-click picker. */
 	const jumpToAnnotation = (span: AnnotationSpan) => {
-		openSidePanel(null);
+		setPanel(null);
 		setMode('pages');
 		scrollToPage(pageOfLine(lineAt(span.from)));
 		if (span.kind === 'comment') {
@@ -1384,99 +1202,49 @@ function Script({ view }: { view: ScriptView }) {
 		}
 	};
 
-	// Lives INSIDE the editor/pages box (its own left margin), the same
-	// `loom-script-nav-sticky-inset` placement the Scene/Act pages use —
-	// more natural than floating above the Script/Pages tabs, and it means
-	// one consistent spot for this toggle everywhere in the app rather than
-	// a page-level position unique to this one view.
-	const navPanel = (
-			<div ref={sidePanelRef} className="loom-script-nav-sticky loom-script-nav-sticky-inset">
-				<button
-					className="loom-script-nav-toggle"
-					aria-label={navOpen ? t('view.entity.script.hideNavigation') : t('view.entity.script.showNavigation')}
-					onClick={() => openSidePanel(navOpen ? null : 'nav')}
-				>
-					<Icon name={navOpen ? 'panel-left-close' : 'panel-left-open'} />
-				</button>
-				{navOpen ? (
-					<aside ref={navScrollRef} className="loom-script-nav">
-						<div className="loom-script-nav-head">
-							{t('view.entity.script.navigate')}
-							<button
-								className="loom-rel-filter"
-								aria-label={t('view.entity.script.hideNavigation')}
-								onClick={() => setNavOpen(false)}
-							>
-								<Icon name="chevron-left" />
-							</button>
-						</div>
-						{/* Always first, and always present — every script has one,
-						    unlike an act/scene it doesn't live at a line the Script
-						    editor can select, so it jumps through its own `<details>`
-						    ref (`jumpToTitlePage`) instead of `jumpToLine`. */}
-						<button
-							className="loom-script-nav-act"
-							onClick={() => {
-								jumpToTitlePage();
-								setNavOpen(false);
-							}}
-						>
-							{t('view.script.titlePage')}
-						</button>
-						{parsed.scenes.length === 0 ? (
-							<div className="loom-script-nav-empty">{t('view.script.noScenesYet')}</div>
-						) : null}
-						{renderNavTreeNode(navTree, 0, jumpToLine)}
-					</aside>
-				) : null}
-				{commentsPanelOpen ? (
-					<CommentsBrowserPanel
-						rows={unresolvedCommentRowsList}
-						onJump={jumpToAnnotation}
-						onClose={() => setCommentsPanelOpen(false)}
-					/>
-				) : null}
-				{altPanelOpen ? (
-					<AlternativesBrowserPanel
-						rows={undecidedAltRowsList}
-						onJump={jumpToAnnotation}
-						onClose={() => setAltPanelOpen(false)}
-					/>
-				) : null}
-			</div>
+	const sidePanel = (
+		<WriterPanel
+			open={panel}
+			onClose={() => setPanel(null)}
+			comments={unresolvedCommentRowsList}
+			alternatives={undecidedAltRowsList}
+			onJump={jumpToAnnotation}
+			scrollKey={file ? `loom-script-nav-scroll:${file.path}` : undefined}
+		>
+			{/* The title page has no line in the script to go to: it's a form of
+			    its own above the pages (`jumpToTitlePage`). */}
+			<PanelRow
+				level="act"
+				text={t('view.script.titlePage')}
+				onOpen={jumpToTitlePage}
+			/>
+			{parsed.scenes.length === 0 ? <div className="loom-none">{t('view.script.noScenesYet')}</div> : null}
+			{renderNavTreeNode(navTree, 0, jumpToLine)}
+		</WriterPanel>
 	);
 
 	return (
 		<ViewShell
 			view={view}
 			project={project}
-			title={`${project.name} — ${scriptLabel()}`}
+			title={scriptLabel()}
 			railActive="script"
 			tutorialPage="doc"
 			titleExtra={
 				<div className="loom-script-actions">
-					<span className="loom-writer-stat">
-						{tn('view.script.sceneCount', parsed.scenes.length)} · {tn('view.script.pageCountLabel', pageCount)}
-					</span>
-					<button className="loom-rel-filter" aria-label={t('view.script.scriptActionsAria')} onClick={actionMenu}>
-						<Icon name="menu" />
-					</button>
+					{scriptEmpty ? null : (
+						<span className="loom-writer-stat">
+							{tn('view.script.sceneCount', parsed.scenes.length)} · {tn('view.script.pageCountLabel', pageCount)}
+						</span>
+					)}
+					<MoreButton menu={actionMenu} />
 				</div>
 			}
 		>
-			<div className="loom-writer-layout">
-				<div className="loom-writer-main">
-					<details
-						className="loom-script-section"
-						ref={(el) => {
-							titleDetailsRef.current = el;
-							if (el && !titleInitRef.current) {
-								titleInitRef.current = true;
-								if (scriptEmpty) el.open = true;
-							}
-						}}
-					>
+			<div className="loom-writer-main">
+					<details className="loom-script-section" ref={titleDetailsRef}>
 						<summary>
+							<Caret open={false} />
 							{t('view.script.titlePage')}
 						</summary>
 						<div className="loom-field-group">
@@ -1496,8 +1264,11 @@ function Script({ view }: { view: ScriptView }) {
 					</details>
 
 					<div className="loom-writer-tabs" ref={tabsRef}>
-						{mode === 'pages' ? (
+						<WriterTabs value={mode} tabs={SCRIPT_TABS} onPick={clickTab} step={tutorialStep} />
+						{mode === 'pages' && !scriptEmpty ? (
 							<>
+								{/* Pages only: nothing else shows what they lead to. */}
+								<WriterPanelToggles open={panel} onToggle={setPanel} nav />
 								<SearchNav
 									placeholder={t('view.script.searchPlaceholder')}
 									query={query}
@@ -1513,64 +1284,30 @@ function Script({ view }: { view: ScriptView }) {
 									onPrev={() => gotoMatch(matchIndex - 1)}
 									onNext={() => gotoMatch(matchIndex + 1)}
 								/>
-								{/* Comments/Alternatives browser panels — standalone icon
-								    toggles opening the same overlaid side-panel slot the nav
-								    toggle uses; mutually exclusive via `openSidePanel`. Pages
-								    only: nothing else shows the annotations they lead to. */}
-								<AnnotationPanelToggles open={commentsPanelOpen ? 'comments' : altPanelOpen ? 'alt' : null} onToggle={openSidePanel} />
+								<MatchStat query={query} count={matches.length} index={matchIndex} />
 							</>
-						) : (
-							// The way back to the pages.
-							<button className="loom-writer-outline-btn" onClick={() => clickTab('pages')}>
-								{t('view.entity.script.preview')}
-							</button>
-						)}
-						{mode === 'pages' ? (
-							// After the icons, not before the search box — so the icons'
-							// position doesn't shift when this text appears/disappears/
-							// changes length.
-							<MatchStat query={query} count={matches.length} index={matchIndex} />
 						) : null}
 						<div className="loom-shell-spacer" />
-						{/* To the left of the page-swiper/creation-button group, which owns
-						    the far right. */}
-						<WriterTabs mode={mode} onPick={clickTab} step={tutorialStep} />
-						{mode === 'pages' ? (
-							// An empty script has no pages to step through.
-							scriptEmpty ? null : <PageNav current={currentPage} count={pageCount} onGo={scrollToPage} />
+						{scriptEmpty && mode !== 'ideas' ? null : mode === 'pages' ? (
+							<PageNav current={currentPage} count={pageCount} onGo={scrollToPage} />
 						) : (
 							// The same dialogs the entity list's "New scene"/"New act" open.
 							// A scene starts from a card on the idea board, and an act made
 							// there keeps the writer on it.
 							<>
 								{mode === 'outline' ? (
-									<button
-										className="loom-rel-add"
-										onClick={() => new CreateEntityModal(plugin, 'scene', project, {}).open()}
-										data-tutorial-target={tutBeat ? '' : undefined}
-									>
-										{t('view.entity.script.newSceneAction')}
-									</button>
+									<AddButton
+										label={newEntityTitle('scene')}
+										onClick={() => create('scene')}
+										lit={tutBeat}
+									/>
 								) : null}
-								<button
-									className="loom-rel-add"
-									onClick={() =>
-										new CreateEntityModal(plugin, 'act', project, mode === 'ideas' ? { onCreated: () => {} } : {}).open()
-									}
-								>
-									{t('project.newActStub')}
-								</button>
-								{/* Page breaks are an Outline-only concept — the Script/Pages
-								    editors already write a bare `===` by hand, and this
-								    button exists so a manually-placed one isn't the only way
-								    to get an act-boundary break onto the drag list. */}
+								<AddButton
+									label={newEntityTitle('act')}
+									onClick={() => create('act')}
+								/>
 								{mode === 'outline' ? (
-									<button
-										className="loom-rel-add"
-										onClick={() => write(appendPageBreak(text))}
-									>
-										{t('view.script.newPageBreakAction')}
-									</button>
+									<AddButton label={t('view.script.newPageBreakAction')} onClick={() => write(appendPageBreak(text))} />
 								) : null}
 							</>
 						)}
@@ -1581,243 +1318,42 @@ function Script({ view }: { view: ScriptView }) {
 						<IdeaBoard
 							view={view}
 							project={project}
-							acts={actSections.map((sec) => ({
-								id: sec.loomId,
-								title: sec.text.trim(),
-								note: actNoteByLoomId.get(sec.loomId),
-								beats: actScenes(sec).flatMap((scene) =>
-									scene.loomId === null
-										? []
-										: {
-												id: scene.loomId,
-												title: scene.heading,
-												note: sceneNote(scene),
-												pages: t('view.entity.script.pageAbbrev', { range: scenePages(scene) }),
-											}
-								),
-							}))}
+							acts={outlineRows().filter((row): row is OutlineAct => 'beats' in row)}
 							saved={scriptNotes.ideas}
-							onMoveBeat={(id, act, before) => {
-								const next = moveSceneToSection(text, id, act, before);
-								if (next !== null) write(next);
-							}}
+							onMoveBeat={moveScene}
 						/>
-					) : mode === 'outline' ? (
-						<div className="loom-writer-outline" ref={outlineRef} data-tutorial-target={tutBeat ? '' : undefined}>
-							{/* Column headings — same row shape as the act rows below
-							    (grip/caret placeholders reserve their gutters) so "Title"
-							    and "Scenes" land exactly over their real columns; the
-							    expand/collapse-all toggle takes the caret's own slot,
-							    extending that same "caret acts on this row" language to
-							    "this one acts on every row". Always shown (not just once
-							    there's an act) since the Title page row below needs it
-							    too. */}
-							<div className="loom-writer-outline-row loom-writer-outline-headrow">
-								<span className="loom-subloc-grip-static" aria-hidden="true" />
-								<button
-									className="loom-row-caret"
-									aria-label={allActsCollapsed ? t('view.list.expandAll') : t('view.list.collapseAll')}
-									onClick={() => setAllActsCollapsed(!allActsCollapsed)}
-								>
-									<Icon
-										name={allActsCollapsed ? 'list-chevrons-up-down' : 'list-chevrons-down-up'}
-									/>
-								</button>
-								<span className="loom-writer-row-num">#</span>
-								<span className="loom-script-scene-head">{t('project.createEntity.titleLabel')}</span>
-								<span className="loom-writer-outline-leader" aria-hidden="true" />
-								<span className="loom-writer-row-cast">{entityPlural('character')}</span>
-								<span className="loom-writer-row-count">{entityPlural('scene')}</span>
-							</div>
-							<div
-								className={
-									outlineDrag?.group === 'acts' ? 'loom-subloc-list loom-subloc-dragging' : 'loom-subloc-list'
-										}
-									>
-									{/* First row, always present — not an act or a page break
-									    (no `data-seq-row`, so the drag machinery never sees it),
-									    just a shortcut into the same `<details>` the Script/Pages
-									    tabs render above regardless of mode. */}
-									<div className="loom-writer-outline-row loom-writer-outline-titlepage">
-										<span className="loom-subloc-grip-static" aria-hidden="true" />
-										<span className="loom-row-caret" aria-hidden="true" />
-										<span className="loom-writer-row-num" aria-hidden="true" />
-										<button className="loom-subloc-link" onClick={jumpToTitlePage}>
-											{t('view.script.titlePage')}
-										</button>
-										<span className="loom-writer-outline-leader loom-writer-outline-leader-dashed" aria-hidden="true" />
-										<span className="loom-writer-row-count">
-											{titleFirst ? t('view.entity.script.pageAbbrev', { range: '1' }) : '—'}
-										</span>
-									</div>
-									{(() => {
-										let actIndex = 0;
-										return topLevelRows.map((row, i) => {
-										const grabbed = outlineDrag?.group === 'acts' && outlineDrag.from === i;
-										if (row.kind === 'page-break') {
-											return (
-												<div
-													key={row.id}
-													className={
-														grabbed
-															? 'loom-writer-outline-pagebreak loom-subloc-row-slide loom-subloc-row-dragging'
-															: 'loom-writer-outline-pagebreak loom-subloc-row-slide'
-													}
-													style={outlineRowStyle('acts', i)}
-													data-seq-row=""
-													// Right-click only — deleting a page break isn't
-													// destructive enough to warrant a confirm modal (it's
-													// one line, trivially retyped/re-added), so a plain
-													// context menu is enough.
-													onContextMenu={(e) => {
-														e.preventDefault();
-														const menu = new Menu();
-														menu.addItem((item) =>
-															item
-																.setTitle(t('project.common.delete'))
-																.setIcon('trash-2')
-																.setWarning(true)
-																.onClick(() => {
-																	const reordered = removePageBreak(text, row.id);
-																	if (reordered !== null) write(reordered);
-																})
-														);
-														menu.showAtMouseEvent(e.nativeEvent);
-													}}
-												>
-													<div className="loom-writer-outline-row">
-														{outlineGrip('acts', i, topLevelRows.length, commitTopLevelOrder)}
-														<span className="loom-row-caret" aria-hidden="true" />
-														<span className="loom-writer-row-num" aria-hidden="true" />
-														<span className="loom-writer-outline-pagebreak-label">
-															<Icon name="separator-horizontal" /> {t('view.script.pageBreakLabel')}
-														</span>
-														<span className="loom-writer-outline-leader loom-writer-outline-leader-dashed" aria-hidden="true" />
-														<span className="loom-writer-row-count">
-															{t('view.entity.script.pageAbbrev', { range: pageBreakPage(row.line) })}
-														</span>
-													</div>
-												</div>
-											);
-										}
-										const sec = row.sec;
-										actIndex += 1;
-										const actNum = actIndex;
-										const note = actNoteByLoomId.get(sec.loomId);
-										const scenes = actScenes(sec);
-										const collapsed = isActCollapsed(sec.loomId);
-										const sceneGroup = `scenes:${sec.loomId}`;
-										const dropTarget =
-											outlineDrag?.group.startsWith('scenes:') &&
-											outlineDrag.group !== sceneGroup &&
-											outlineDrag.hoverActId === sec.loomId;
-										return (
-											<div
-												key={sec.loomId}
-												className={[
-													dropTarget ? 'loom-writer-outline-act loom-writer-outline-drop-target' : 'loom-writer-outline-act',
-													grabbed ? 'loom-subloc-row-slide loom-subloc-row-dragging' : 'loom-subloc-row-slide',
-												]
-													.filter(Boolean)
-													.join(' ')}
-												style={outlineRowStyle('acts', i)}
-												data-seq-row=""
-												data-act-id={sec.loomId}
-											>
-												<div className="loom-writer-outline-row">
-													{outlineGrip('acts', i, topLevelRows.length, commitTopLevelOrder)}
-													{scenes.length > 0 ? (
-														<button
-															className="loom-row-caret"
-															aria-label={collapsed ? t('view.script.expandScenesAria') : t('view.script.collapseScenesAria')}
-															onClick={() => toggleActCollapsed(sec.loomId)}
-														>
-															<span className={collapsed ? 'loom-caret' : 'loom-caret loom-caret-open'}>▸</span>
-														</button>
-													) : (
-														<span className="loom-row-caret" aria-hidden="true" />
-													)}
-													<span className="loom-writer-row-num">{actNum}</span>
-													{note ? (
-														<button className="loom-subloc-link" onClick={() => view.openEntity(note.path)}>
-															{sec.text.trim()}
-														</button>
-													) : (
-														<span className="loom-script-scene-head">{sec.text.trim()}</span>
-													)}
-													{/* A dashed leader — flex-grow — fills whatever's left
-													    between the title and the count, adapting to title
-													    length automatically instead of leaving a ragged gap. */}
-													<span className="loom-writer-outline-leader loom-writer-outline-leader-dashed" aria-hidden="true" />
-													<CastCell names={[...new Set(scenes.flatMap((sc) => sc.characters))]} />
-													{/* Its own fixed-width column, not sized to its text, so
-													    the cell's left edge doesn't shift row to row. */}
-													<span className="loom-writer-row-count">
-														{tn('view.script.sceneCount', scenes.length)}
-													</span>
-												</div>
-												{!collapsed && scenes.length > 0 ? (
-													<div
-														className={
-															outlineDrag?.group === sceneGroup
-																? 'loom-subloc-list loom-subloc-dragging loom-writer-outline-children'
-																: 'loom-subloc-list loom-writer-outline-children'
-														}
-													>
-														{scenes.map((scene, si) => {
-															const sceneGrabbed = outlineDrag?.group === sceneGroup && outlineDrag.from === si;
-															const note2 = sceneNote(scene);
-															return (
-																<div
-																	key={scene.loomId ?? scene.line}
-																	className={
-																		sceneGrabbed
-																			? 'loom-writer-outline-row loom-subloc-row-slide loom-subloc-row-dragging'
-																			: 'loom-writer-outline-row loom-subloc-row-slide'
-																	}
-																	style={outlineRowStyle(sceneGroup, si)}
-																	data-seq-row=""
-																>
-																	{/* No caret placeholder here (unlike the act row) —
-																	    scenes never collapse, and keeping the grip close to
-																	    the title reads better than preserving strict column
-																	    alignment with the act row above. */}
-																	{outlineGrip(sceneGroup, si, scenes.length, commitSceneOrder(sec, scenes), sec.loomId)}
-																	<span className="loom-writer-row-num">{si + 1}</span>
-																	{note2 ? (
-																		<button
-																			className="loom-subloc-link"
-																			onClick={() => view.openEntity(note2.path)}
-																		>
-																			{scene.heading}
-																		</button>
-																	) : (
-																		<span className="loom-script-scene-head">{scene.heading}</span>
-																	)}
-																	<span className="loom-writer-outline-leader loom-writer-outline-leader-dashed" aria-hidden="true" />
-																	<CastCell names={scene.characters} />
-																	<span className="loom-writer-row-count">
-																		{t('view.entity.script.pageAbbrev', { range: scenePages(scene) })}
-																	</span>
-																</div>
-															);
-														})}
-													</div>
-												) : null}
-											</div>
-										);
-									});
-									})()}
-								</div>
-							</div>
 					) : scriptEmpty ? (
-						<div className="loom-writer-empty">{t('view.script.noActsYet')}</div>
+						<EmptyPage icon={SCRIPT_ICON} color={plugin.settings.groupColor} text={t('view.script.empty')}>
+							<button className="mod-cta" onClick={() => create('scene')}>
+								{newEntityTitle('scene')}
+							</button>
+							<AddButton icon="file-up" label={t('view.script.importScriptAction')} onClick={pickImport} />
+						</EmptyPage>
+					) : mode === 'outline' ? (
+						<Outline
+							view={view}
+							project={project}
+							rows={outlineRows()}
+							type="scene"
+							first={
+								<OutlineLine
+									caret={null}
+									name={t('view.script.titlePage')}
+									onOpen={jumpToTitlePage}
+									end={titleFirst ? t('view.entity.script.pageAbbrev', { range: '1' }) : '—'}
+								/>
+							}
+							lit={tutBeat}
+							onOrder={(ids) => write(reorderTopLevelEntries(text, ids))}
+							onMoveBeat={moveScene}
+							onRemoveBreak={(id) => write(removePageBreak(text, id))}
+						/>
 					) : (
 						// Every page in one scroller, like a PDF viewer: the page box
 						// navigates by scrolling to a page rather than swapping which
 						// one exists, so reading straight through still works.
 						<div className="loom-screenplay" ref={pagesRef}>
-							{navPanel}
+							{sidePanel}
 							{titleFirst ? (
 								// Mirrors the PDF's title page: title a third down,
 								// credits under it, contact and draft date lower-left.
@@ -1868,39 +1404,40 @@ function Script({ view }: { view: ScriptView }) {
 
 
 					{actless.length > 0 ? (
-						<div className="loom-field loom-field-sep">
-							<span className="loom-field-label">{t('view.script.scenesWithoutAct')}</span>
-							<div className="loom-tag-row">
-								{actless.map((s) => (
-									<span key={s.loomId ?? s.line} className="loom-chip">
-										{s.heading}
-									</span>
-								))}
+						<Field label={t('view.script.scenesWithoutAct')} count={actless.length} className="loom-writer-strip">
+							<div className="loom-chips">
+								{actless.map((s) => {
+									const note = sceneNote(s);
+									return (
+										<EntityChip
+											key={s.loomId ?? s.line}
+											plugin={plugin}
+											record={note ?? null}
+											label={s.heading}
+											onOpen={note ? () => view.openEntity(note.path) : undefined}
+										/>
+									);
+								})}
 							</div>
-							<span className="loom-field-hint">
-								{t('view.script.scenesWithoutActHintPre')}
-								<code>#</code>
-								{t('view.script.scenesWithoutActHintMid')}
-								<code># Act name</code>
-								{t('view.script.scenesWithoutActHintPost')}
+							<span className="loom-none">
+								{t('view.script.scenesWithoutActHint')}
 							</span>
-						</div>
+						</Field>
 					) : null}
-
 					{orphans.length > 0 ? (
-						<div className="loom-field loom-field-sep">
-							<span className="loom-field-label">{t('view.script.scenesNoLongerInScript')}</span>
-							<div className="loom-tag-row">
+						<Field
+							label={t('view.script.scenesNoLongerInScript')}
+							count={orphans.length}
+							className="loom-writer-strip"
+						>
+							<div className="loom-chips">
 								{orphans.map((o) => (
-									<button key={o.path} className="loom-chip" onClick={() => view.openEntity(o.path)}>
-										{o.name}
-									</button>
+									<EntityChip key={o.path} plugin={plugin} record={o} onOpen={() => view.openEntity(o.path)} />
 								))}
 							</div>
-							<span className="loom-field-hint">{t('view.script.scenesNoLongerHint')}</span>
-						</div>
+							<span className="loom-none">{t('view.script.scenesNoLongerHint')}</span>
+						</Field>
 					) : null}
-				</div>
 			</div>
 		</ViewShell>
 	);
@@ -1921,36 +1458,6 @@ export function highlight(html: string, query: string): string {
 		.split(/(<[^>]*>)/)
 		.map((part) => (part.startsWith('<') ? part : part.replace(re, (m) => `<mark>${m}</mark>`)))
 		.join('');
-}
-
-/**
- * The Outline's characters column: the cue names, one line, cut off with an
- * ellipsis, then the row's dashed leader again up to the page count — so the
- * dashes run from wherever the names end (straight through when there are
- * none). Only a cut-off list carries a tooltip, and it opens at once:
- * `aria-label` is set on pointer-over, before Obsidian's own body-level
- * tooltip handler reads it.
- */
-function CastCell({ names }: { names: string[] }) {
-	const text = names.join(', ');
-	return (
-		<span className={text === '' ? 'loom-writer-row-cast loom-writer-row-cast-empty' : 'loom-writer-row-cast'}>
-			{text !== '' ? (
-				<span
-					className="loom-writer-row-cast-text"
-					onPointerOver={(e) => {
-						const el = e.currentTarget;
-						if (el.scrollWidth > el.clientWidth) {
-							setTooltip(el, text, { delay: 1, classes: ['loom-solid-tooltip'] });
-						} else el.removeAttribute('aria-label');
-					}}
-				>
-					{text}
-				</span>
-			) : null}
-			<span className="loom-writer-outline-leader loom-writer-outline-leader-dashed" aria-hidden="true" />
-		</span>
-	);
 }
 
 /**
@@ -2058,6 +1565,15 @@ export function PagesPreviewBody({
 											: undefined
 									}
 								>
+									{onOpenScene && el.type === 'scene-heading' ? (
+										<button
+											className="clickable-icon loom-paper-btn loom-paper-open"
+											aria-label={t('view.script.openThisSceneAction')}
+											onClick={() => onOpenScene(el.line)}
+										>
+											<Icon name="square-pen" />
+										</button>
+									) : null}
 									{el.type === 'scene-heading' ? (
 										<p className="loom-sp-scene-heading">
 											<span dangerouslySetInnerHTML={{ __html: html }} />
@@ -2072,40 +1588,26 @@ export function PagesPreviewBody({
 												const entries = comments[s.id] ?? [];
 												const unresolved = isUnresolvedComment(s.kind, entries);
 												return (
-													<span
+													<button
 														key={s.id}
 														data-loom-annotation-id={s.id}
 														data-loom-annotation-kind={s.kind}
-														className={
-															highlightedAnnotationId === s.id
-																? 'loom-sp-annotation-icon loom-sp-annotation-icon-highlight'
-																: 'loom-sp-annotation-icon'
-														}
+														className={annotationButtonClass(highlightedAnnotationId === s.id)}
+														aria-label={annotationLabel(s.kind)}
 														onClick={(e) => {
-															// Keep the right-click from also bubbling to
-															// `.loom-sp-line-wrap`'s "Open this scene" menu —
-															// `preventDefault` only stops the native menu.
-															e.stopPropagation();
 															if (s.kind === 'comment') onOpenComment(s.id, e.currentTarget.getBoundingClientRect());
 															else onCycleAlt(s.id);
 														}}
 														onContextMenu={(e) => {
+															// Or the line's own "Open this scene" menu opens too.
 															e.stopPropagation();
 															if (s.kind !== 'alt') return;
 															e.preventDefault();
 															onOpenAltMenu(s.id);
 														}}
 													>
-														<Icon
-															name={
-																s.kind === 'comment'
-																	? unresolved
-																		? 'message-square-dot'
-																		: 'message-square'
-																	: 'arrow-right-left'
-															}
-														/>
-													</span>
+														<Icon name={annotationIcon(s.kind, unresolved)} />
+													</button>
 												);
 											})}
 										</span>
@@ -2243,22 +1745,15 @@ export function buildNavTree(parsed: ParsedScript, startLine = 0, endLine = Infi
  * and for how a bounded panel's absolute script line maps back to its own
  * excerpt's line numbering).
  */
-export function renderNavTreeItem(
-	item: NavItem,
-	depth: number,
-	jump: (line: number) => void
-): ReactElement {
+export function renderNavTreeItem(item: NavItem, depth: number, jump: (line: number) => void): ReactElement {
 	if (item.kind === 'section') return renderNavTreeNode(item.node, depth, jump);
 	if (item.kind === 'branchPoint') {
 		return (
 			<div key={`branch-${item.id}`}>
-				{/* Not clickable — a decision point has no line of its own to
-				    jump to, it's just the shared identifier its sibling
-				    branches were tagged with (`= branch: <id>`). */}
-				<span className="loom-script-nav-act loom-script-nav-sub loom-script-nav-branchpoint">
-					{item.id}
-				</span>
-				<div className="loom-script-nav-children">
+				{/* Not clickable: a decision point has no line of its own, it's the
+				    name its branches share (`= branch: <id>`). */}
+				<div className="loom-field-label loom-panel-point">{item.id}</div>
+				<div className="loom-panel-nest">
 					{item.items.map((child) => renderNavTreeItem(child, depth + 1, jump))}
 				</div>
 			</div>
@@ -2266,16 +1761,9 @@ export function renderNavTreeItem(
 	}
 	return (
 		<div key={item.scene.loomId ?? item.scene.line}>
-			<button
-				className="loom-script-nav-scene"
-				onClick={() => jump(item.scene.line)}
-				title={item.scene.heading}
-			>
-				<span className="loom-script-nav-num">{item.scene.index}</span>
-				<span className="loom-script-nav-text">{item.scene.heading}</span>
-			</button>
+			<PanelRow num={item.scene.index} text={item.scene.heading} onOpen={() => jump(item.scene.line)} />
 			{item.items.length > 0 ? (
-				<div className="loom-script-nav-children">
+				<div className="loom-panel-nest">
 					{item.items.map((child) => renderNavTreeItem(child, depth + 1, jump))}
 				</div>
 			) : null}
@@ -2287,27 +1775,17 @@ export function renderNavTreeItem(
  *  a top-level act (styled like today); 2+ is a nested `##`/`###`
  *  section, indented and lighter-weight so it reads as a sub-level. A
  *  branch-tagged section gets its own modifier class too. */
-export function renderNavTreeNode(
-	node: NavNode,
-	depth: number,
-	jump: (line: number) => void
-): ReactElement {
+export function renderNavTreeNode(node: NavNode, depth: number, jump: (line: number) => void): ReactElement {
 	return (
 		<div key={`${node.line}-${node.title}`}>
 			{node.title !== '' ? (
-				<button
-					className={
-						(depth > 1 ? 'loom-script-nav-act loom-script-nav-sub' : 'loom-script-nav-act') +
-						(node.branchGroup !== null ? ' loom-script-nav-branch' : '')
-					}
-					disabled={node.line < 0}
-					onClick={() => jump(node.line)}
-					title={node.title}
-				>
-					{node.title}
-				</button>
+				<PanelRow
+					level={node.branchGroup !== null ? 'branch' : depth > 1 ? 'part' : 'act'}
+					text={node.title}
+					onOpen={() => jump(node.line)}
+				/>
 			) : null}
-			<div className={depth > 0 ? 'loom-script-nav-children' : undefined}>
+			<div className={depth > 0 ? 'loom-panel-nest' : undefined}>
 				{node.items.map((item) => renderNavTreeItem(item, depth + 1, jump))}
 			</div>
 		</div>
@@ -2428,14 +1906,14 @@ export async function replaceAltContentInScript(
 	id: string,
 	text: string
 ): Promise<void> {
-	const changed = await mutateScriptBufferAndFlush(plugin, project, (raw) => {
+	await mutateScriptBufferAndFlush(plugin, project, (raw) => {
 		const span = findAnnotationSpans(raw).find((s) => s.kind === 'alt' && s.id === id);
-		if (!span) return null;
+		if (!span) {
+			console.error('Loom Loom: no text to put this wording in', id);
+			return null;
+		}
 		return raw.slice(0, span.contentFrom) + text + raw.slice(span.contentTo);
 	});
-	// Should always find a live span for an id the sidecar just cycled;
-	// `mutateScriptBuffer` no-ops silently otherwise, so say so.
-	if (!changed) console.error('Loom Loom: replaceAltContentInScript found no live span for', id);
 }
 
 /** An alt-text span's current text in the shared script buffer — what every
@@ -2498,6 +1976,35 @@ export async function deleteEntity(plugin: LoomLoomPlugin, project: ProjectDef, 
 			return deleteBookEntity(plugin, project, record);
 		default:
 			return deleteEntityNote(plugin, record);
+	}
+}
+
+/** Renames a note. An act's or a chapter's name is its heading in the script or
+ *  the book: it's written there, and the sync renames the note after it. False
+ *  when nothing was renamed. */
+export async function renameEntity(
+	plugin: LoomLoomPlugin,
+	project: ProjectDef,
+	record: EntityRecord,
+	rawName: string
+): Promise<boolean> {
+	const name = rawName.trim();
+	if (name === '' || name === record.name) return false;
+	switch (entityBacking(project, record)) {
+		case 'script':
+			// A scene is named by the parts of its heading, on its own page.
+			if (record.type !== 'act') return false;
+			await mutateScriptBufferAndFlush(plugin, project, (raw) => renameSectionTitle(raw, record.actId, name));
+			return true;
+		case 'book':
+			await editBookAndSync(plugin, project, (raw) =>
+				record.type === 'act'
+					? renameBookActTitle(raw, record.actId, name)
+					: renameBookChapterTitle(raw, record.chapterId, name)
+			);
+			return true;
+		default:
+			return renameEntityRecord(plugin, project, record, name);
 	}
 }
 

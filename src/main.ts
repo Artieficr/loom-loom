@@ -1,7 +1,8 @@
-import { ItemView, Notice, Plugin, TFile, TFolder, WorkspaceLeaf } from 'obsidian';
+import { ItemView, type Menu, Notice, Plugin, TFile, TFolder, WorkspaceLeaf } from 'obsidian';
 import {
 	BOOK_EXTENSION,
 	EntityOrigin,
+	type EntityRecord,
 	FM,
 	LOOM_EXTENSION,
 	SCRIPT_EXTENSION,
@@ -25,13 +26,13 @@ import {
 	ensureFolder,
 	followRenamesInLinks,
 } from './project';
-import { projectFolderPath } from './project-kind';
-import { sanitizeFileName } from './naming';
+import { ProjectForm, projectFolderPath } from './project-kind';
+import { projectPath, sanitizeFileName } from './naming';
 import { betweenLinkUpdates } from './fm';
 import { TUTORIALS_FOLDER, TutorialFinishModal, TutorialPickModal, startTutorial } from './tutorial-project';
-import type { TutorialKind } from './tutorial';
 import { HomeView } from './views/home-view';
 import { LoomFileReactView, LoomReactView } from './views/react-view';
+import { entityMenu } from './views/entity-menu';
 import { EntityListView } from './views/list-view';
 import { GraphView } from './views/graph-view';
 import { EntityView } from './views/entity-view';
@@ -79,7 +80,7 @@ export default class LoomLoomPlugin extends Plugin {
 
 	/** Opens a bundled tutorial project (tutorial-project.ts) — reached through
 	 *  the plugin so the setup dialog needn't import it. */
-	startTutorial(kind: TutorialKind, openAfter?: string): Promise<void> {
+	startTutorial(kind: ProjectForm, openAfter?: string): Promise<void> {
 		return startTutorial(this, kind, openAfter);
 	}
 
@@ -91,6 +92,13 @@ export default class LoomLoomPlugin extends Plugin {
 	/** Whether a note deleted outside Loom still waits on the user's choice in
 	 *  the outside-delete window — exposed here so views needn't import it. */
 	isDeletePending = isDeletePending;
+	/** The menu of a note's chip, wherever the chip is (`entityMenu`). Null for
+	 *  the Group, which has no note. The chips can't import it themselves: it
+	 *  imports them. */
+	noteMenu = (record: EntityRecord, here?: (menu: Menu) => void): Menu | null => {
+		const project = this.indexer.getProjectByRoot(record.project);
+		return project && this.indexer.get(record.path) ? entityMenu(this, project, record, here) : null;
+	};
 	/** See `holdsNoteRecreate` — read by the script/book syncs. */
 	holdsNoteRecreate = holdsNoteRecreate;
 	/** Hooks for every Loom tab (react-view.ts): the outside-delete window
@@ -391,6 +399,29 @@ export default class LoomLoomPlugin extends Plugin {
 				? batch.runAsyncLinkUpdate(() => run((file, path) => vault.rename(file, path)))
 				: run((file, path) => fileManager.renameFile(file, path)));
 		});
+	}
+
+	/** Renames a project: its .loom file, which what's named after the project
+	 *  follows (`followProjectRename`), then the folder it's in. */
+	async renameProject(project: ProjectDef, name: string): Promise<void> {
+		const { vault, fileManager } = this.app;
+		const file = vault.getFileByPath(project.loomPath);
+		if (!file || name === '' || name === project.name) return;
+		const folder = file.parent?.name === project.name ? file.parent : null;
+		const folderPath = folder ? project.root.slice(0, -project.name.length) + name : '';
+		const filePath = projectPath(project, `${name}.${LOOM_EXTENSION}`);
+		if (vault.getAbstractFileByPath(filePath) || (folder && vault.getAbstractFileByPath(folderPath))) {
+			new Notice(t('project.setup.projectExists'));
+			return;
+		}
+		try {
+			await fileManager.renameFile(file, filePath);
+			// Waits by itself until the links to the renamed files are updated.
+			if (folder) await fileManager.renameFile(folder, folderPath);
+		} catch (e) {
+			console.error('Loom Loom: could not rename project', project.name, e);
+			new Notice(t('view.projects.renameFailed'));
+		}
 	}
 
 	/** Every settings dict keyed by project root. */

@@ -1,4 +1,4 @@
-import { ENTITY_TYPES, EntityType } from './types';
+import { BOOK_ICON, ENTITY_TYPES, EntityType, SCRIPT_ICON } from './types';
 import { t } from './i18n';
 
 /**
@@ -43,25 +43,20 @@ export interface ProjectKindMeta {
 	label: string;
 	/** Lucide icon name. */
 	icon: string;
-	/** One-line explanation shown in the setup modal and settings. */
-	description: string;
 }
 
 export const PROJECT_KIND_META: Record<ProjectKind, ProjectKindMeta> = {
 	player: {
 		label: 'Player',
 		icon: 'dices',
-		description: 'Playing in a campaign: sessions you attended, tracked as they happen.',
 	},
 	gm: {
 		label: 'Game Master',
 		icon: 'drama',
-		description: 'Running a campaign: plan events ahead, then record what actually happened.',
 	},
 	writer: {
 		label: 'Writer',
 		icon: 'feather',
-		description: 'Writing a story or screenplay: acts and scenes, with a Fountain script.',
 	},
 };
 
@@ -72,14 +67,35 @@ export function projectFolderPath(loomRoot: string, kind: ProjectKind, name: str
 	return `${loomRoot}/${PROJECT_KIND_META[kind].label}/${name}`;
 }
 
-/** `PROJECT_KIND_META[kind].label`/`.description` are the English source
- *  strings — every DISPLAY read should go through these instead, mirroring
- *  `entityLabel`/`entityPlural` in `types.ts`. */
+/** `PROJECT_KIND_META[kind].label` is the English source string; every DISPLAY
+ *  read goes through this, mirroring `entityLabel`/`entityPlural` in `types.ts`. */
 export function projectKindLabel(kind: ProjectKind): string {
 	return t(`projectKind.${kind}.label`);
 }
-export function projectKindDescription(kind: ProjectKind): string {
-	return t(`projectKind.${kind}.description`);
+
+/** What a new project can be: a kind, with Writer's two ways of writing told
+ *  apart. Each has its own tutorial project. */
+export const PROJECT_FORMS = ['player', 'gm', 'writer-script', 'writer-prose'] as const;
+export type ProjectForm = (typeof PROJECT_FORMS)[number];
+
+export const PROJECT_FORM_META: Record<ProjectForm, { kind: ProjectKind; writerMode: WriterMode; icon: string }> = {
+	player: { kind: 'player', writerMode: DEFAULT_WRITER_MODE, icon: PROJECT_KIND_META.player.icon },
+	gm: { kind: 'gm', writerMode: DEFAULT_WRITER_MODE, icon: PROJECT_KIND_META.gm.icon },
+	'writer-script': { kind: 'writer', writerMode: 'script', icon: SCRIPT_ICON },
+	'writer-prose': { kind: 'writer', writerMode: 'prose', icon: BOOK_ICON },
+};
+
+export function projectForm(kind: ProjectKind, writerMode: WriterMode): ProjectForm {
+	return kind === 'writer' ? `writer-${writerMode}` : kind;
+}
+
+export function projectFormLabel(form: ProjectForm): string {
+	return t(`projectForm.${form}.label`);
+}
+
+/** Who it's for, in a line. */
+export function projectFormDescription(form: ProjectForm): string {
+	return t(`projectForm.${form}.description`);
 }
 
 /**

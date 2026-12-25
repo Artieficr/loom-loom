@@ -2,19 +2,19 @@
 	"command": {
 		"ribbonTooltip": "Open Loom Loom projects",
 		"openHome": "Open home",
-		"openLoom": "Open Loom",
-		"setupProject": "Set up project",
-		"applyManagedFileNames": "Apply managed file names",
-		"createEntity": "Create entity in current project",
-		"toggleQuickNotes": "Toggle Quick Notes panel",
-		"openProjects": "Open project manager",
-		"manageSnapshots": "Manage project snapshots",
+		"openLoom": "Open Loom (graph and timeline)",
+		"setupProject": "New project",
+		"applyManagedFileNames": "Tidy up file names",
+		"createEntity": "New note in this project",
+		"toggleQuickNotes": "Open or close Quick Notes",
+		"openProjects": "All projects",
+		"manageSnapshots": "Project snapshots",
 		"startTutorial": "Start tutorial"
 	},
 	"notice": {
-		"applyingManagedFileNames": "Loom Loom: applying managed file names…",
-		"noProjectYet": "No project yet — set one up first.",
-		"bulkRenameSkipped": "Loom Loom: {count} notes don't match the managed file names. This is unusual — if the vault is mid-sync, wait for it to finish. Run the \"Apply managed file names\" command to rename them.",
+		"applyingManagedFileNames": "Loom Loom: tidying up file names…",
+		"noProjectYet": "There's no project yet. Make one first.",
+		"bulkRenameSkipped": "Loom Loom: {count} notes aren't named the way Loom Loom names its files. If your vault is still syncing, wait for it to finish. If not, the command \"Tidy up file names\" renames them.",
 		"projectRenameKept": "These files kept their old names: {list}"
 	},
 	"project": {
@@ -27,20 +27,23 @@
 			"cancel": "Cancel"
 		},
 		"altText": {
-			"title": "Alternative text",
-			"newPlaceholder": "New alternative wording…",
-			"draft": "Draft",
-			"accept": "Accept",
-			"deleteAria": "Delete this alternative",
-			"deleteConfirmTitle": "Delete this alternative?"
+			"title": "Alternatives",
+			"deleteAria": "Delete this wording",
+			"deleteConfirmTitle": "Delete this wording?",
+			"desc": "Pick the wording to show. You can change any of them right here.",
+			"use": "Show this wording",
+			"wording": "Wording",
+			"add": "Add a wording",
+			"final": "This one is final",
+			"finalDesc": "Takes it off the list of undecided alternatives."
 		},
 		"addRelationship": {
-			"title": "Add relationship",
-			"identifier": "Identifier",
-			"identifierPlaceholder": "Related",
-			"target": "Target",
-			"targetPlaceholder": "Target note",
-			"pickTarget": "Pick a target note."
+			"title": "Add a connection",
+			"identifier": "How they're connected",
+			"identifierPlaceholder": "rival, sister, owes them money…",
+			"target": "Connect to",
+			"targetPlaceholder": "Search the project…",
+			"pickTarget": "Pick what to connect it to."
 		},
 		"addToHolders": {
 			"title": "Add \"{item}\" to {plural}",
@@ -62,38 +65,35 @@
 			"reward": "Reward",
 			"date": "Date",
 			"anchorDescRequired": "Which {anchor} this {type} belongs to.",
-			"anchorDescOptional": "When it happened; leave unspecified for a lore event with no session.",
+			"anchorDescOptional": "The session it happened in. Leave it empty for something from the past of your world.",
 			"pickAnchor": "Pick the {anchor}…",
-			"involvedEntities": "Involved entities",
+			"involvedEntities": "Who and what is in it",
 			"involvePlaceholder": "Involve…",
-			"filterByType": "Filter suggestions by entity type",
-			"allEntities": "All entities",
+			"filterByType": "Show only one type",
+			"allEntities": "Everything",
 			"noDescription": "(No notes)",
 			"descriptionExisting": "Notes (existing event)",
 			"sessionNoteLabel": "Session note",
-			"relationship": "Relationship",
-			"relationshipDesc": "How the new {type} relates to {target}.",
-			"identifierPlaceholder": "Identifier",
+			"relationship": "Connection",
+			"relationshipDesc": "How the new {type} is connected to {target}.",
 			"createButton": "Create",
 			"nameRequired": "Name is required.",
 			"dateRequired": "Date is required.",
 			"anchorRequiredNotice": "{anchor} is required.",
-			"createNoteFailed": "Could not create the note. See console for details.",
+			"createNoteFailed": "Could not create the note.",
 			"alreadyInSession": "\"{name}\" is already in this session.",
 			"addToSessionFailed": "Could not add it to the session.",
 			"newSceneTitle": "New scene",
 			"sceneHeadingLabel": "Scene heading",
 			"sublocationOptional": "Sublocation (optional)",
 			"timePlaceholder": "Time",
-			"actDesc": "Which {anchor} this scene belongs to.",
 			"appendToEndAct": {
-				"name": "Append to the end of the act",
-				"desc": "Turn off to choose where among the act's existing scenes this one lands."
+				"name": "Put it at the end of the act",
+				"desc": "Turn off to pick its place among the act's scenes."
 			},
-			"chapterActDesc": "Which {anchor} this chapter belongs to.",
 			"appendToEndActChapter": {
-				"name": "Append to the end of the act",
-				"desc": "Turn off to choose where among the act's existing chapters this one lands."
+				"name": "Put it at the end of the act",
+				"desc": "Turn off to pick its place among the act's chapters."
 			},
 			"locationRequired": "Location is required.",
 			"sceneWriteFailed": "Could not write the scene into the script.",
@@ -103,15 +103,15 @@
 			"titleLabel": "Title",
 			"displayTitle": {
 				"name": "Display title",
-				"desc": "How the title appears on the printed page — defaults to the title above when left blank."
+				"desc": "How the title reads on the printed page. Leave it empty to use the title above."
 			},
 			"appendToEndScript": {
-				"name": "Append to the end of the script",
-				"desc": "Turn off to choose where among the existing acts this one lands."
+				"name": "Put it at the end of the script",
+				"desc": "Turn off to pick its place among the acts."
 			},
 			"appendToEndBook": {
-				"name": "Append to the end of the book",
-				"desc": "Turn off to choose where among the existing acts this one lands."
+				"name": "Put it at the end of the book",
+				"desc": "Turn off to pick its place among the acts."
 			},
 			"titleRequired": "Title is required.",
 			"actWriteFailed": "Could not write the act into the script.",
@@ -131,46 +131,46 @@
 			"partOfRegion": "Part of region",
 			"decisionPoint": "Decision point",
 			"notSpecifiedParens": "(Not specified)",
-			"createNewAction": "+ Create new {label}…"
+			"createNewAction": "+ Create new {label}…",
+			"firstAct": "Act One",
+			"firstActDesc": "There are no acts yet. This one is made along with the {beat}."
 		},
 		"notes": "Notes",
 		"setup": {
-			"title": "Set up project",
-			"tutorial": "Tutorial",
-			"tutorialDesc": "Opens a ready-made tutorial project and guides you through it first. Your new project is created as usual and waits for you.",
-			"pillScript": "Fountain script",
-			"pillProse": "Prose",
+			"title": "New project",
+			"tutorial": "Start with the tutorial",
+			"tutorialDesc": "A small ready-made project shows you around first. Yours is created too, and waits for you.",
 			"projectName": "Project name",
 			"projectNamePlaceholder": "My Loom project",
-			"projectType": "Project type",
+			"projectType": "What is it?",
 			"holds": "Holds: {list}.",
-			"alreadyFreeTier": "This vault already has a free-tier project of this type: {kind}.",
-			"licenseUnlocks": "A license key unlocks unlimited projects of any type.",
+			"alreadyFreeTier": "This vault already has a free {kind} project.",
+			"licenseUnlocks": "With a license you can have as many projects as you like.",
 			"seeSettings": "See Settings → General → License",
 			"createProjectButton": "Create project",
 			"projectNameRequired": "Project name is required.",
 			"projectExists": "A project with that name already exists.",
-			"alreadyFreeTierNotice": "This vault already has a free-tier project of that type. See settings → license.",
+			"alreadyFreeTierNotice": "This vault already has a free project of this kind. A license lets you have more: Settings → General → License.",
 			"projectReady": "Project ready.",
-			"setupFailed": "Could not set up the project. See console for details.",
+			"setupFailed": "Could not make the project.",
 			"scriptLanguage": "Script language",
-			"scriptLanguageDesc": "Picks the scene-heading prefixes: INT./EXT. in English, ИНТ./НАТ. in Russian. Change it later from the project's right-click menu in the project manager."
+			"scriptLanguageDesc": "Sets how scene headings start: INT./EXT. in English, ИНТ./НАТ. in Russian. You can change it later from the project's menu."
 		},
 		"relationshipPrompt": {
-			"title": "Connect entities",
-			"desc": "How {from} relates to {to}.",
+			"title": "Connect them",
+			"desc": "How {from} is connected to {to}.",
 			"connectButton": "Connect"
 		},
 		"confirm": {
 			"continueDefault": "Continue"
 		},
 		"sessionConflict": {
-			"title": "Session mismatch",
-			"detail": "\"{dp}\" is linked to session {dpSession}, but \"{event}\" is linked to session {eventSession}. Which one should they share?",
+			"title": "Which session?",
+			"detail": "\"{dp}\" belongs to session {dpSession}, and \"{event}\" to session {eventSession}. Which one should both have?",
 			"useDpSession": "Use {label} (updates this event)",
 			"useEventSession": "Use {label} (updates the decision point and its other events)"
 		},
-		"pickEntityType": "Pick the entity type",
+		"pickEntityType": "What is it?",
 		"pickProject": "Pick a project"
 	},
 	"common": {
@@ -183,16 +183,35 @@
 		"noMatches": "No matches.",
 		"showInSystemExplorer": "Show in system explorer",
 		"remove": "Remove",
-		"noProjectFound": "No project found. Open a project home file (.loom) first.",
+		"noProjectFound": "No project found. Open a project first.",
 		"home": "Home",
 		"loomGraph": "Loom",
-		"openLabel": "Open {label}",
 		"quickNotes": "Quick Notes",
-		"linkSuggestAccept": "Insert {insert}"
+		"linkSuggestAccept": "Insert {insert}",
+		"tabs": {
+			"label": "View",
+			"write": "Write",
+			"pages": "Pages",
+			"outline": "Outline",
+			"ideas": "Ideas"
+		},
+		"moreActions": "More actions",
+		"hideNames": "Hide names",
+		"showNames": "Show names",
+		"close": "Close",
+		"clearSearch": "Clear search",
+		"dragToReorder": "Drag, or press the up and down arrows, to reorder",
+		"expand": "Expand",
+		"collapse": "Collapse"
 	},
 	"view": {
 		"home": {
-			"loadingProject": "Loading project…"
+			"loadingProject": "Loading project…",
+			"find": "Find anything…",
+			"loomHint": "Graph and timeline",
+			"recent": "Last worked on",
+			"start": "Where would you like to start?",
+			"allProjects": "All projects"
 		},
 		"quickNotes": {
 			"close": "Close Quick Notes",
@@ -200,8 +219,8 @@
 		},
 		"list": {
 			"addBeatTitle": "Add {article} {beat}",
-			"unspecifiedRegion": "Unspecified Region",
-			"unspecifiedDecisionPoint": "Unspecified Decision Point",
+			"unspecifiedRegion": "No region",
+			"unspecifiedDecisionPoint": "No decision point",
 			"noAct": "No act",
 			"deadChip": "Dead",
 			"addEvent": "Add event",
@@ -221,7 +240,7 @@
 			"renameTitle": "Rename \"{name}\"",
 			"copy": "Copy",
 			"addAlias": "Add alias",
-			"addAliasTitle": "Add alias — {name}",
+			"addAliasTitle": "Another name for \"{name}\"",
 			"aliasPlaceholder": "Alias",
 			"tagMenuItem": "Tag: {tag}",
 			"addFaction": "Add a faction",
@@ -234,8 +253,6 @@
 			"pickCharacter": "Pick the character…",
 			"addToCharacter": "Add to character",
 			"addToLocation": "Add to location",
-			"statusActive": "Status: active",
-			"statusOutcome": "Status: {outcome}",
 			"addQuestGiver": "Add a quest giver",
 			"addAnchorNote": "Add a {anchor} note",
 			"attends": "Attends: {name}",
@@ -249,8 +266,6 @@
 				"modified": "Sort: modified",
 				"date": "Sort: date"
 			},
-			"ascending": "Ascending — click to reverse",
-			"descending": "Descending — click to reverse",
 			"allTags": "All tags",
 			"allStatuses": "All statuses",
 			"active": "Active",
@@ -259,93 +274,90 @@
 			"hideFilters": "Hide filters",
 			"filterLabel": "Filter",
 			"involvedLabel": "Involved",
-			"addInvolvedPlaceholder": "Add an involved entity…",
-			"clearInvolvedFilter": "Clear involved filter",
-			"clearLocationFilter": "Clear location filter",
+			"addInvolvedPlaceholder": "Add who or what is in it…",
+			"clearInvolvedFilter": "Clear this filter",
+			"clearLocationFilter": "Clear this filter",
 			"filterByLocationPlaceholder": "Filter by location…",
 			"notInScript": "Not in the script",
 			"expandAll": "Expand all",
 			"collapseAll": "Collapse all",
-			"expandSublocations": "Expand sublocations",
-			"collapseSublocations": "Collapse sublocations",
-			"orphanChip": "Orphan",
-			"questGivers": "Quest givers:",
-			"questGiver": "Quest giver:",
-			"receivedOn": "Received on:",
-			"receivedIn": "Received in:",
-			"statusLabel": "Status:",
-			"completedOn": "Completed on:",
-			"completedIn": "Completed in:",
-			"tagsLabel": "Tags:",
-			"tagLabel": "Tag:",
-			"nothingHereYet": "Nothing here yet.",
-			"startHere": "Start here"
+			"questGivers": "Given by",
+			"openInNewTab": "Open in new tab",
+			"pickRegion": "Pick a region…",
+			"expandRow": "Show what's under it",
+			"collapseRow": "Hide what's under it",
+			"received": "Received",
+			"ended": "Ended",
+			"empty": {
+				"character": "Everyone who matters in your story: heroes, villains, the innkeeper who knows too much.",
+				"location": "The places of your world: a city, a tavern in it, the secret room under the tavern.",
+				"region": "Parts of your world that hold several places: a kingdom, a valley, a coast.",
+				"faction": "Groups of people who want something: a guild, a family, a cult.",
+				"item": "Things worth keeping track of: a cursed ring, a letter, the key to that one door.",
+				"quest": "What the characters set out to do. A quest remembers who gave it and how it ended.",
+				"event": "What happens in your story: a fight, a deal, a discovery. An event remembers who was there and where it was.",
+				"session": "Every time you sit down to play. A session holds who came and what happened.",
+				"act": "The big parts of your story. Each act holds its {beats}.",
+				"scene": "The scenes of your script, in order. You write each one on its own page.",
+				"chapter": "The chapters of your book, in order. You write each one on its own page.",
+				"decisionPoint": "Moments where the story can go more than one way. Each holds the events that could follow.",
+				"characterScript": "Whoever speaks in your script is added here by itself.",
+				"locationScript": "Places in your scene headings are added here by themselves."
+			},
+			"reverseOrder": "Reverse the order"
 		},
 		"entity": {
-			"tabFallback": "Entity",
+			"tabFallback": "Note",
 			"common": {
 				"saveFailed": "Could not save the change.",
 				"clearSession": "Clear session",
 				"openPage": "Open page",
-				"closeActions": "Close actions",
-				"showActions": "Show actions",
 				"orderSaveFailed": "Could not save the new order.",
-				"renameFailed": "Could not rename the entity.",
 				"removeTheGroup": "Remove the group",
-				"removeInvolvedEntity": "Remove involved entity",
-				"locationPlaceholder": "Location…",
+				"removeInvolvedEntity": "Remove",
 				"removeLocation": "Remove location",
-				"removePlace": "Remove place",
 				"addPlacePlaceholder": "Add a place…",
-				"deleteThisEntity": "Delete this entity",
-				"removeFromNote": "Remove from this note",
 				"back": "Back",
 				"titleLabel": "Title",
 				"nameLabel": "Name",
 				"characterNameLabel": "Name",
-				"aliases": "Aliases",
 				"removeAlias": "Remove alias",
 				"renameAliasTitle": "Rename alias \"{alias}\"",
-				"aliasTaken": "That name is already used by this entity.",
+				"aliasTaken": "It already has that name.",
 				"sessionNumber": "Session {n}",
 				"actNumber": "Act {n}",
 				"attendance": "Attendance",
-				"noPcCharacters": "No PC characters in this project yet.",
+				"noPcCharacters": "Who was at the table? Add the characters the players play, then tick who was there.",
 				"alive": "Alive",
-				"activeTooltip": "Inactive characters are not included when the Group is added (e.g. while away from the party)",
+				"activeTooltip": "Someone inactive, say away from the party for a while, isn't added along with the Group.",
 				"deathSession": "Death session",
 				"clearDeathSession": "Clear death session",
 				"anchorGraph": "{anchor} graph",
 				"tags": "Tags",
 				"anchorNotes": "{anchor} notes",
-				"notesPlaceholder": "Notes…"
+				"notesPlaceholder": "Notes…",
+				"addAliasPlaceholder": "Add alias…"
 			},
 			"notEntity": {
-				"loading": "Loading… If this note is not a Loom Loom entity (no `loomType` frontmatter), it has no entity page.",
-				"openAsMarkdown": "Open as markdown"
-			},
-			"connected": {
-				"overview": "Overview",
-				"editInPlace": "Edit in place",
-				"noContent": "No notes yet."
+				"loading": "Loading… If this isn't a Loom Loom note, it has no page here.",
+				"openAsMarkdown": "Open as a plain note"
 			},
 			"altText": {
 				"addWordingTitle": "Add an alternative wording"
 			},
 			"scene": {
 				"renameConfirmTitle": "Rename \"{name}\" to \"{newName}\"?",
-				"renameLocationDetail": "This location is renamed everywhere it's referenced, not just on this scene's heading.",
-				"renameSublocationDetail": "This sublocation is renamed everywhere it's referenced, not just on this scene's heading.",
-				"deleteSublocationTitle": "Delete \"{name}\" sublocation?",
-				"deleteSublocationDetail": "Clearing this field removes the sublocation's own note, not just this scene's heading. The note is moved to the trash.",
-				"headingLabel": "Scene heading",
+				"renameLocationDetail": "It gets the new name everywhere, not only in this scene's heading.",
+				"renameSublocationDetail": "It gets the new name everywhere, not only in this scene's heading.",
+				"deleteSublocationTitle": "Delete the sublocation \"{name}\"?",
+				"deleteSublocationDetail": "Emptying this field deletes the sublocation itself, not only its name in this heading. Its note goes to the trash.",
 				"moveToAnother": "Move to another {anchor}…",
-				"everySceneBelongsHint": "Every scene belongs to an act — that's where its writing lives in the script.",
-				"actHasNoScenesYet": "\"{name}\" has no scenes yet — this will be its first.",
-				"dragIntoPositionHint": "Drag this scene into position among \"{name}\"'s scenes, then confirm.",
+				"actHasNoScenesYet": "\"{name}\" has no scenes yet. This will be its first.",
+				"dragIntoPositionHint": "Drag this scene to its place in \"{name}\", then confirm.",
 				"moveTheScene": "Move the scene",
-				"entitiesInScene": "Entities in the scene",
-				"entitiesInChapter": "Entities in the chapter"
+				"entitiesInScene": "In this scene",
+				"entitiesInChapter": "In this chapter",
+				"prefixLabel": "INT. or EXT."
 			},
 			"location": {
 				"detachFailed": "Could not detach the sublocation.",
@@ -354,7 +366,6 @@
 				"turnIntoSublocationCta": "Turn into sublocation",
 				"pickParentPlaceholder": "Pick the parent location…",
 				"clearRegion": "Clear region",
-				"changeRegion": "Change region",
 				"sublocations": "Sublocations",
 				"detachSublocation": "Detach sublocation",
 				"scenesInSublocations": "Scenes in sublocations",
@@ -366,27 +377,29 @@
 				"pickDecisionPointPlaceholder": "Pick a decision point…",
 				"clearDecisionPoint": "Clear decision point",
 				"statusLabel": "Status",
-				"statusPlanned": "Planned",
-				"statusHappened": "Happened",
-				"statusLore": "Lore",
-				"statusLocked": "Locked",
 				"improvisedLabel": "Improvised",
-				"improvisedTooltip": "This event happened at the table without being planned ahead of time.\nOptional tracking.",
+				"improvisedTooltip": "It came up at the table, without being planned.",
 				"specialConditionsLabel": "Special conditions",
-				"addConditionAction": "+ Add a condition",
-				"addAlternativeSetAction": "+ Add an alternative set (OR)",
+				"addConditionAction": "Add a condition",
+				"addAlternativeSetAction": "Add another way (OR)",
 				"orDivider": "OR",
 				"removeCondition": "Remove this condition",
-				"conditionCharacterAlive": "Character is alive",
-				"conditionGroupCarriesItem": "Group carries an item",
-				"conditionEventHappened": "Event happened",
-				"conditionDecisionPointHappened": "Decision point happened",
 				"pickCharacterPlaceholder": "Pick a character…",
 				"pickItemPlaceholder": "Pick an item…",
 				"pickEventPlaceholder": "Pick an event…",
 				"pickDecisionPointConditionPlaceholder": "Pick a decision point…",
 				"lockedReasonCascade": "Another event in this decision point already happened",
-				"lockedReasonConditionPrefix": "Condition not met:"
+				"lockedReasonConditionPrefix": "Condition not met:",
+				"statusPlanned": "Planned",
+				"statusHappened": "Happened",
+				"statusLore": "Lore",
+				"statusLocked": "Locked",
+				"conditionCharacterAlive": "Character is alive",
+				"conditionGroupCarriesItem": "Group carries an item",
+				"conditionEventHappened": "Event happened",
+				"conditionDecisionPointHappened": "Decision point happened",
+				"decisionPointInfo": "A moment where the story can go one of several ways. Once one of its events happens, the others are locked.",
+				"specialConditionsInfo": "What has to be true for this event to happen. Until it is, the event is locked."
 			},
 			"decisionPoint": {
 				"sessionLabel": "Session",
@@ -400,17 +413,24 @@
 				"newOnBottom": "New on bottom",
 				"addFailed": "Could not add the event.",
 				"removeFromSessionTitle": "Remove this note from the session?",
-				"removeFromSessionDetail": "It will clear the current session date in the note and it won't be displayed here anymore.",
+				"removeFromSessionDetail": "What you wrote stays, but it no longer belongs to this session.",
 				"removeFromNoteTitle": "Remove from this note?",
-				"removeFromNoteDetail": "If you remove {name} from {owner}, this event won't be displayed here anymore.",
+				"removeFromNoteDetail": "Without {name}, \"{owner}\" won't show up on this page any more.",
 				"removeFromInvolvedTitle": "Remove from involved?",
 				"removeFromLocationTitle": "Remove from this location?",
-				"noSession": "No session"
+				"noSession": "No session",
+				"involved": "Involved",
+				"where": "Where",
+				"none": "Nothing happened here yet.",
+				"noneInSession": "Nothing written down yet. Add an event for anything worth remembering: a fight, a bargain, a door left open.",
+				"noNotes": "No session tells of this yet.",
+				"namePlaceholder": "What happened? Give it a name…",
+				"textPlaceholder": "How it went…",
+				"removeFromSession": "Remove from this session"
 			},
 			"items": {
 				"copyCreateFailed": "Could not create the item copy.",
-				"replaceWithCopy": "Replace with a character specific copy of this item",
-				"deleteThisItem": "Delete this item",
+				"replaceWithCopy": "Give them their own copy",
 				"removeFromPage": "Remove from this page",
 				"addItemPlaceholder": "Add an item…",
 				"itemsInSublocations": "Items in sublocations",
@@ -418,15 +438,21 @@
 				"addToCharacterPlaceholder": "Add to character…",
 				"removeFromCharacter": "Remove from this character",
 				"addToLocationPlaceholder": "Add to location…",
-				"removeFromLocation": "Remove from this location"
+				"removeFromLocation": "Remove from this location",
+				"copyOf": "A copy of",
+				"madeFor": "Made for",
+				"carriedBy": "Carried by",
+				"foundIn": "Found in",
+				"ownCopy": "Someone's own version",
+				"ownCopyInfo": "A copy of this item for one character, with Notes of its own. Everyone else keeps the plain one.",
+				"ownCopyPlaceholder": "Make a copy for…"
 			},
 			"quests": {
 				"resolvedThis": "Resolved this {page}",
 				"resolvedPreviously": "Resolved previously",
 				"countOfTotal": "{count} of {total}",
 				"thisPage": "This {page}",
-				"outcomeLabel": "Outcome:",
-				"rewardLabel": "Reward:",
+				"rewardLabel": "Reward",
 				"questGiversLabel": "Quest givers",
 				"removeQuestGiver": "Remove quest giver",
 				"receivedIn": "Received in {anchor}",
@@ -437,86 +463,92 @@
 				"removeObjective": "Remove objective",
 				"objectives": "Objectives",
 				"addObjective": "Add objective",
-				"resolvedHeading": "Resolved"
+				"resolvedHeading": "Resolved",
+				"none": "No quests yet.",
+				"rewardPlaceholder": "What's promised for it…",
+				"objectivePlaceholder": "What has to be done…",
+				"noObjectives": "No objectives yet."
 			},
 			"faction": {
 				"members": "Members",
 				"removeMember": "Remove member",
-				"cancelAddingFaction": "Cancel adding faction",
 				"clearLocation": "Clear location",
 				"removeMembership": "Remove membership",
 				"removeMembershipTitle": "Remove membership?",
-				"removeMembershipDetail": "Removes {name} from {faction}'s members — on both pages."
+				"removeMembershipDetail": "{name} is no longer a member of {faction}, on both pages.",
+				"role": "Role",
+				"noMembers": "No members yet."
 			},
 			"script": {
 				"pageAbbrev": "p. {range}",
 				"branchCount_one": "{count} branch",
 				"branchCount_other": "{count} branches",
-				"hideNavigation": "Hide navigation",
-				"showNavigation": "Show navigation",
-				"navigate": "Navigate",
 				"unresolvedComments": "Unresolved comments",
-				"hideComments": "Hide comments",
 				"noUnresolvedComments": "No unresolved comments.",
 				"emptyReply": "(empty)",
-				"unfinalizedAlternatives": "Unfinalized alternatives",
-				"hideAlternatives": "Hide alternatives",
-				"everyAlternativeAccepted": "Every alternative has been accepted.",
-				"editorLabel": "Editor",
-				"pagesPreview": "Pages preview",
-				"focusToolbar": "Scroll the toolbar into view",
-				"browseComments": "Browse comments",
-				"browseAlternatives": "Browse undecided alternatives",
-				"outline": "Outline",
-				"preview": "Preview",
+				"everyAlternativeAccepted": "Nothing left to decide.",
 				"searchThisAct": "Search this act…",
 				"searchThisScene": "Search this scene…",
-				"clearSearch": "Clear search",
 				"previousMatch": "Previous match",
 				"nextMatch": "Next match",
 				"noMatches": "No matches",
 				"matchCount": "{current} of {total}",
-				"newSceneAction": "+ New scene",
 				"noScenesInAct": "No scenes in this act yet.",
 				"noChaptersInAct": "No chapters in this act yet.",
-				"newChapterAction": "+ New chapter",
 				"actNotInScript": "This act isn't in the script yet.",
-				"noBranchStructure": "No branch structure in this scene yet — right-click a blank line in the script and choose \"Create new branch\" to start one.",
-				"sceneNotInScript": "This scene isn't in the script yet."
+				"sceneNotInScript": "This scene isn't in the script yet.",
+				"searchThisChapter": "Search this chapter…",
+				"chapterNotInBook": "This chapter isn't in the book yet.",
+				"contents": "Contents",
+				"undecidedAlternatives": "Undecided alternatives",
+				"writeScene": "Write what happens in this scene. When someone speaks, put their name in CAPITALS on a line of its own and what they say on the next one.",
+				"writeChapter": "Write the chapter here. Type [[ to link a character or a place."
 			},
 			"relationships": {
-				"targetPlaceholderTyped": "{label} note",
-				"removeRelationship": "Remove relationship",
-				"removeConfirmTitle": "Remove relationship?",
-				"removeConfirmDetail": "Removes \"{type}\" → {target}.",
-				"relatedFallback": "related",
-				"sectionLabel": "Relationships"
+				"removeRelationship": "Remove connection",
+				"removeConfirmTitle": "Remove this connection?",
+				"removeConfirmDetail": "Removes \"{type}\" → {target}."
 			},
 			"sessionNotes": {
 				"pickSession": "Pick a session…",
 				"involvePlaceholder": "Involve…",
-				"createNewEntityAction": "+ Create new entity",
-				"createNewLocationAction": "+ Create new location",
+				"createNewEntityAction": "+ Something new",
 				"deleteNote": "Delete session note",
 				"deleteConfirmTitle": "Delete this session note?",
 				"deleteConfirmDetail": "The note text will be lost."
+			},
+			"connections": {
+				"title": "Connections",
+				"add": "Add a connection…",
+				"addTyped": "Search {type}…",
+				"none": "Nothing yet. Say how this page is connected to any other: a rival, a debt, a secret tunnel.",
+				"setThere": "{how}, set on that page",
+				"showNotes": "Show its notes here",
+				"attended": "was there",
+				"member": "member",
+				"involved": "involved",
+				"outer": "this place is inside it",
+				"inner": "inside this place",
+				"where": "where it happens",
+				"here": "happens here"
 			}
 		},
 		"group": {
-			"alive": "Alive",
 			"inactive": "Inactive",
 			"dead": "Dead",
-			"noActivePcs": "No active player characters (tag a character PC).",
 			"searchPlaceholder": "Search events and notes…",
 			"filterEventsAria": "Filter the events",
 			"playerCharacters": "Player characters",
-			"anyEntity": "Any entity",
-			"filterByEntityPlaceholder": "Filter by entity…",
+			"anyEntity": "Anyone or anything else",
+			"filterByEntityPlaceholder": "Add a name…",
 			"removeFromFilter": "Remove from the filter",
 			"sessionMonths": "Session months",
 			"previousYear": "Previous year",
 			"nextYear": "Next year",
-			"resetFilters": "Reset filters"
+			"resetFilters": "Reset filters",
+			"membersInfo": "Your party: the characters the players play. Adding the Group to an event adds everyone here, except those marked inactive or dead.",
+			"addPlaceholder": "Add a character…",
+			"noEvents": "Every event your party takes part in shows up here."
 		},
 		"graph": {
 			"couldNotRemoveConnection": "Could not remove the connection.",
@@ -531,52 +563,56 @@
 			"markAsAttending": "Mark as attending",
 			"addSessionNote": "Add session note",
 			"makeSublocationOf": "Make sublocation of {name}",
-			"removeRelationshipEllipsis": "Remove relationship…",
-			"removeRelationshipTitle": "Remove relationship",
-			"removeRelationshipConfirm": "Remove the relationship {declarer} declares to {other}?",
-			"addRelationshipEllipsis": "Add relationship…",
-			"collapseTimeline": "Collapse timeline",
-			"openTimeline": "Open timeline",
-			"saveViewTitle": "Save current graph as a view",
+			"removeRelationshipEllipsis": "Remove connection…",
+			"removeRelationshipTitle": "Remove connection",
+			"removeRelationshipConfirm": "Remove the connection from {declarer} to {other}?",
+			"addRelationshipEllipsis": "Add connection…",
+			"saveViewTitle": "Save what the graph shows now",
 			"viewNamePlaceholder": "View name",
 			"renameViewTitle": "Rename view",
 			"deleteViewTitle": "Delete view",
 			"deleteViewConfirm": "Delete the saved view \"{name}\"?",
-			"searchPlaceholder": "Search nodes…",
-			"clearSearch": "Clear search",
+			"searchPlaceholder": "Search the graph…",
 			"fitAllSearchResults": "Fit all search results",
 			"previousSearchResult": "Previous search result",
 			"nextSearchResult": "Next search result",
-			"savedViews": "Saved views",
-			"applyThisView": "Apply this view",
+			"savedViews": "Saved views: filters and focus you can come back to",
 			"updateViewToCurrent": "Update view to current graph",
-			"updateToCurrent": "Update to current",
-			"filterGraph": "Filter graph",
+			"filterGraph": "Choose what the graph shows",
 			"dimmed": "Dimmed",
 			"hidden": "Hidden",
-			"focusOnEntities": "Focus on entities",
-			"addAnEntityPlaceholder": "Add an entity…",
+			"focusOnEntities": "Only what's connected to",
+			"addAnEntityPlaceholder": "Add a name…",
 			"removeFromFocus": "Remove from focus",
-			"render": "Render",
+			"render": "How to show them",
 			"inPlace": "In place",
-			"separate": "Separate",
-			"clearFocus": "Clear focus",
-			"clearPinnedNodes_one": "Clear {count} pinned node",
-			"clearPinnedNodes_other": "Clear {count} pinned nodes",
-			"stopAnimation": "Stop time-lapse animation",
-			"startAnimation": "Start time-lapse animation",
-			"fitView": "Fit view",
+			"separate": "On their own",
+			"clearPinnedNodes_one": "Unpin {count} note",
+			"clearPinnedNodes_other": "Unpin all {count} notes",
+			"stopAnimation": "Stop the replay",
+			"startAnimation": "Replay how the world grew",
+			"fitView": "Fit everything on screen",
 			"noSavedViewsYet": "No saved views yet",
 			"saveCurrentAsViewAction": "Save current view",
-			"noEntitiesYet": "No entities yet. Right-click to create one or pick it here:",
 			"dragToResize": "Drag to resize",
 			"zoomTimeline": "Zoom timeline",
-			"noConfirmModeEnabled": "No confirmation mode is enabled",
-			"noConfirmModeDisabled": "No confirmation mode is disabled",
-			"noConfirmModeDesc": "Make adjustments in the timeline without a confirmation prompt.",
 			"closePanel": "Close panel",
 			"noConnections": "No connections.",
-			"newConnectedType": "New connected {label}"
+			"newConnectedType": "New connected {label}",
+			"show": "Show",
+			"restIs": "Everything else is",
+			"viewsName": "Views",
+			"replayName": "Replay",
+			"fitName": "Fit",
+			"unpinName": "Unpin",
+			"timelineName": "Timeline",
+			"askBeforeMoving": "Ask before moving",
+			"newName": "New",
+			"newHint": "Create anything here",
+			"pinNode": "Pin in place",
+			"unpinNode": "Unpin",
+			"empty": "Everything you write down shows up here, with a thread between the things that belong together.",
+			"newFirst": "Make the first one…"
 		},
 		"map": {
 			"size": {
@@ -605,7 +641,7 @@
 				"openMap": "Open map",
 				"openSublocation": "Open sublocation",
 				"openItem": "Open item",
-				"turnIntoSubZone": "Turn into a sub-zone",
+				"turnIntoSubZone": "Turn into a zone of its own",
 				"changeIcon": "Change icon…",
 				"iconToDungeon": "Change icon to dungeon",
 				"iconToDoor": "Change icon to door"
@@ -613,7 +649,10 @@
 			"tool": {
 				"rectangle": "Rectangle",
 				"polygon": "Polygon",
-				"road": "Path"
+				"road": "Path",
+				"select": "Select",
+				"label": "Label",
+				"image": "Image"
 			},
 			"addLabel": "Add label",
 			"labelPromptTitle": "Map label",
@@ -638,7 +677,7 @@
 			"resetBackgroundColor": "Reset to the theme's color",
 			"backgroundImage": "Background image",
 			"importImage": "Import image…",
-			"nothingImportedYet": "Nothing imported yet",
+			"nothingImportedYet": "No images yet. Import one to draw over it.",
 			"searchImages": "Search {count} images…",
 			"searchPlaceholder": "Search…",
 			"elementsPanel": {
@@ -659,37 +698,36 @@
 				"label": "label"
 			},
 			"fitAllAria": "Fit everything in view",
-			"stopDrawing": "Stop drawing",
 			"selectCorners": "Select several corners",
 			"snapping": "Snap to borders and locations",
 			"deleteCorner": "Delete corner",
-			"showAsNodeAria": "Show as node in the zone",
+			"showAsNodeAria": "Show it as a marker in the zone",
 			"showDoorAria": "Show a door in the zone",
 			"columnLocation": "Location",
 			"columnMap": "Map",
 			"columnItem": "Item",
-			"columnNode": "Node",
+			"columnNode": "Marker",
 			"searchSublocations": "Search sublocations…",
 			"searchMapPages": "Search map pages",
 			"searchItems": "Search items",
-			"dragTitleNode": "Click to open · drag onto the map to place its node",
+			"dragTitleNode": "Click to open · drag onto the map to place its marker",
 			"dragTitleDoor": "Click to open · drag onto the map to place its door",
 			"iconPicker": {
 				"title": "Choose an icon",
-				"search": "Search — house, tavern, forge, gas station…",
+				"search": "Search: house, tavern, forge, gas station…",
 				"none": "No icon (a dot)",
 				"empty": "No icons match."
 			},
 			"zoneAria": {
-				"turnBackIntoNode": "Turn back into a node",
+				"turnBackIntoNode": "Turn back into a marker",
 				"locked": "Locked",
 				"moveZone": "Move zone",
-				"associateLocationPlaceholder": "Associate a location…",
+				"associateLocationPlaceholder": "Pick its location…",
 				"changeLocation": "Change location",
 				"sublocationsInZone": "Sublocations in this zone",
 				"doorsToOtherMaps": "Doors to other maps",
 				"itemsInZone": "Items in this zone",
-				"nodeSize": "Node size",
+				"nodeSize": "Marker size",
 				"style": "Style",
 				"color": "Color",
 				"opacity": "Opacity",
@@ -698,8 +736,8 @@
 				"resetWidth": "Reset width",
 				"unlockZone": "Unlock zone",
 				"lockZone": "Lock zone",
-				"useName": "Use a name instead of a location",
-				"useLocation": "Use a linked location instead of a name",
+				"useName": "Give it a name instead of a location",
+				"useLocation": "Pick a location instead of a name",
 				"namePlaceholder": "Name…",
 				"terrain": "Terrain",
 				"pathStyle": "Kind",
@@ -713,17 +751,26 @@
 			"deleteMapTitle": "Delete map?",
 			"deleteMapDetail": "\"{name}\" and all of its zones will be removed.",
 			"newMapInside": "New map inside",
-			"expand": "Expand",
-			"collapse": "Collapse",
 			"searchMapsPlaceholder": "Search maps…",
 			"noMaps": "No maps",
 			"drawerMode": {
-				"hover": "Opens on hover — switch to opening on click",
-				"click": "Opens on click — switch to opening on hover"
+				"hover": "Opens when you point at it. Click to open it only on a click",
+				"click": "Opens on a click. Click to open it when you point at it"
 			},
 			"unpinPanel": "Unpin panel",
 			"pinPanelOpen": "Pin panel open",
-			"rightClickHint": "Right-click for drawing tools or pick them here:"
+			"fitName": "Fit",
+			"tools": "Map tools",
+			"toolHint": {
+				"select": "Click something to select it, or drag empty space to move around",
+				"rect": "Drag on the map to draw a rectangle",
+				"draw": "Click to place each corner, then click the first one to finish",
+				"road": "Click where it starts and at every bend. Click a location or the last point again to finish",
+				"corners": "Drag a box around the corners you want to move together"
+			},
+			"undo": "Undo",
+			"redo": "Redo",
+			"emptyHint": "An empty map. Draw your first place with the tools below, or add an image to draw over."
 		},
 		"markdownField": {
 			"createEntityOption": "+ Create \"{name}\"…"
@@ -732,7 +779,6 @@
 			"titlePage": "Title page",
 			"loading": "Loading script…",
 			"noScenesYet": "No scenes yet.",
-			"scriptActionsAria": "Script actions",
 			"sceneCount_one": "{count} scene",
 			"sceneCount_other": "{count} scenes",
 			"pageCountLabel_one": "{count} page",
@@ -741,26 +787,17 @@
 			"previousPage": "Previous page",
 			"nextPage": "Next page",
 			"ofCount": "of {count}",
-			"newPageBreakAction": "+ New page breaker",
+			"newPageBreakAction": "New page break",
 			"pageBreakLabel": "Page break",
 			"openThisSceneAction": "Open this scene",
 			"openThisChapterAction": "Open this chapter",
-			"noActsYet": "No acts yet",
-			"expandScenesAria": "Expand scenes",
-			"collapseScenesAria": "Collapse scenes",
-			"expandChaptersAria": "Expand chapters",
-			"collapseChaptersAria": "Collapse chapters",
 			"scenesWithoutAct": "Scenes without an act",
-			"scenesWithoutActHintPre": "A scene belongs to the ",
-			"scenesWithoutActHintMid": " section it sits under — that is its act, and where its writing lives. Add a ",
-			"scenesWithoutActHintPost": " line above these.",
 			"scenesNoLongerInScript": "Scenes no longer in the script",
-			"scenesNoLongerHint": "Their headings are gone from the script. Nothing is deleted automatically — open one to keep or remove it.",
-			"noActsYetBook": "No acts yet — use the toolbar above to add one.",
+			"scenesNoLongerHint": "Nothing is deleted by itself. Open one to keep or delete it.",
 			"chaptersWithoutAct": "Chapters without an act",
-			"chaptersWithoutActHint": "A chapter belongs to the act it sits under in the Book. Move it there, or add an act first.",
+			"chaptersWithoutActHint": "Open one and pick its act on its page.",
 			"chaptersNoLongerInBook": "Acts and chapters no longer in the Book",
-			"chaptersNoLongerHint": "Their headings are gone from the Book. Nothing is deleted automatically — open one to keep or remove it.",
+			"chaptersNoLongerHint": "Nothing is deleted by itself. Open one to keep or delete it.",
 			"creditDefault": "Written by",
 			"titlePageField": {
 				"credit": "Credit",
@@ -774,29 +811,29 @@
 			"systemOpenFailed": "The system could not open that file.",
 			"exportedNotice": "Exported {name}.",
 			"exportedToPath": "Exported to {path}",
-			"exportWriteFailed": "Could not write the export. See console for details.",
+			"exportWriteFailed": "Could not write the export.",
 			"editWriteFailed": "Could not write to the script.",
 			"openInDefaultApp": "Open in the default app",
 			"exportAsPdf": "Export as PDF…",
 			"pdfLettersMissing": "This device can only print Latin letters in a PDF, so the others show as \"?\". Export from Obsidian on a computer to get them all.",
-			"exportAsFountain": "Export as .fountain (no Loom ids)…",
+			"exportAsFountain": "Export for other screenwriting apps (.fountain)…",
 			"importScriptAction": "Import a script…",
 			"replaceScriptTitle": "Replace the script?",
 			"replaceSummary": "\"{name}\" replaces the current script ({scenes} scenes, {pages} pages) with {newScenes} scenes.",
-			"replaceTextWarning": "The script text is overwritten and cannot be undone from here.",
-			"replaceEntitiesNote": "Your entities are NOT touched: characters and locations that already exist keep their pages, descriptions and relationships, and the imported script just references them. Anything new is created for you.",
+			"replaceTextWarning": "The text you have now is replaced, and that can't be undone here.",
+			"replaceEntitiesNote": "Characters, locations and everything else you have stay as they are. Whoever is new in the script is added for you.",
 			"newCharactersToCreate": "New characters to create: {list}.",
-			"scenesReattached_one": "{count} scene note re-attaches to the imported scenes.",
-			"scenesReattached_other": "{count} scene notes re-attach to the imported scenes.",
-			"noScenesReattached": "No existing scene notes could be re-attached.",
-			"actsReattached_one": "{count} act note re-attaches to the imported acts.",
-			"actsReattached_other": "{count} act notes re-attach to the imported acts.",
-			"noActsReattached": "No existing act notes could be re-attached.",
-			"orphanNote": "Anything left without a match stays as an orphan — nothing is deleted.",
+			"scenesReattached_one": "{count} scene keeps its page and notes.",
+			"scenesReattached_other": "{count} scenes keep their pages and notes.",
+			"noScenesReattached": "None of your scenes were found in the new script.",
+			"actsReattached_one": "{count} act keeps its page and notes.",
+			"actsReattached_other": "{count} acts keep their pages and notes.",
+			"noActsReattached": "None of your acts were found in the new script.",
+			"orphanNote": "Pages that aren't in the new script are kept and marked \"Not in the script\".",
 			"replaceScriptCta": "Replace script",
 			"importedNotice_one": "Imported {count} scene from \"{name}\".",
 			"importedNotice_other": "Imported {count} scenes from \"{name}\".",
-			"importFailed": "Could not import the script. See console for details.",
+			"importFailed": "Could not import the script.",
 			"contextMenu": {
 				"cut": "Cut",
 				"copy": "Copy",
@@ -813,15 +850,15 @@
 			},
 			"branch": {
 				"titlePlaceholder": "Branch title",
-				"identifierPlaceholder": "Identifier",
-				"subidentifierPlaceholder": "Subidentifier",
+				"identifierPlaceholder": "Choice",
+				"subidentifierPlaceholder": "Part",
 				"numberPlaceholder": "Number (auto)",
 				"createButton": "Create",
 				"addBranchAria": "Add a branch to this decision point",
 				"pasteRejected": "Can only paste a branch group onto an empty line.",
 				"deleteBranchAria": "Delete this branch",
 				"deleteBranchConfirmTitle": "Delete this branch?",
-				"deleteBranchConfirmDetail": "Its title, identifier, and body text are permanently removed from the script. This can't be undone.",
+				"deleteBranchConfirmDetail": "Its title and text are removed from the script for good.",
 				"deleteBranchConfirmButton": "Delete",
 				"discardDraftTitle": "Discard this branch?",
 				"discardDraftDetail": "What you've entered so far will be reset.",
@@ -836,38 +873,49 @@
 				"resolvedOnAria": "Resolved on {date}",
 				"resolvedAria": "Resolved",
 				"resolveThisAria": "Resolve this comment",
-				"optionsAria": "Comment options",
 				"leaveCommentPlaceholder": "Leave a comment…",
-				"addReply": "+ Add"
+				"addReply": "Add",
+				"open": "Open the comment"
 			},
 			"actCount_one": "{count} act",
 			"actCount_other": "{count} acts",
 			"chapterCount_one": "{count} chapter",
-			"chapterCount_other": "{count} chapters"
+			"chapterCount_other": "{count} chapters",
+			"pageNumber": "Page number",
+			"searchBookPlaceholder": "Search the book…",
+			"nextAlternative": "Next alternative (right-click for all of them)",
+			"removePageBreak": "Remove the page break",
+			"empty": "Your script comes together here, scene by scene. You write each scene on its own page.",
+			"emptyBook": "Your book comes together here, chapter by chapter. You write each chapter on its own page.",
+			"scenesWithoutActHint": "Open one and pick its act on its page."
 		},
 		"projects": {
 			"title": "Loom Loom",
 			"newProject": "New project",
-			"emptyCreate": "No projects in the vault yet. Create one:",
 			"delete": "Delete project",
 			"deleteTitle": "Delete project?",
-			"deleteDetail": "\"{name}\" and everything in its folder — notes, script or book, maps, snapshots — will be moved to the trash.",
+			"deleteDetail": "\"{name}\" and everything in its folder (notes, script or book, maps, snapshots) goes to the trash.",
 			"deleteFailed": "Could not delete the project.",
 			"snapshots": "Snapshots…",
 			"scriptLanguage": "Script language: {language}",
-			"tutorials": "Tutorials"
+			"tutorials": "Tutorials",
+			"renameDetail": "Its folder and files are renamed with it, and links between notes keep working.",
+			"renameFailed": "Could not rename the project.",
+			"noteCount_one": "{count} note",
+			"noteCount_other": "{count} notes",
+			"empty": "What would you like to start?"
 		},
 		"ideas": {
-			"title": "Ideas",
 			"unsorted": "Unsorted",
-			"addCard": "+ Add a card",
+			"addCard": "Add a card",
 			"turnIntoScene": "Turn into a scene",
-			"turnIntoChapter": "Turn into a chapter"
+			"turnIntoChapter": "Turn into a chapter",
+			"hint": "Write down anything that might end up in the story. Drag it into an act once it has one."
 		}
 	},
 	"timeline": {
 		"saveChangeFailed": "Could not save the change.",
-		"sessionLinkedInNote": "\"{name}\" is linked to its session inside note text — edit the note to detach it.",
+		"sessionLinkedInNote": "\"{name}\" has its session written in its text. Edit the text to move it.",
 		"noDate": "No date",
 		"noDateEmpty": "Every {beat} has its {anchor}",
 		"moveEventTitle": "Move this {beat}?",
@@ -875,7 +923,6 @@
 		"moveButton": "Move",
 		"moveToMenuItem": "Move to…",
 		"moveToPickerTitle": "Move {beat} to {anchor}…",
-		"newBeatInAnchor": "New {beat} in {anchor}",
 		"notPlaced": "Not placed",
 		"worldEmpty": "Every event has its place",
 		"earlier": "Earlier",
@@ -927,27 +974,27 @@
 		"character": {
 			"label": "Character",
 			"plural": "Characters",
-			"newTitle": "New Character"
+			"newTitle": "New character"
 		},
 		"location": {
 			"label": "Location",
 			"plural": "Locations",
-			"newTitle": "New Location"
+			"newTitle": "New location"
 		},
 		"region": {
 			"label": "Region",
 			"plural": "Regions",
-			"newTitle": "New Region"
+			"newTitle": "New region"
 		},
 		"faction": {
 			"label": "Faction",
 			"plural": "Factions",
-			"newTitle": "New Faction"
+			"newTitle": "New faction"
 		},
 		"item": {
 			"label": "Item",
 			"plural": "Items",
-			"newTitle": "New Item"
+			"newTitle": "New item"
 		},
 		"quest": {
 			"label": "Quest",
@@ -957,51 +1004,48 @@
 				"abandoned": "Abandoned",
 				"failed": "Failed"
 			},
-			"newTitle": "New Quest"
+			"newTitle": "New quest"
 		},
 		"event": {
 			"label": "Event",
 			"plural": "Events",
-			"newTitle": "New Event"
+			"newTitle": "New event"
 		},
 		"session": {
 			"label": "Session",
 			"plural": "Sessions",
-			"newTitle": "New Session"
+			"newTitle": "New session"
 		},
 		"scene": {
 			"label": "Scene",
 			"plural": "Scenes",
-			"newTitle": "New Scene"
+			"newTitle": "New scene"
 		},
 		"act": {
 			"label": "Act",
 			"plural": "Acts",
-			"newTitle": "New Act"
+			"newTitle": "New act"
 		},
 		"chapter": {
 			"label": "Chapter",
 			"plural": "Chapters",
-			"newTitle": "New Chapter"
+			"newTitle": "New chapter"
 		},
 		"decisionPoint": {
 			"label": "Decision Point",
 			"plural": "Decision Points",
-			"newTitle": "New Decision Point"
+			"newTitle": "New decision point"
 		}
 	},
 	"projectKind": {
 		"player": {
-			"label": "Player",
-			"description": "Playing in a campaign: sessions you attended, tracked as they happen."
+			"label": "Player"
 		},
 		"gm": {
-			"label": "Game Master",
-			"description": "Running a campaign: plan events ahead, then record what actually happened."
+			"label": "Game Master"
 		},
 		"writer": {
-			"label": "Writer",
-			"description": "Writing a story or screenplay: acts and scenes, with a Fountain script."
+			"label": "Writer"
 		}
 	},
 	"settings": {
@@ -1011,7 +1055,7 @@
 		"pages": {
 			"general": "General",
 			"projects": "Projects",
-			"entities": "Entities",
+			"entities": "Colors and sizes",
 			"graph": "Graph"
 		},
 		"common": {
@@ -1023,49 +1067,50 @@
 			"interfaceHeading": "Interface",
 			"textSize": {
 				"name": "Text size",
-				"desc": "Base text size of all plugin views.",
+				"desc": "How big the text is in Loom Loom.",
 				"compact": "Compact",
 				"normal": "Normal",
 				"large": "Large"
 			},
 			"projectsSidebarTab": {
-				"name": "Loom Loom sidebar tab",
-				"desc": "Show the project manager as a tab in the left sidebar, next to Files, Search and Bookmarks."
+				"name": "Projects in the sidebar",
+				"desc": "Keeps the list of your projects in the left sidebar, next to Files, Search and Bookmarks."
 			},
 			"followThemeTextColoring": {
-				"name": "Follow theme text coloring",
-				"desc": "Let text formatting and section headings in the Script and Prose editors pick up your Obsidian theme's colors.",
+				"name": "Use the theme's text colors",
+				"desc": "Headings, bold and italic text in scripts and books take the colors of your Obsidian theme.",
 				"exampleHeading": "H1 Heading",
 				"exampleBold": "Bold",
 				"exampleItalic": "Italic",
 				"exampleUnderline": "Underline"
 			},
 			"ambientLinkSuggestDismiss": {
-				"name": "Suggestion auto-dismiss",
-				"desc": "How long an unaccepted link suggestion stays visible before it disappears on its own.",
-				"persist": "Until dismissed",
+				"name": "Link suggestions",
+				"desc": "When you type a name Loom Loom knows, it offers to link it. This is how long the offer stays.",
+				"persist": "Until I close it",
 				"sec5": "5 seconds",
 				"sec10": "10 seconds",
 				"sec20": "20 seconds"
 			},
 			"language": {
 				"name": "Language",
-				"desc": "Change the display language.",
+				"desc": "The language Loom Loom is shown in.",
 				"auto": "Auto",
 				"relaunch": "Relaunch"
 			},
 			"restore": {
 				"name": "Restore general defaults",
-				"desc": "Reset all general settings on this tab to their defaults."
-			}
+				"desc": "Puts everything on this page back the way it came. Your license stays."
+			},
+			"pagesHeading": "Pages"
 		},
 		"license": {
 			"heading": "License",
 			"aliasKey": "license key",
 			"aliasActivate": "activate",
 			"freeLabel": "Free:",
-			"freeDesc": "one project of each kind (Player, Game Master, Writer) per vault, with every feature available — no trial, no feature gating on the free tier beyond that project-count cap.",
-			"purchaseDesc": "A one-time purchase unlocks unlimited projects of every kind, activatable on up to 3 devices.",
+			"freeDesc": "one project of each kind (Player, Game Master, Writer) in a vault, with every feature, for as long as you like.",
+			"purchaseDesc": "Pay once and have as many projects as you like, on up to 3 devices.",
 			"getLicense": "Get your license",
 			"keyLabel": "License key",
 			"keyPlaceholder": "Paste your license key",
@@ -1080,36 +1125,36 @@
 			"deactivateFailed": "Could not deactivate this device.",
 			"unreachable": "Can't reach the server.",
 			"invalid": "This license is no longer valid.",
-			"noActivationId": "Activated, but the response had no recognizable activation id.",
-			"requestFailed": "Request failed (HTTP {status}).",
-			"currentTier": "Current tier:",
-			"tierPaid": "Paid — unlimited projects.",
-			"tierFree": "Free — one project of each kind.",
+			"noActivationId": "The license server's answer couldn't be read. Try again in a moment.",
+			"requestFailed": "The license server answered with an error ({status}).",
+			"currentTier": "You have:",
+			"tierPaid": "a license, for as many projects as you like.",
+			"tierFree": "the free version, for one project of each kind.",
 			"projectsLabel": "Projects:"
 		},
 		"projects": {
 			"root": {
 				"name": "Loom Loom folder",
-				"desc": "The vault folder every project lives in, sorted into one subfolder per project type. Changing it moves all projects there.",
+				"desc": "The folder your projects are kept in, sorted by kind. Changing it moves them all there.",
 				"apply": "Move projects",
 				"invalid": "Pick a folder inside the vault.",
 				"confirmTitle": "Move projects?",
 				"confirmBody_one": "Move {count} project into {root}? Links between notes stay intact.",
 				"confirmBody_other": "Move {count} projects into {root}? Links between notes stay intact.",
 				"moved": "Projects moved to {root}.",
-				"skipped": "Not moved (a folder with that name already exists there, or the project sits at the vault root): {list}"
+				"skipped": "Not moved, because a folder with that name is already there or the project is the whole vault: {list}"
 			},
 			"snapshots": {
 				"heading": "Snapshots",
 				"enabled": {
 					"name": "Save project snapshots",
-					"desc": "Regularly saves a copy of each project's text files in a hidden .snapshots folder inside the project. A snapshot is only saved when something changed. To restore or delete snapshots, right-click a project in the project manager."
+					"desc": "Every so often, Loom Loom keeps a copy of a project's text files in a hidden folder inside it, if anything changed. To go back to one, pick Snapshots in the project's ⋯ menu."
 				},
-				"disabledWarning_one": "Snapshots are off, but 1 project still holds saved snapshots. They stay until you delete them from the project manager.",
-				"disabledWarning_other": "Snapshots are off, but {count} projects still hold saved snapshots. They stay until you delete them from the project manager.",
+				"disabledWarning_one": "Snapshots are off, but 1 project still has some. They stay until you delete them: pick Snapshots in the project's ⋯ menu.",
+				"disabledWarning_other": "Snapshots are off, but {count} projects still have some. They stay until you delete them: pick Snapshots in a project's ⋯ menu.",
 				"interval": {
-					"name": "Snapshot interval",
-					"desc": "How often a project is checked for changes."
+					"name": "Take a snapshot every",
+					"desc": "Only if something changed since the last one."
 				},
 				"keepRecent": {
 					"name": "Recent snapshots to keep",
@@ -1130,32 +1175,32 @@
 				"days_other": "{count} days"
 			},
 			"restore": {
-				"name": "Restore projects defaults",
-				"desc": "Resets the snapshot settings. The Loom Loom folder is not changed."
+				"name": "Restore snapshot defaults",
+				"desc": "Puts the snapshot settings back the way they came. The Loom Loom folder stays."
 			}
 		},
 		"entities": {
 			"groupLabel": "Group",
-			"questTag": "Quest tag — {name}: Color",
+			"questTag": "Quest tag {name}: color",
 			"questTagNames": {
 				"main": "Main",
 				"important": "Important",
 				"side": "Side"
 			},
-			"colorsHeading": "Entities colors and node sizes",
-			"colorFor": "{label}: Color",
-			"sizeFor": "{label}: Node size",
+			"colorsHeading": "Colors, and sizes in the graph",
+			"colorFor": "{label}: color",
+			"sizeFor": "{label}: size in the graph",
 			"otherColorsHeading": "Other colors",
 			"maps": {
 				"name": "Maps",
-				"desc": "Maps home-wheel button and the default new-zone fill color."
+				"desc": "Maps on Home and in the side rail, and new zones on a map."
 			},
 			"groupScriptBook": {
-				"desc": "The virtual Group's home-wheel button and the writer project's whole-document one (Script in Script mode, Book in Prose mode)."
+				"desc": "The Group, and the Script or Book, on Home and in the side rail."
 			},
 			"loomButton": {
 				"name": "Loom button",
-				"desc": "Background and icon colors of the home wheel’s central Loom button.",
+				"desc": "The big button in the middle of Home.",
 				"optOriginal": "Loom original",
 				"optCustom": "Custom"
 			},
@@ -1163,81 +1208,81 @@
 			"customIcon": "Custom icon",
 			"questsHeading": "Quests",
 			"resolvedQuests": {
-				"name": "Resolved quests shown on a session",
-				"desc": "How many previously-resolved quests a session page shows in its resolved-previously group (the most recent by outcome date).",
+				"name": "Finished quests on a session's page",
+				"desc": "How many quests that ended in earlier sessions are listed, newest first.",
 				"optAll": "All"
 			},
 			"locationsHeading": "Locations",
 			"fullAncestry": {
-				"name": "Full ancestry on sublocation chips",
-				"desc": "Sublocation chips list every parent up the chain.",
-				"on": "On — ",
-				"off": "Off — ",
+				"name": "Say where a sublocation is",
+				"desc": "Its name is followed by every place it's inside of.",
+				"on": "On: ",
+				"off": "Off: ",
 				"exampleRoom": "Secret room",
 				"exampleTavern": "Tavern",
 				"exampleCity": "City"
 			},
 			"restore": {
-				"name": "Restore entities defaults",
-				"desc": "Reset all settings on this tab to their defaults."
+				"name": "Restore colors and sizes",
+				"desc": "Puts everything on this page back the way it came."
 			}
 		},
 		"graph": {
 			"layerOrderRow": "{n}. {plural}",
-			"mainHeading": "Main graph",
+			"mainHeading": "Graph",
 			"focusZoom": {
-				"name": "Focus zoom",
-				"desc": "Zoom level when right-clicking a node to center on it — zooms in or out to reach it."
+				"name": "Zoom when you hold",
+				"desc": "How close the graph comes when you press and hold something in it."
 			},
 			"dropEdits": {
-				"name": "Drop-to-connect edits",
-				"intro": "Which note a node-on-node drop writes the relationship. When node A is dragged and dropped on B:",
-				"draggedLabel": "Dragged node — ",
-				"ontoLabel": "Node dropped onto — ",
-				"fieldFillsPre": "Field fills like ",
+				"name": "Where a new connection is written",
+				"intro": "Drop one note on another in the graph to connect them. The connection is written in one of the two. When you drag A onto B:",
+				"draggedLabel": "The one you dragged: ",
+				"ontoLabel": "The one you dropped it on: ",
+				"fieldFillsPre": "A field like ",
 				"fieldFillsExample": "quest giver",
-				"fieldFillsPost": " always edit the field’s owner.",
-				"optTarget": "Node dropped onto",
-				"optDragged": "Dragged node"
+				"fieldFillsPost": " is always written in the note it belongs to.",
+				"optTarget": "The one you dropped it on",
+				"optDragged": "The one you dragged"
 			},
 			"arrowSize": {
-				"name": "Relationship arrow size",
-				"desc": "Size of the arrowheads showing which note declares a relationship."
+				"name": "Arrow size",
+				"desc": "An arrow shows which way a connection goes."
 			},
 			"lineGap": {
-				"name": "Connection line spacing",
-				"desc": "Distance between parallel horizontal connection lines to avoid overlapping."
+				"name": "Space between lines",
+				"desc": "How far apart lines that run side by side are."
 			},
-			"layersHeading": "Entity layers",
+			"layersHeading": "Rows, from top to bottom",
 			"resetOrderTooltip": "Reset order",
-			"sidePanelHeading": "Right side panel",
+			"sidePanelHeading": "Side panel",
 			"collapseThreshold": {
-				"name": "Panel collapse threshold",
-				"desc": "Connection sections in the graph side panel start collapsed when they have more entries than this."
+				"name": "Fold long lists",
+				"desc": "A list with more connections than this starts folded."
 			},
 			"restore": {
 				"name": "Restore defaults",
-				"desc": "Reset all settings on this tab to their defaults."
+				"desc": "Puts everything on this page back the way it came."
 			}
 		}
 	},
 	"outsideDelete": {
 		"title": "Notes deleted outside Loom Loom",
-		"checking": "Changes made outside Loom Loom were found. Checking them — please wait until this finishes.",
-		"intro": "These notes were deleted outside Loom Loom (the file explorer, another app or a sync), but parts of the project still depend on them. Choose what to do with each one before carrying on.",
+		"checking": "Something changed outside Loom Loom. Checking it: please wait a moment.",
+		"intro": "These notes were deleted in the file explorer, by another app or by a sync, but other parts of the project still use them. Choose what to do with each one.",
 		"putBack": "Put back",
-		"putBackDesc": "brings the note back exactly as it was.",
+		"putBackDesc": "the note comes back exactly as it was.",
 		"restoreFromTrash": "Restore from trash",
-		"restoreFromTrashDesc": "moves the note back out of the vault's trash folder.",
+		"restoreFromTrashDesc": "the note comes back from the vault's trash folder.",
 		"keepText": "Keep text",
-		"keepTextDesc": "for a scene, act or chapter: leaves its text in the script or book. The note itself is made again, but without what was on it (relationships, notes).",
+		"keepTextDesc": "its text stays in the script or book. The note is made again, without what was written on it.",
 		"removeText": "Remove text",
-		"removeTextDesc": "for a scene, act or chapter: removes its text from the script or book, removes references to it from other notes, and turns links to it into plain text.",
+		"removeTextDesc": "its text leaves the script or book too, and links to it become plain text.",
 		"linkTo": "Link to…",
-		"linkToDesc": "points everything that referred to it at another note instead — for a note that was renamed or replaced.",
+		"linkToDesc": "whatever pointed to it points to another note. For a note that was renamed or replaced.",
 		"linkToPick": "Pick the {type} it should point to",
 		"cleanUp": "Clean up",
-		"cleanUpDesc": "removes references to it from other notes, and turns links to it into plain text.",
+		"cleanUpDesc": "it's taken out of the other notes, and links to it become plain text.",
 		"checkAgain": "Check again",
 		"checkAgainDesc": "looks again after you've put a note back yourself, for example from the system trash.",
 		"forAll": "For all:",
@@ -1246,8 +1291,8 @@
 		"removeAll": "Remove all",
 		"inScript": "Its text is still in the script.",
 		"inBook": "Its text is still in the book.",
-		"places_one": "Referred to in {count} place.",
-		"places_other": "Referred to in {count} places.",
+		"places_one": "Used in {count} place.",
+		"places_other": "Used in {count} places.",
 		"noCopy": "No copy was kept, so it can only come back from the trash.",
 		"putBackFailed": "Couldn't put back {name}."
 	},
@@ -1272,8 +1317,8 @@
 			"body": "Replace the files of {name} with the snapshot from {when}? Files created since then go to the trash.\n\nIf this vault is open on another device, close Loom Loom there first, or it may write its own copy back.",
 			"saveCurrent": "Save the current state as a snapshot first",
 			"done": "Snapshot restored.",
-			"failed_one": "Snapshot restored, but 1 file could not be written. See the developer console.",
-			"failed_other": "Snapshot restored, but {count} files could not be written. See the developer console."
+			"failed_one": "Snapshot restored, but 1 file could not be written.",
+			"failed_other": "Snapshot restored, but {count} files could not be written."
 		},
 		"delete": "Delete snapshot",
 		"deleteAll": {
@@ -1298,27 +1343,27 @@
 		"checkLocations": "Let's check Locations",
 		"openLocation": "Open a location",
 		"locationNotes": "Every page has Notes, for anything you want to remember. Type [[ to link another page.",
-		"locationSublocations": "Places inside this one, like a kitchen in a house. To group places under a territory instead, use Part of region at the top of the page.",
+		"locationSublocations": "Places inside this one, like a kitchen in a house. To group places under a territory instead, use Part of region.",
 		"locationRelationships": "Connections of your own between any two pages: a rival, a debt, a secret tunnel.",
 		"openGraph": "Let's see how it all connects",
-		"graphSelect": "Click any node to see what it's connected to.",
-		"graphPanel": "Its connections are listed here. Double-click a node to open its page.",
+		"graphSelect": "Click any circle to see what it's connected to.",
+		"graphPanel": "Its connections are listed here. Double-click a circle to open its page.",
 		"graphBack": "Now go back to the graph",
-		"graphFocus": "Press and hold a node to zoom in on it.",
-		"graphPin": "Drag a node and it springs back. To keep it where you put it, right-click while still holding it; right-click it again to let it go.",
+		"graphFocus": "Press and hold a circle to zoom in on it.",
+		"graphPin": "Drag a circle and it springs back. To keep it where you put it, right-click while still holding it; right-click it again to let it go.",
 		"graphFilter": "Too much at once? Filter it.",
-		"graphFilterInside": "Dim or hide whole types, or focus on a few entities to see only what's connected to them.",
+		"graphFilterInside": "Dim or hide whole types, or pick a few names to see only what's connected to them.",
 		"graphTimeline": "Open the timeline: your {anchors} and {beats} in order.",
 		"graphTimelineDrag": "Drag one of the {beats} up or down to reorder it, or into another {anchor} to move it there.",
 		"graphTimelineWorld": "Now switch to World, to see what happened before your story.",
 		"graphTimelineClose": "Give an event a date on its own page, as loose as “100 years ago”, or drag it to its place here. Close the timeline when you're done looking around.",
 		"graphAnimate": "Replay how your world grew, in the order things were created.",
-		"graphCreate": "Right-click empty space to create a new entity right here.",
+		"graphCreate": "Everything can be made right here: press New, or right-click empty space.",
 		"openMaps": "Your world, on a map",
 		"mapsZoom": "Scroll to zoom. Zoomed out, small places fold away; zoomed in, a place opens up to show what's inside it.",
 		"mapsFocus": "Click a location's marker to see what it's connected to, right here on the map.",
-		"mapsDraw": "Right-click empty space and pick Rectangle, then drag. Or pick Polygon and click its corners.",
-		"mapsLink": "Pick a location in the bar over your zone. Closed it? Right-click the zone. A zone without one is just terrain: a lake, a forest, a marsh.",
+		"mapsDraw": "Pick Rectangle in the tools at the bottom, then drag on the map. Or pick Polygon and click its corners.",
+		"mapsLink": "Pick a location in the bar over your zone. Closed it? Click the zone, then the ⋯ beside it. A zone without one is just terrain: a lake, a forest, a marsh.",
 		"mapsSnap": "Drag a corner of your zone onto another zone's corner or edge: it snaps, and the two share that border. Hold Alt to place a corner freely.",
 		"mapsElements": "Everything on this page is listed in the Elements drawer on the right. Click a row to fly to it.",
 		"openSession": "Start with a session",
@@ -1701,19 +1746,13 @@
 		"lucide-matches": "matches fire match box"
 	},
 	"tutorialProject": {
-		"kind": {
-			"player": "Player",
-			"gm": "Game Master",
-			"writerScript": "Writer — Fountain script",
-			"writerProse": "Writer — Prose"
-		},
 		"pickPlaceholder": "Which tutorial?",
 		"continueTitle": "Continue the tutorial?",
 		"continueBody": "The tutorial project “{name}” is already in your vault.",
 		"continue": "Continue",
 		"startOver": "Start over with a fresh copy (replaces the tutorial project)",
 		"installing": "Setting up the tutorial project…",
-		"installFailed": "Couldn't set up the tutorial project. See the developer console for details.",
+		"installFailed": "Couldn't set up the tutorial project.",
 		"introTitle": "Welcome to the tutorial",
 		"introBody": "This is a tutorial project: a small, ready-made example to explore and play with. Whatever you change here stays here.",
 		"introOwn": "Your project “{name}” has been created separately and is waiting for you. You can open it from the project manager any time.",
@@ -1723,5 +1762,23 @@
 		"finishDelete": "The tutorial project stays in the project manager under Tutorials. Keep it to look things up, or delete it when you no longer need it (right-click it, then Delete project). The Start tutorial command brings it back any time.",
 		"finishClose": "Close",
 		"finishOpen": "Open {name}"
+	},
+	"projectForm": {
+		"player": {
+			"label": "Player",
+			"description": "You play in a campaign: keep track of your sessions, and of who and what you meet."
+		},
+		"gm": {
+			"label": "Game Master",
+			"description": "You run a campaign: plan what could happen, then note what did."
+		},
+		"writer-script": {
+			"label": "Script writer",
+			"description": "You write a film, a show or a play, laid out as a screenplay."
+		},
+		"writer-prose": {
+			"label": "Book writer",
+			"description": "You write a novel or stories, in acts and chapters."
+		}
 	}
 }

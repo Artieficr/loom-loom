@@ -7,6 +7,7 @@ import {
 	ViewUpdate,
 	WidgetType,
 	keymap,
+	placeholder as cmPlaceholder,
 	tooltips,
 } from '@codemirror/view';
 import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands';
@@ -393,7 +394,7 @@ class BranchHeaderRowWidget extends WidgetType {
 				this.onFocusConsumed?.();
 			}, 0);
 		}
-		const del = row.createEl('button', { cls: 'clickable-icon loom-branch-delete-btn' });
+		const del = row.createEl('button', { cls: 'clickable-icon loom-paper-btn loom-danger' });
 		del.type = 'button';
 		del.setAttr('aria-label', t('view.script.branch.deleteBranchAria'));
 		setIcon(del, 'trash-2');
@@ -569,8 +570,9 @@ class BranchGatherRowWidget extends WidgetType {
 		fixWidgetRowDisplay(row, 'inline-block');
 		row.contentEditable = 'false';
 		row.createSpan({ cls: 'loom-branch-gather-label', text: '= gather' });
-		const btn = row.createEl('button', { cls: 'loom-fountain-branch-add-btn', text: '+' });
+		const btn = row.createEl('button', { cls: 'clickable-icon loom-fountain-branch-add-btn' });
 		btn.type = 'button';
+		setIcon(btn, 'plus');
 		btn.setAttr('aria-label', t('view.script.branch.addBranchAria'));
 		btn.addEventListener('click', () => this.onAdd?.(this.groupId));
 		return row;
@@ -601,8 +603,9 @@ class BranchAddRowWidget extends WidgetType {
 		row.detach();
 		fixWidgetRowDisplay(row, 'inline-block');
 		row.contentEditable = 'false';
-		const btn = row.createEl('button', { cls: 'loom-fountain-branch-add-btn', text: '+' });
+		const btn = row.createEl('button', { cls: 'clickable-icon loom-fountain-branch-add-btn' });
 		btn.type = 'button';
+		setIcon(btn, 'plus');
 		btn.setAttr('aria-label', t('view.script.branch.addBranchAria'));
 		btn.addEventListener('click', () => this.onAdd?.(this.groupId));
 		return row;
@@ -662,6 +665,7 @@ const completionHover = EditorView.baseTheme({
 export const FountainField = forwardRef(function FountainField(
 	{
 		value,
+		placeholder,
 		onChange,
 		onBlur,
 		characters,
@@ -698,6 +702,8 @@ export const FountainField = forwardRef(function FountainField(
 		escapeOverflowForTooltips = false,
 	}: {
 		value: string;
+		/** Shown while the text is empty. */
+		placeholder?: string;
 		/** `urgent` is `true` only for a transaction CM6's `history()` tags
 		 *  `userEvent: 'undo'`/`'redo'`. A caller that debounces its disk write
 		 *  (the Scene page's idle autosave) flushes those immediately: if the
@@ -1862,6 +1868,7 @@ export const FountainField = forwardRef(function FountainField(
 				extensions: [
 					history(),
 					EditorView.lineWrapping,
+					...(placeholder ? [cmPlaceholder(placeholder)] : []),
 					scrollWithinEditor,
 					fountainDecorations,
 					...(showAnnotationGutter ? [annotationGutter] : []),

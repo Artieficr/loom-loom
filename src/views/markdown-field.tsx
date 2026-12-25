@@ -20,7 +20,6 @@ import { App, Menu, Notice, Scope } from 'obsidian';
 import { forwardRef, useEffect, useImperativeHandle, useRef } from 'react';
 import { t } from '../i18n';
 import { LOOM_ID_RE_G, findAnnotationSpans } from '../fountain';
-import { CLICK_TO_OPEN_ATTRS } from '../types';
 import type { AltTextEntry, CommentEntry } from './script-notes';
 import {
 	annotationSpanDecorations,
@@ -360,19 +359,10 @@ function buildDecorations(view: EditorView): DecorationSet {
 			const heading = /^(#{1,6})\s/.exec(text);
 			if (heading) {
 				const level = heading[1].length;
-				// A level-1/2 heading carrying Prose's own `[[loom:<id>]]` Act/
-				// Chapter identity marker is Ctrl/Cmd-clickable (`onOpenHeading`'s
-				// own gate, mirrored here) — an ordinary Notes/Description field's
-				// heading never carries this marker, so this doesn't need to know
-				// whether the caller actually passed `onOpenHeading` at all.
-				const headingClickable = level <= 2 && /\[\[loom:[A-Za-z0-9]+\]\]/.test(text);
 				entries.push({
 					from: line.from,
 					to: line.from,
-					deco: Decoration.line({
-						class: `loom-md-h${level}`,
-						attributes: headingClickable ? CLICK_TO_OPEN_ATTRS : undefined,
-					}),
+					deco: Decoration.line({ class: `loom-md-h${level}` }),
 				});
 				if (!lineActive) {
 					// Hide the "# " markers (the styled text stays; inline tokens
@@ -888,22 +878,9 @@ export const MarkdownField = forwardRef<MarkdownFieldHandle, {
 	/** A marker id a search match currently points at — its span gets a
 	 *  highlight class without touching the document. */
 	highlightedAnnotationId?: string | null;
-	/** Ctrl/Cmd+click on a `#`/`##` heading line carrying a `[[loom:<id>]]`
-	 *  marker (Prose's Act/Chapter identity marker — `LOOM_ID_RE_G`, fountain.ts)
-	 *  — the caller resolves the id to an entity and opens it. Ctrl/Cmd-gated
-	 *  rather than a plain click, mirroring `fountain-field.tsx`'s own
-	 *  scene/act heading links: the heading LINE is real editable text (its
-	 *  own title), so a plain click has to fall through to normal caret
-	 *  placement. Optional — every consumer but Book/Act's unified editors
-	 *  leaves it unset and is unaffected (no heading in their text carries
-	 *  this marker anyway). */
-	onOpenHeading?: (loomId: string, level: number) => void;
 	/** Right-click anywhere in a `readOnly` field's own content — offers
-	 *  "Open this chapter", the Preview-side counterpart to `onOpenHeading`'s
-	 *  Ctrl/Cmd-click (a `readOnly` field has no editable content to place a
-	 *  caret in, so a plain right-click needs no modifier gating the way a
-	 *  content click in an editable field does). `offset` is the clicked
-	 *  character position in THIS field's own document — `ActChapterBlocks`
+	 *  "Open this chapter". `offset` is the clicked character position in
+	 *  THIS field's own document — `ActChapterBlocks`
 	 *  (book-view.tsx) is the one caller, and passes it straight through
 	 *  since its own chapter excerpt is already the whole field's document
 	 *  (no cross-document line math needed, unlike Fountain's flat single
@@ -943,7 +920,6 @@ export const MarkdownField = forwardRef<MarkdownFieldHandle, {
 	onCycleAlt,
 	onOpenAltMenu,
 	highlightedAnnotationId,
-	onOpenHeading,
 	onOpenChapter,
 	annotationGutter: showAnnotationGutter,
 }, ref) {
@@ -981,8 +957,6 @@ export const MarkdownField = forwardRef<MarkdownFieldHandle, {
 	highlightedAnnotationIdRef.current = highlightedAnnotationId ?? null;
 	const onOpenChapterRef = useRef(onOpenChapter);
 	onOpenChapterRef.current = onOpenChapter;
-	const onOpenHeadingRef = useRef(onOpenHeading);
-	onOpenHeadingRef.current = onOpenHeading;
 
 	// A doc-less prop change (resolved toggle, search highlight) doesn't touch
 	// the CM6 document, but the annotation decorations still need to redraw —
@@ -1073,29 +1047,12 @@ export const MarkdownField = forwardRef<MarkdownFieldHandle, {
 			// no outgoing text, so the caller reads and writes the span itself.
 			onCycleAltRef.current?.(id);
 		};
-		// Rendered wikilink click, then Ctrl/Cmd+click on a heading — middle
-		// opens a link in a new tab. Comment/alt-text content is NOT a click
-		// target (gutter icon only, like Script), so placing a cursor or
-		// starting a selection inside an annotated span never opens a popover.
+		// Rendered wikilink click; middle opens it in a new tab. Comment/alt-text
+		// content is NOT a click target (gutter icon only, like Script), so
+		// placing a cursor or starting a selection inside an annotated span never
+		// opens a popover.
 		const openLinkOnMousedown = (event: MouseEvent, view: EditorView): boolean => {
 			if (event.button !== 0 && event.button !== 1) return false;
-			// Ctrl/Cmd+click on a `#`/`##` heading line carrying a `[[loom:<id>]]`
-			// marker (see `onOpenHeading`'s own doc comment) — checked before
-			// anything else, since the heading's own click target is the whole
-			// LINE, not a marked span the way a wikilink is.
-			if (event.button === 0 && (event.ctrlKey || event.metaKey) && onOpenHeadingRef.current) {
-				const pos = view.posAtCoords({ x: event.clientX, y: event.clientY });
-				if (pos !== null) {
-					const line = view.state.doc.lineAt(pos);
-					const heading = /^(#{1,2})\s(.*)$/.exec(line.text);
-					const idMatch = heading ? /\[\[loom:([A-Za-z0-9]+)\]\]/.exec(heading[2]) : null;
-					if (heading && idMatch) {
-						event.preventDefault();
-						onOpenHeadingRef.current(idMatch[1], heading[1].length);
-						return true;
-					}
-				}
-			}
 			const target = event.target instanceof HTMLElement ? event.target : null;
 			const box = target?.closest('.loom-md-task');
 			if (box && event.button === 0) {

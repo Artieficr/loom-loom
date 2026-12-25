@@ -981,6 +981,26 @@ export class LoomIndexer extends Component {
 		});
 	}
 
+	/** Whether the note at `path` takes part in an event (the Group's snapshot
+	 *  counts), a scene (from its script), or any of an act's scenes. */
+	involves(r: EntityRecord, path: string): boolean {
+		const has = (links: readonly string[]) => links.some((lp) => this.resolve(lp, r.path)?.path === path);
+		if (r.type === 'act') return this.membersOfAct(r, 'scene').some((sc) => this.involves(sc, path));
+		if (r.type === 'scene') return has([...r.sceneCast, ...r.sceneFactions, ...r.sceneItems, ...r.sceneMentionedLocations]);
+		return r.sessionNotes.some((n) => has([...n.involved, ...n.group]));
+	}
+
+	/** Whether an event, a scene or any of an act's scenes is set in the location
+	 *  at `path`, or somewhere inside it. */
+	happensAt(r: EntityRecord, path: string): boolean {
+		if (r.type === 'act') return this.membersOfAct(r, 'scene').some((sc) => this.happensAt(sc, path));
+		const places = r.type === 'scene' ? [r.sceneLocation] : r.sessionNotes.flatMap((n) => n.places);
+		return places.some((lp) => {
+			const place = lp !== '' ? this.resolve(lp, r.path) : null;
+			return place?.type === 'location' && [place, ...this.locationAncestors(place)].some((p) => p.path === path);
+		});
+	}
+
 	/** A location's ancestors via `parentLocation`, nearest first. Stops at a
 	 *  missing or non-location parent, or on a cycle. */
 	locationAncestors(record: EntityRecord): EntityRecord[] {

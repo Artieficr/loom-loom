@@ -1,4 +1,5 @@
 import {
+	CSSProperties,
 	PointerEvent as ReactPointerEvent,
 	ReactNode,
 	useEffect,
@@ -8,10 +9,10 @@ import {
 } from 'react';
 import { ENTITY_TYPES, EntityRecord, EntityType, entityPlural } from '../types';
 import { features, projectTypes, roleOf } from '../project-kind';
-import { LayoutNode, computeGraphLayout } from '../graph/layout';
+import { LayoutNode, computeGraphLayout, labelLines } from '../graph/layout';
 import { edgePath } from '../graph/routing';
 import { ProjectDef } from '../indexer';
-import { Icon, useCloseOnOutsideClick } from './common';
+import { Field, IconButton, Tabs, useCloseOnOutsideClick } from './common';
 import { recordLabel } from '../display';
 import { t } from '../i18n';
 import type LoomLoomPlugin from '../main';
@@ -81,6 +82,29 @@ export function panMove(
 	if (!pan.moved && Math.hypot(dx, dy) < CLICK_SLOP) return;
 	pan.moved = true;
 	setCamera((c) => ({ ...c, tx: pan.tx0 + dx, ty: pan.ty0 + dy }));
+}
+
+/** How big names are drawn, on the canvas's own scale: `base` up close, bigger
+ *  as the camera backs away so they stay readable, until neighbours would touch. */
+export function labelSize(k: number, base = 12.8): string {
+	return `${Math.max(base, Math.min(18, (base * 0.85) / k))}px`;
+}
+
+/** A node's name, under it. */
+export function NodeLabel({ label, radius }: { label: string; radius: number }) {
+	const lines = labelLines(label);
+	return (
+		<>
+			{lines.join(' ') !== label ? <title>{label}</title> : null}
+			<text className="loom-node-label" y={radius + 4} textAnchor="middle">
+				{lines.map((line, i) => (
+					<tspan key={i} x={0} dy={i === 0 ? '0.95em' : '1.15em'}>
+						{line}
+					</tspan>
+				))}
+			</text>
+		</>
+	);
 }
 
 type Cam = { tx: number; ty: number; k: number };
@@ -245,6 +269,7 @@ export function GraphFilter({
 	filterMode,
 	setFilterMode,
 	active,
+	named,
 	children,
 	tutorial,
 }: {
@@ -254,6 +279,8 @@ export function GraphFilter({
 	filterMode: 'dim' | 'hide';
 	setFilterMode: (mode: 'dim' | 'hide') => void;
 	active: boolean;
+	/** The word "Filter" beside the icon, in a header with room for it. */
+	named?: boolean;
 	children?: ReactNode;
 	/** The tutorial (main graph): `button` lights the filter button with this
 	 *  cue under it, `pop` lights the open popover with this cue in it. */
@@ -272,43 +299,48 @@ export function GraphFilter({
 	}, [tutorialInside]);
 	return (
 		<div className="loom-graph-filter loom-start-anchor" ref={ref}>
-			<button
-				className={active ? 'loom-rel-filter loom-filter-active' : 'loom-rel-filter'}
-				aria-label={t('view.graph.filterGraph')}
+			<IconButton
+				icon="filter"
+				label={t('view.graph.filterGraph')}
+				name={named ? t('view.list.filterLabel') : undefined}
+				active={active || open}
 				onClick={() => setOpen(!open)}
-				data-tutorial-target={tutorial?.button ? '' : undefined}
-			>
-				<Icon name="filter" />
-			</button>
+				lit={tutorial?.button !== undefined}
+			/>
 			{tutorial?.button && !open ? tutorial.button : null}
 			{open ? (
 				<div className="loom-filter-pop" data-tutorial-target={tutorial?.pop ? '' : undefined}>
 					{tutorial?.pop}
-					<div
-						className="loom-filter-mode loom-filter-mode-btn"
-						role="switch"
-						aria-checked={filterMode === 'hide'}
-						onClick={() => setFilterMode(filterMode === 'dim' ? 'hide' : 'dim')}
-					>
-						<Icon name={filterMode === 'dim' ? 'loom-eye-dashed' : 'eye-closed'} />
-						<span>{filterMode === 'dim' ? t('view.graph.dimmed') : t('view.graph.hidden')}</span>
-						<div className={filterMode === 'hide' ? 'checkbox-container is-enabled' : 'checkbox-container'} />
-					</div>
-					{types.map((et) => (
-						<label key={et} className="loom-check">
-							<input
-								type="checkbox"
-								checked={filterTypes.has(et)}
-								onChange={() => {
-									const next = new Set(filterTypes);
-									if (next.has(et)) next.delete(et);
-									else next.add(et);
-									setFilterTypes(next);
-								}}
-							/>
-							{entityPlural(et)}
-						</label>
-					))}
+					<Field label={t('view.graph.show')}>
+						<div className="loom-filter-types">
+							{types.map((et) => (
+								<label key={et} className="loom-check">
+									<input
+										type="checkbox"
+										checked={filterTypes.has(et)}
+										onChange={() => {
+											const next = new Set(filterTypes);
+											if (next.has(et)) next.delete(et);
+											else next.add(et);
+											setFilterTypes(next);
+										}}
+									/>
+									{entityPlural(et)}
+								</label>
+							))}
+						</div>
+					</Field>
+					<Field label={t('view.graph.restIs')}>
+						<Tabs
+							label={t('view.graph.restIs')}
+							value={filterMode}
+							options={[
+								{ id: 'dim', label: t('view.graph.dimmed') },
+								{ id: 'hide', label: t('view.graph.hidden') },
+							]}
+							onPick={setFilterMode}
+						/>
+					</Field>
 					{children}
 				</div>
 			) : null}
@@ -607,7 +639,10 @@ export function MiniGraph({
 				onPointerCancel={() => (panRef.current = null)}
 				onDoubleClick={() => onCollapse?.()}
 			>
-				<g transform={`translate(${camera.tx},${camera.ty}) scale(${camera.k})`}>
+				<g
+					transform={`translate(${camera.tx},${camera.ty}) scale(${camera.k})`}
+					style={{ '--loom-label': labelSize(camera.k) } as CSSProperties}
+				>
 					{data.edges.map((edge) => {
 						const a = data.byId.get(edge.a);
 						const b = data.byId.get(edge.b);
@@ -631,8 +666,6 @@ export function MiniGraph({
 					{data.nodes.map((n) => {
 						if (filterActive && filterMode === 'hide' && !passes(n)) return null;
 						const p = pos(n);
-						const label = recordLabel(n.record, project);
-						const short = label.length > 20 ? label.slice(0, 19).trimEnd() + '…' : label;
 						const dim =
 							(connectedTo !== null && !connectedTo.has(n.id)) ||
 							(filterActive && filterMode === 'dim' && !passes(n));
@@ -653,18 +686,14 @@ export function MiniGraph({
 									onOpen(n.id);
 								}}
 							>
-								{short !== label ? <title>{label}</title> : null}
 								<circle
 									r={plugin.settings.nodeSizes[n.record.type] ?? RADII[n.kind]}
 									fill={plugin.settings.nodeColors[n.record.type]}
 								/>
-								<text
-									className="loom-node-label"
-									y={(plugin.settings.nodeSizes[n.record.type] ?? RADII[n.kind]) + 16}
-									textAnchor="middle"
-								>
-									{short}
-								</text>
+								<NodeLabel
+									label={recordLabel(n.record, project)}
+									radius={plugin.settings.nodeSizes[n.record.type] ?? RADII[n.kind]}
+								/>
 							</g>
 						);
 					})}
@@ -679,9 +708,7 @@ export function MiniGraph({
 					setFilterMode={setFilterMode}
 					active={filterActive}
 				/>
-				<button className="loom-rel-filter" aria-label={t('view.graph.fitView')} onClick={() => fit()}>
-					<Icon name="scan" />
-				</button>
+				<IconButton icon="scan" label={t('view.graph.fitView')} onClick={() => fit()} />
 			</div>
 		</div>
 	);
