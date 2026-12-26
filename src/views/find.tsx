@@ -8,7 +8,7 @@ import { chapterBookText } from '../prose';
 import { t } from '../i18n';
 import { scrollIntoContainer } from './common';
 import { MarkdownFieldHandle } from './markdown-field';
-import { ScriptNotesFile } from './script-notes';
+import { NO_SCRIPT_NOTES, ScriptNotesFile } from './script-notes';
 import { IconButton, SearchField } from './ui';
 
 /** The words asked for, in any case and with any spaces between them. What a reader
@@ -152,45 +152,68 @@ export function openWhenDrawn(root: HTMLElement, id: string | undefined, onComme
 	});
 }
 
-// --- Chapters ------------------------------------------------------------------
+// --- Texts in fields of their own ------------------------------------------------
 
-/** Search and jumps over chapters that each have a field of their own. */
-export function useChapterFind(root: HTMLElement, onComment: OpenComment) {
+/** One of a page's texts, by what its field is known by. */
+interface FieldText {
+	id: string;
+	text: string;
+}
+
+/** Search over texts that each have a field of their own. */
+export function useFieldFind() {
 	const fields = useRef(new Map<string, MarkdownFieldHandle>());
-	type ChapterHit = TextHit & { chapter: string };
-	const texts = (book: string | null, chapters: string[]) =>
-		chapters.flatMap((chapter) => {
-			const text = book === null || chapter === '' ? null : chapterBookText(book, chapter);
-			return text === null ? [] : { chapter, text };
+	return {
+		/** Where a text's field reports itself. */
+		field: (id: string) => (handle: MarkdownFieldHandle | null) => {
+			if (handle) fields.current.set(id, handle);
+			else fields.current.delete(id);
+		},
+		hits: (
+			texts: FieldText[],
+			query: string,
+			labels: Map<string, string>,
+			notes: ScriptNotesFile = NO_SCRIPT_NOTES
+		): (TextHit & { id: string })[] =>
+			query.trim() === ''
+				? []
+				: texts.flatMap(({ id, text }) => textHits(text, notes, query, labels).map((hit) => ({ ...hit, id }))),
+		/** Marks a hit and goes to it; `null` takes the mark away. */
+		show: (hit: (TextHit & { id: string }) | null) => {
+			for (const [id, field] of fields.current) field.showHit(id === hit?.id ? hit : null);
+		},
+		/** Goes to a place in one of the texts. */
+		goTo: (id: string, pos: number) => fields.current.get(id)?.scrollToPos(pos),
+	};
+}
+
+/** The same over chapters of the book, by their ids, with their comments and alternatives. */
+export function useChapterFind(root: HTMLElement, onComment: OpenComment) {
+	const find = useFieldFind();
+	const texts = (book: string | null, chapters: string[]): FieldText[] =>
+		chapters.flatMap((id) => {
+			const text = book === null || id === '' ? null : chapterBookText(book, id);
+			return text === null ? [] : { id, text };
 		});
-	const show = (hit: ChapterHit | null, open = false) => {
-		for (const [chapter, field] of fields.current) field.showHit(chapter === hit?.chapter ? hit : null);
+	const show = (hit: (TextHit & { id: string }) | null, open = false) => {
+		find.show(hit);
 		if (open) openWhenDrawn(root, hit?.comment, onComment);
 	};
 	return {
-		/** A chapter's field, by the chapter's id. */
-		field: (chapter: string) => (handle: MarkdownFieldHandle | null) => {
-			if (handle) fields.current.set(chapter, handle);
-			else fields.current.delete(chapter);
-		},
+		field: find.field,
 		hits: (
 			book: string | null,
 			chapters: string[],
 			notes: ScriptNotesFile,
 			query: string,
 			labels: Map<string, string>
-		): ChapterHit[] =>
-			query.trim() === ''
-				? []
-				: texts(book, chapters).flatMap(({ chapter, text }) =>
-						textHits(text, notes, query, labels).map((hit) => ({ ...hit, chapter }))
-					),
+		) => find.hits(texts(book, chapters), query, labels, notes),
 		show,
 		/** Goes to a comment or an alternative. */
 		jump: (book: string | null, chapters: string[], id: string) => {
-			for (const { chapter, text } of texts(book, chapters)) {
+			for (const { id: chapter, text } of texts(book, chapters)) {
 				const span = findAnnotationSpans(text).find((s) => s.id === id);
-				if (span) return show({ ...spanHit(span), chapter }, true);
+				if (span) return show({ ...spanHit(span), id: chapter }, true);
 			}
 		},
 	};

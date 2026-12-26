@@ -90,6 +90,22 @@ export function entryObject(raw: unknown, textKey: 'text' | 'name'): Record<stri
 		: { [textKey]: typeof raw === 'string' ? raw : '' };
 }
 
+/** Edits one entry of a list of session notes or objectives. */
+export function editLoomEntry(
+	fm: Record<string, unknown>,
+	key: string,
+	textKey: 'text' | 'name',
+	idx: number,
+	apply: (entry: Record<string, unknown>) => void
+): void {
+	editLoomList(fm, key, (arr) => {
+		if (idx >= arr.length) return;
+		const entry = entryObject(arr[idx], textKey);
+		apply(entry);
+		arr[idx] = entry;
+	});
+}
+
 /** A fresh session-note entry: empty text, stamped with the current time
  *  so it sorts last. `session` is the raw link (`''` = no session). */
 export function newNoteEntry(session: string, extra: Record<string, unknown> = {}): Record<string, unknown> {

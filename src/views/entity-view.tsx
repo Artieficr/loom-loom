@@ -23,6 +23,7 @@ import {
 	PC_GROUP_VALUE,
 	PC_TAG,
 	QUEST_OUTCOMES,
+	type SessionNoteDecl,
 	eventStatusLabel,
 	questOutcomeLabel,
 	SPECIAL_CONDITION_TYPES,
@@ -104,7 +105,7 @@ import {
 	appendLoomList,
 	clearFmKeys,
 	editLoomList,
-	entryObject,
+	editLoomEntry,
 	involveInFirstNote,
 	newNoteEntry,
 	setLoomKey,
@@ -286,16 +287,10 @@ const ACT_TABS: readonly ActTab[] = ['pages', 'outline'];
 /** Owner path of the session page's not-yet-saved event row. */
 const DRAFT_EVENT_PATH = 'loom:draft-event';
 
-interface LocNoteEntry {
+/** A note of an event, and its place among the event's notes. */
+interface LocNoteEntry extends SessionNoteDecl {
 	owner: EntityRecord;
 	idx: number;
-	session: string | null;
-	text: string;
-	seq: number | null;
-	involved: string[];
-	/** Virtual-Group snapshot on the note — see SessionNoteDecl.group. */
-	group: string[];
-	places: string[];
 }
 
 /** Rewrites every `[[…|oldAlias]]` link that points at `target` to show
@@ -1062,13 +1057,7 @@ function EntityPage({ view }: { view: EntityView }) {
 		textKey: 'text' | 'name',
 		idx: number,
 		apply: (entry: Record<string, unknown>) => void
-	) =>
-		editFmList(path, key, (arr) => {
-			if (idx >= arr.length) return;
-			const entry = entryObject(arr[idx], textKey);
-			apply(entry);
-			arr[idx] = entry;
-		});
+	) => void writeFmAt(plugin.app, path, (fm) => editLoomEntry(fm, key, textKey, idx, apply));
 	const removeEntry = (path: string, key: string, idx: number) =>
 		editFmList(path, key, (arr) => {
 			arr.splice(idx, 1);
@@ -1907,7 +1896,7 @@ function EntityPage({ view }: { view: EntityView }) {
 				.getAll(beatType, record.project)
 				.flatMap((owner) =>
 					owner.sessionNotes
-						.map((n, idx) => ({ owner, idx, session: n.session, text: n.text, seq: n.seq, involved: n.involved, group: n.group, places: n.places }))
+						.map((n, idx) => ({ ...n, owner, idx }))
 						.filter((e) =>
 							isLocation
 								? e.places.some((lp) => {
@@ -2189,7 +2178,7 @@ function EntityPage({ view }: { view: EntityView }) {
 				.filter((owner) => owner.type !== 'quest')
 				.flatMap((owner) =>
 					owner.sessionNotes
-						.map((n, idx) => ({ owner, idx, session: n.session, text: n.text, seq: n.seq, involved: n.involved, group: n.group, places: n.places }))
+						.map((n, idx) => ({ ...n, owner, idx }))
 						.filter(
 							(e) =>
 								e.session !== null &&
@@ -2215,6 +2204,7 @@ function EntityPage({ view }: { view: EntityView }) {
 									involved: parseLinkList(draftNote.involved),
 									group: parseLinkList(draftNote.group),
 									places: parseLinkList(draftNote.places),
+									notInvolved: [],
 								},
 							]
 						: []
@@ -3378,12 +3368,59 @@ function EntityPage({ view }: { view: EntityView }) {
 			</div>
 		);
 	};
-	const whoAndWhere = (who: ReactNode, where: ReactNode) => (
+	/** Who and what a note's text names besides those already in it, to add with
+	 *  a click: a place to Where when nothing's there yet, everything else to
+	 *  Involved. Only where events are written: on a character's page it would be
+	 *  a row about others under every one of their events. */
+	const namedToo = (en: LocNoteEntry) => {
+		const { owner } = en;
+		if (!project || owner.path === DRAFT_EVENT_PATH || !(isSession || isEvent)) return null;
+		const places = plugin.indexer.resolveAll(en.places, owner.path);
+		const known = new Set(
+			[
+				...plugin.indexer.resolveAll([...en.involved, ...en.group], owner.path),
+				...places.flatMap((p) => [p, ...plugin.indexer.locationAncestors(p)]),
+			].map((r) => r.path)
+		);
+		const named = plugin.indexer
+			.namedIn(en.text, owner.path, project.root)
+			.filter((r) => !known.has(r.path) && !en.notInvolved.includes(r.name));
+		if (named.length === 0) return null;
+		return (
+			<div className="loom-chips">
+				{named.map((r) => (
+					<AddButton
+						key={r.path}
+						label={r.type === 'location' ? locationLabel(r, plugin) : r.name}
+						note={r.path}
+						onClick={(e) => {
+							// The next one has slid under the pointer by the second click of a double click.
+							if (e.detail > 1) return;
+							const write = r.type === 'location' && en.places.length === 0 ? writeEntryPlaces : writeEntryInvolved;
+							write(en, (list) => [...list, `[[${linkTargetOf(r)}]]`]);
+						}}
+					/>
+				))}
+				<IconButton
+					icon="x"
+					label={t('view.entity.events.leaveOut')}
+					onClick={() => editNote(en, (note) => (note.notInvolved = [...en.notInvolved, ...named.map((r) => r.name)]))}
+				/>
+			</div>
+		);
+	};
+	const whoAndWhere = (who: ReactNode, where: ReactNode, named: ReactNode) => (
 		<dl className="loom-facts">
 			<dt>{t('view.entity.events.involved')}</dt>
 			<dd>{who}</dd>
 			<dt>{t('view.entity.events.where')}</dt>
 			<dd>{where}</dd>
+			{named ? (
+				<>
+					<dt>{t('view.entity.events.named')}</dt>
+					<dd>{named}</dd>
+				</>
+			) : null}
 		</dl>
 	);
 	const confirmRemoval = (title: LocaleKey, detail: string, remove: () => void) =>
@@ -3475,7 +3512,8 @@ function EntityPage({ view }: { view: EntityView }) {
 								);
 							}
 						}
-					)
+					),
+					namedToo(en)
 				)}
 			</>
 		);

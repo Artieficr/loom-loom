@@ -1,5 +1,5 @@
 import { Notice, debounce } from 'obsidian';
-import { ComponentProps, Ref, useEffect, useMemo, useRef, useState } from 'react';
+import { ComponentProps, Fragment, Ref, useEffect, useMemo, useRef, useState } from 'react';
 import {
 	ENTITY_TYPES,
 	EntityRecord,
@@ -12,7 +12,7 @@ import {
 } from '../types';
 import { groupNameOf } from '../calendar';
 import { connectionText, locationLabel, notesPreview, recordLabel } from '../display';
-import { editLoomList, stripFrontmatter, writeFmAt, writeNoteBody } from '../fm';
+import { editLoomEntry, editLoomList, stripFrontmatter, writeFmAt, writeNoteBody } from '../fm';
 import { linkTargetOf, type ProjectDef } from '../indexer';
 import { t } from '../i18n';
 import type LoomLoomPlugin from '../main';
@@ -142,6 +142,54 @@ export function NoteText({ plugin, path, linking }: { plugin: LoomLoomPlugin; pa
 	);
 }
 
+/** Everything another note says, typed over in place: its Notes, and what was
+ *  written about it session by session. */
+function RowTexts({
+	plugin,
+	project,
+	record,
+	linking,
+}: {
+	plugin: LoomLoomPlugin;
+	project: ProjectDef;
+	record: EntityRecord;
+	linking: Linking;
+}) {
+	// Which texts there are is settled as the row opens: one that's emptied while
+	// it's typed in stays.
+	const [shown] = useState(() => {
+		const inSessions = record.sessionNotes.flatMap((note, i) => (note.text.trim() === '' ? [] : [i]));
+		return { inSessions, own: record.notes.trim() !== '' || inSessions.length === 0 };
+	});
+	return (
+		<>
+			{shown.own ? <NoteText plugin={plugin} path={record.path} linking={linking} /> : null}
+			{shown.inSessions.map((i) => {
+				const note = record.sessionNotes[i];
+				if (!note) return null;
+				const session = note.session !== null ? plugin.indexer.resolve(note.session, record.path) : null;
+				const alone = !shown.own && shown.inSessions.length === 1;
+				return (
+					<Fragment key={i}>
+						{session && !alone ? <span className="loom-none loom-conn-when">{recordLabel(session, project)}</span> : null}
+						<SavedText
+							linking={linking}
+							exclude={linkTargetOf(record)}
+							placeholder={t('view.entity.events.textPlaceholder')}
+							stored={note.text}
+							onSave={(text) =>
+								void writeFmAt(plugin.app, record.path, (fm) =>
+									editLoomEntry(fm, FM.sessionNotes, 'text', i, (entry) => (entry.text = text))
+								)
+							}
+						/>
+					</Fragment>
+				);
+			})}
+		</>
+	);
+}
+
 /** How two notes are connected, in the user's words. */
 function HowField({ value, focus, onCommit }: { value: string; focus: boolean; onCommit: (text: string) => void }) {
 	const [text, setText] = useState(value);
@@ -197,7 +245,7 @@ const FEW = 8;
  * Everything a note is connected to, by type: the connections made by hand,
  * each with how it's connected, then whatever else is linked either way. When
  * there are many, a group with none made by hand starts folded: the page shows
- * most of it above. Any row opens to the other note's own text.
+ * most of it above. Any row opens to what the other note says.
  */
 export function Connections({
 	view,
@@ -345,7 +393,7 @@ export function Connections({
 					</span>
 					{preview !== '' ? <Truncated className="loom-conn-preview" text={preview} /> : null}
 				</div>
-				{open ? <NoteText plugin={plugin} path={r.path} linking={linking} /> : null}
+				{open ? <RowTexts plugin={plugin} project={project} record={r} linking={linking} /> : null}
 			</div>
 		);
 	};

@@ -7,10 +7,12 @@ import {
 	EntityType,
 	MAPS_ICON,
 	QUEST_OUTCOMES,
+	STORY_ICON,
 	eventStatusLabel,
 	questOutcomeLabel,
 	VIEW_LIST,
 	VIEW_MAP,
+	VIEW_STORY,
 	entityLabel,
 	newEntityTitle,
 	entityPlural,
@@ -18,6 +20,7 @@ import {
 	mapsLabel,
 	pcGroupStub,
 	seqKey,
+	storyLabel,
 } from '../types';
 import { features, projectRoleType, roleOf } from '../project-kind';
 import { CreateEntityModal } from '../project';
@@ -45,7 +48,7 @@ import {
 	useCloseOnOutsideClick,
 	CaretButton,
 } from './common';
-import { locationLabel, notesPreview, recordLabel } from '../display';
+import { locationLabel, noteTexts, notesPreview, recordLabel } from '../display';
 import { worldOrder } from '../columns';
 import { EVENT_KIND_ICONS, entityMenu } from './entity-menu';
 import { resolveProject, useIndexVersion } from './hooks';
@@ -409,7 +412,7 @@ function EntityList({
 					q === '' ||
 					recordLabel(r, project).toLowerCase().includes(q) ||
 					r.storyDate.toLowerCase().includes(q) ||
-					r.notes.toLowerCase().includes(q)
+					noteTexts(r).some((text) => text.toLowerCase().includes(q))
 			)
 			.filter((r) => tagFilter === '' || r.loomTags.includes(tagFilter))
 			.filter(
@@ -788,6 +791,13 @@ function EntityList({
 					icon={MAPS_ICON}
 					label={mapsLabel()}
 					onClick={() => view.navigateTo(VIEW_MAP, { project: project.root })}
+				/>
+			) : null}
+			{type === 'session' ? (
+				<AddButton
+					icon={STORY_ICON}
+					label={storyLabel()}
+					onClick={() => view.navigateTo(VIEW_STORY, { project: project.root })}
 				/>
 			) : null}
 			{newButton}

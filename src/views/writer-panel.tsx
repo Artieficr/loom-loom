@@ -20,20 +20,22 @@ const PANELS: Record<WriterPanelKind, { icon: string; label: LocaleKey }> = {
 };
 
 /** The toolbar's buttons for the panel. `nav` is off where the page is one
- *  stretch of text with nowhere to go in it. */
+ *  stretch of text with nowhere to go in it, `marks` where nobody comments. */
 export function WriterPanelToggles({
 	open,
 	onToggle,
 	nav,
+	marks = true,
 }: {
 	open: WriterPanelKind | null;
 	onToggle: (next: WriterPanelKind | null) => void;
 	nav: boolean;
+	marks?: boolean;
 }): ReactElement {
 	return (
 		<div className="loom-writer-panel-toggles">
 			{(Object.keys(PANELS) as WriterPanelKind[]).map((kind) =>
-				kind === 'nav' && !nav ? null : (
+				!(kind === 'nav' ? nav : marks) ? null : (
 					<IconButton
 						key={kind}
 						icon={PANELS[kind].icon}
@@ -98,9 +100,10 @@ export function WriterPanel({
 				ref={open === 'nav' ? scrollRef : undefined}
 				className="loom-script-nav"
 				aria-label={t(PANELS[open].label)}
-				// Whatever was picked is under the panel.
-				onClick={(e) => {
-					if ((e.target as Element).closest('.loom-name')) onClose();
+				// Whatever was picked is under the panel. A name keeps its click to itself,
+				// so it's heard on the way down, and the panel goes once the name has it.
+				onClickCapture={(e) => {
+					if ((e.target as Element).closest('.loom-name')) e.currentTarget.win.setTimeout(onClose);
 				}}
 			>
 				<div className="loom-panel-head">

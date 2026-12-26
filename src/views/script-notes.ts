@@ -75,7 +75,7 @@ export interface ScriptNotesFile {
 	ideas: IdeaCard[];
 }
 
-const EMPTY: ScriptNotesFile = { version: 1, comments: {}, altText: {}, removed: {}, ideas: [] };
+export const NO_SCRIPT_NOTES: ScriptNotesFile = { version: 1, comments: {}, altText: {}, removed: {}, ideas: [] };
 
 type ProjectRef = { root: string; name: string };
 
@@ -89,7 +89,7 @@ export function scriptNotesFilePath(project: ProjectRef): string {
 function parseScriptNotesFile(text: string): ScriptNotesFile {
 	try {
 		const raw = JSON.parse(text) as Partial<ScriptNotesFile> | null;
-		if (!raw || typeof raw !== 'object') return EMPTY;
+		if (!raw || typeof raw !== 'object') return NO_SCRIPT_NOTES;
 		const comments: Record<string, CommentEntry[]> = {};
 		if (raw.comments && typeof raw.comments === 'object') {
 			for (const [id, entries] of Object.entries(raw.comments)) {
@@ -130,7 +130,7 @@ function parseScriptNotesFile(text: string): ScriptNotesFile {
 		);
 		return { version: 1, comments, altText, removed, ideas: parseIdeas(raw.ideas) };
 	} catch {
-		return EMPTY;
+		return NO_SCRIPT_NOTES;
 	}
 }
 
@@ -183,7 +183,7 @@ export async function mutateScriptNotes(
 
 export function useScriptNotes(plugin: LoomLoomPlugin, project: ProjectRef | null): ScriptNotesFile {
 	const raw = useVaultFileText(plugin.app, project ? scriptNotesFilePath(project) : null);
-	return useMemo(() => (raw === null ? EMPTY : parseScriptNotesFile(raw)), [raw]);
+	return useMemo(() => (raw === null ? NO_SCRIPT_NOTES : parseScriptNotesFile(raw)), [raw]);
 }
 
 /** A short single-line preview of a span's CURRENT wrapped text — a browser
@@ -411,7 +411,7 @@ export function useAnnotationHandlers(plugin: LoomLoomPlugin, project: ProjectRe
 	const altQueue = useRef<Promise<unknown>>(Promise.resolve());
 
 	const mutate = (fn: (notes: ScriptNotesFile) => ScriptNotesFile) =>
-		project ? mutateScriptNotes(plugin.app, project, fn) : Promise.resolve(EMPTY);
+		project ? mutateScriptNotes(plugin.app, project, fn) : Promise.resolve(NO_SCRIPT_NOTES);
 	const runAlt = <T,>(fn: () => Promise<T>): Promise<T> => {
 		const run = altQueue.current.then(fn);
 		altQueue.current = run.catch((e) => console.error('Loom Loom: alt-text action failed', e));

@@ -1,4 +1,4 @@
-import { App, type Menu, Notice, setTooltip } from 'obsidian';
+import { App, type Menu, Notice, normalizePath, setTooltip } from 'obsidian';
 import {
 	CSSProperties,
 	Fragment,
@@ -42,6 +42,7 @@ import { QUICK_NOTES_ICON, QuickNotesPanel, useQuickNotesToggle } from './quick-
 import { ProjectDef, linkTargetOf } from '../indexer';
 import { setLoomKey, writeFmAt } from '../fm';
 import { LoomNavigator } from './react-view';
+import { useFocus } from './hooks';
 import type { LinkOption } from './markdown-field';
 import { CreateEntityModal, EntityTypeSuggestModal, READABLE, showTypeFilterMenu } from '../project';
 import { chipLook, plainLine, recordLabel } from '../display';
@@ -948,6 +949,7 @@ export function EntityChip({
 			{onOpen ? (
 				<button
 					className="clickable-icon loom-chip-name"
+					data-loom-note={record?.path}
 					onClick={(e) => {
 						if (record && wantsNewTab(e)) plugin.openEntityFile(record.path);
 						else onOpen();
@@ -962,7 +964,9 @@ export function EntityChip({
 					{name}
 				</button>
 			) : (
-				<span className="loom-chip-name">{name}</span>
+				<span className="loom-chip-name" data-loom-note={record?.path}>
+					{name}
+				</span>
 			)}
 			{onRemove ? (
 				<button
@@ -1091,9 +1095,12 @@ export function QuestCard({
 export function RailButton({
 	icon,
 	label,
+	name = label,
 	hint,
 	color,
 	active,
+	pressed,
+	stays,
 	onClick,
 	tutorialTarget,
 	railKey,
@@ -1101,11 +1108,17 @@ export function RailButton({
 }: {
 	icon: string;
 	label: string;
+	/** The word beside the icon, where that isn't `label`. */
+	name?: string;
 	/** What a name that doesn't say it itself opens. */
 	hint?: string;
 	/** Its icon's colour on the page it opens. */
 	color?: string;
 	active?: boolean;
+	/** On or off, for one that switches something. */
+	pressed?: boolean;
+	/** Only changes the page's room, so whoever is writing keeps the cursor. */
+	stays?: boolean;
 	onClick: () => void;
 	/** Lit by the tutorial's spotlight. */
 	tutorialTarget?: boolean;
@@ -1127,13 +1140,16 @@ export function RailButton({
 			style={color ? ({ '--chip': color } as CSSProperties) : undefined}
 			aria-label={tooltip}
 			aria-current={active && railKey !== undefined ? 'page' : undefined}
+			aria-pressed={pressed}
+			onMouseDown={stays ? (e) => e.preventDefault() : undefined}
 			onClick={onClick}
+			data-says-more={name !== label ? '' : undefined}
 			data-tutorial-target={tutorialTarget ? '' : undefined}
 			data-rail-key={railKey}
 		>
 			<Icon name={icon} />
 			<span className="loom-rail-name">
-				{label}
+				{name}
 				{hint ? <small>{hint}</small> : null}
 			</span>
 		</button>
@@ -1260,7 +1276,7 @@ export function tutorialCueText(step: TutorialStep | null): string {
  * a SIBLING of the `<nav>` (see `.loom-qn-panel-wrap`), so the rail's box isn't
  * part of the panel's open/close animation. `active` marks the current page (a
  * `Place`'s key, or 'graph'). `minimal` (Home's stand-in rail) leaves only
- * Quick Notes, where it is on every other page.
+ * Focus and Quick Notes, where they are on every other page.
  */
 export function NavRail({
 	navigator,
@@ -1300,6 +1316,7 @@ export function NavRail({
 		/>
 	);
 	const named = navigator.plugin.settings.railNames;
+	const focus = useFocus(navigator.plugin.app, navigator.leaf);
 	const navRef = useRef<HTMLElement>(null);
 	const [cueTop, setCueTop] = useState<number | null>(null);
 	useEffect(() => {
@@ -1386,6 +1403,9 @@ export function NavRail({
 						<RailButton
 							icon={named ? 'panel-left-close' : 'panel-left-open'}
 							label={t(named ? 'common.hideNames' : 'common.showNames')}
+							// Beside the names only, so it stays the same word while they slide away.
+							name={t('common.hideNames')}
+							stays
 							onClick={() => {
 								navigator.plugin.settings.railNames = !named;
 								void navigator.plugin.saveSettings();
@@ -1394,6 +1414,16 @@ export function NavRail({
 						/>
 					</div>
 				)}
+				{focus ? (
+					<RailButton
+						icon="focus"
+						label={t('common.focusHint')}
+						name={t('common.focus')}
+						pressed={focus.on}
+						stays
+						onClick={focus.toggle}
+					/>
+				) : null}
 				{/* `.loom-qn-trigger-wrap` (`display: contents`, no layout effect of
 				    its own) marks this button as Quick-Notes UI for the focus
 				    tracker in quick-notes.tsx — clicking it shifts DOM focus to the
@@ -1404,7 +1434,7 @@ export function NavRail({
 					<RailButton
 						icon={QUICK_NOTES_ICON}
 						label={t('common.quickNotes')}
-						active={quickNotesOpen}
+						pressed={quickNotesOpen}
 						onClick={() => setQuickNotesOpen((o) => !o)}
 					/>
 				</span>
@@ -1727,5 +1757,81 @@ export function systemOpen(app: App, method: 'openWithDefaultApp' | 'showInFolde
 	} catch (err) {
 		console.error('Loom Loom: system open failed', err);
 		new Notice(t('view.script.systemOpenFailed'));
+	}
+}
+
+/**
+ * Saves an export wherever the user says.
+ *
+ * Prefers the browser's native save dialog (`showSaveFilePicker`), which is
+ * a real OS file chooser and can write anywhere — including outside the
+ * vault, which is the point of an export. Falls back to a download, and
+ * finally to writing into `folder` of the vault, so the action always completes.
+ *
+ * `data` may still be on its way: the dialog has to open right on the click,
+ * so a slow export is awaited behind it.
+ */
+export async function saveExport(
+	app: App,
+	folder: string,
+	name: string,
+	data: Promise<Uint8Array> | string,
+	mime: string
+): Promise<void> {
+	const getBytes = async () => (typeof data === 'string' ? new TextEncoder().encode(data) : await data);
+	const picker = (
+		window as unknown as {
+			showSaveFilePicker?: (options: unknown) => Promise<{
+				createWritable: () => Promise<{ write: (d: BlobPart) => Promise<void>; close: () => Promise<void> }>;
+			}>;
+		}
+	).showSaveFilePicker;
+	const ext = name.slice(name.lastIndexOf('.'));
+	if (typeof picker === 'function') {
+		try {
+			const handle = await picker({
+				suggestedName: name,
+				types: [{ description: ext.toUpperCase().slice(1), accept: { [mime]: [ext] } }],
+			});
+			const bytes = await getBytes();
+			const writable = await handle.createWritable();
+			await writable.write(new Blob([bytes as BlobPart], { type: mime }));
+			await writable.close();
+			new Notice(t('view.script.exportedNotice', { name }));
+			return;
+		} catch (err) {
+			// A cancelled dialog throws AbortError — that's a choice, not a
+			// failure, so it must not fall through to writing a file anyway.
+			if ((err as { name?: string }).name === 'AbortError') return;
+			console.error('Loom Loom: save dialog failed, falling back', err);
+		}
+	}
+	const failed = (err: unknown) => {
+		console.error('Loom Loom: export failed', err);
+		new Notice(t('view.script.exportWriteFailed'));
+	};
+	const bytes = await getBytes().catch(failed);
+	if (!bytes) return;
+	try {
+		const url = URL.createObjectURL(new Blob([bytes as BlobPart], { type: mime }));
+		const link = createEl('a');
+		link.href = url;
+		link.download = name;
+		link.click();
+		window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
+		new Notice(t('view.script.exportedNotice', { name }));
+	} catch (err) {
+		console.error('Loom Loom: export download failed, writing into the vault', err);
+		const path = normalizePath(folder === '' ? name : `${folder}/${name}`);
+		try {
+			const existing = app.vault.getFileByPath(path);
+			// `slice`: what's behind the bytes can be longer than they are.
+			const buffer = bytes.slice().buffer;
+			if (existing) await app.vault.modifyBinary(existing, buffer);
+			else await app.vault.createBinary(path, buffer);
+			new Notice(t('view.script.exportedToPath', { path }));
+		} catch (err2) {
+			failed(err2);
+		}
 	}
 }

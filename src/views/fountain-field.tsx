@@ -1319,7 +1319,13 @@ export const FountainField = forwardRef(function FountainField(
 				const map = new Map<string, LinkSuggestEntry>();
 				for (const opt of entityOptionsRef.current) {
 					const key = opt.name.toLowerCase();
-					if (!map.has(key)) map.set(key, { insert: `@[${mentionText(opt)}]`, displayLabel: opt.name });
+					if (!map.has(key)) {
+						map.set(key, {
+							insert: `@[${mentionText(opt)}]`,
+							insertAs: (typed) => `@[${opt.aliasOf ?? opt.name}|${typed}]`,
+							displayLabel: opt.name,
+						});
+					}
 				}
 				return map;
 			},

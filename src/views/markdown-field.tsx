@@ -31,6 +31,7 @@ import {
 	partiallyOverlaps,
 	protectHidden,
 	refreshAnnotations,
+	scrollToPos,
 	scrollWithinEditor,
 	searchHit,
 	showHit,
@@ -1187,7 +1188,14 @@ export const MarkdownField = forwardRef<MarkdownFieldHandle, {
 						// splices between existing brackets; the ambient suggester has
 						// none, so it supplies them. `displayLabel` is the clean label
 						// the pill shows, never the raw managed filename.
-						if (!map.has(key)) map.set(key, { insert: `[[${n.insert}]]`, displayLabel: n.label });
+						if (!map.has(key)) {
+							const target = n.insert.split('|')[0];
+							map.set(key, {
+								insert: `[[${n.insert}]]`,
+								insertAs: (typed) => `[[${target}|${typed}]]`,
+								displayLabel: n.label,
+							});
+						}
 					}
 					ambientCorpusCache = { source, map };
 				}
@@ -1343,9 +1351,7 @@ export const MarkdownField = forwardRef<MarkdownFieldHandle, {
 		ref,
 		() => ({
 			scrollToPos: (pos: number) => {
-				const view = viewRef.current;
-				if (!view) return;
-				view.dispatch({ effects: EditorView.scrollIntoView(pos, { y: 'center' }) });
+				if (viewRef.current) scrollToPos(viewRef.current, pos);
 			},
 			showHit: (hit) => showHit(viewRef.current, hit),
 			focusEnd: () => {

@@ -22,7 +22,7 @@ export interface TimelineColumn {
 	events: EntityRecord[];
 }
 
-function bySortKey(a: EntityRecord, b: EntityRecord): number {
+export function bySortKey(a: EntityRecord, b: EntityRecord): number {
 	const ka = a.date?.sortKey ?? Number.POSITIVE_INFINITY;
 	const kb = b.date?.sortKey ?? Number.POSITIVE_INFINITY;
 	return ka === kb ? a.name.localeCompare(b.name) : ka - kb;

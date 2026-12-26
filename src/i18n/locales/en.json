@@ -175,6 +175,7 @@
 		"invalidDate": "Couldn't read that date. Use year-month-day, e.g. {example}.",
 		"clickToOpen": "{key}+click to open",
 		"mapsLabel": "Maps",
+		"storyLabel": "The story so far",
 		"scriptLabel": "Script",
 		"bookLabel": "Book",
 		"noMatches": "No matches.",
@@ -193,8 +194,10 @@
 			"ideas": "Ideas"
 		},
 		"moreActions": "More actions",
-		"hideNames": "Hide names",
+		"hideNames": "Minimise",
 		"showNames": "Show names",
+		"focus": "Focus",
+		"focusHint": "Focus: more room, without Obsidian's sidebars",
 		"close": "Close",
 		"clearSearch": "Clear search",
 		"dragToReorder": "Drag, or press the up and down arrows, to reorder",
@@ -419,6 +422,8 @@
 				"noSession": "No session",
 				"involved": "Involved",
 				"where": "Where",
+				"named": "Also named",
+				"leaveOut": "Leave these out",
 				"none": "Nothing happened here yet.",
 				"noneInSession": "Nothing written down yet. Add an event for anything worth remembering: a fight, a bargain, a door left open.",
 				"noNotes": "No session tells of this yet.",
@@ -904,6 +909,17 @@
 			"noteCount_one": "{count} note",
 			"noteCount_other": "{count} notes",
 			"empty": "What would you like to start?"
+		},
+		"story": {
+			"search": "Search the story…",
+			"withNotes": "With Notes",
+			"copy": "Copy all",
+			"copySession": "Copy this session",
+			"copied": "Copied.",
+			"exportPdf": "Export as PDF",
+			"empty": "What you write down about your sessions comes together here: one text to read, to send to your group or to print.",
+			"emptyPlanning": "Only events that have happened are in it.",
+			"openSessions": "Open Sessions"
 		},
 		"ideas": {
 			"unsorted": "Unsorted",

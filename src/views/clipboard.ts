@@ -52,17 +52,21 @@ export function pasteChoice(view: EditorView, pos: number): void {
 	view.focus();
 }
 
-/** Puts a text of the field on the clipboard. False, with a notice, when that's refused. */
-export async function writeClipboard(view: EditorView, text: string): Promise<boolean> {
+/** Puts a text on the clipboard of the window it's in: a clipboard only works for the
+ *  one in front. False, with a notice, when that's refused. */
+export async function copyText(win: Window, text: string): Promise<boolean> {
 	try {
-		// The window the field is in: a clipboard only works for the one in front.
-		await view.dom.win.navigator.clipboard.writeText(toClipboard(text));
+		await win.navigator.clipboard.writeText(text);
 		return true;
 	} catch {
 		new Notice(t('view.script.contextMenu.clipboardWriteFailed'));
 		return false;
 	}
 }
+
+/** Puts a text of the field on the clipboard. */
+export const writeClipboard = (view: EditorView, text: string): Promise<boolean> =>
+	copyText(view.dom.win, toClipboard(text));
 
 /** Pastes from the menu, which works like the keys. */
 export async function pasteFromClipboard(view: EditorView): Promise<void> {

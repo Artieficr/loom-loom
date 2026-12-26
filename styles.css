@@ -191,13 +191,15 @@ button.loom-toggle {
 	font-weight: var(--font-normal);
 }
 
-button.loom-toggle.is-on {
+button.loom-toggle.is-on,
+button.loom-rail-btn[aria-pressed='true'] {
 	background: color-mix(in srgb, var(--interactive-accent) 14%, var(--background-primary));
 	border-color: color-mix(in srgb, var(--interactive-accent) 55%, transparent);
 	color: var(--text-normal);
 }
 
-button.loom-toggle.is-on > .loom-icon {
+button.loom-toggle.is-on > .loom-icon,
+button.loom-rail-btn[aria-pressed='true'] > .loom-icon {
 	color: var(--interactive-accent);
 }
 
@@ -881,6 +883,9 @@ button.loom-row-caret {
 	padding: var(--size-4-2);
 	background: var(--background-primary);
 	border-right: 1px solid var(--background-modifier-border);
+	/* In step with everything below that has the same time, and with the Quick
+	   Notes panel, which hangs on this edge. */
+	transition: width 200ms ease;
 }
 
 /* The pages scroll on their own, so a long list never pushes what's at the
@@ -893,7 +898,7 @@ button.loom-row-caret {
 	/* Room for the focus ring, which the scroller would cut off. */
 	margin: -3px;
 	padding: 3px;
-	overflow-y: auto;
+	overflow: hidden auto;
 	scrollbar-width: none;
 }
 
@@ -901,17 +906,24 @@ button.loom-row-caret {
 	flex: 1;
 }
 
+/* The icon stands in the middle of the narrow rail and at the same spot in the
+   wide one, so only the rail's edge moves and the names come out beside it. */
 button.loom-rail-btn {
 	--icon-size: 1.15em;
 	position: relative;
 	flex: none;
+	justify-content: flex-start;
+	gap: 0.58em;
 	width: 100%;
 	height: calc(var(--loom-text) * 2);
-	padding: 0;
+	padding: 0 0.425em;
+	/* A name of two lines is higher than the narrow rail's button. */
+	overflow-y: clip;
 	color: var(--text-muted);
 	font-size: var(--loom-text);
 	font-weight: var(--font-normal);
 	opacity: 1;
+	transition: height 200ms ease;
 }
 
 button.loom-rail-btn:hover {
@@ -945,11 +957,18 @@ button.loom-rail-btn[aria-current]::before {
 }
 
 .loom-rail-name {
-	display: none;
 	min-width: 0;
 	overflow: hidden;
-	text-overflow: ellipsis;
+	font-size: 0.9375em;
+	text-align: start;
 	white-space: nowrap;
+	opacity: 0;
+	transition: opacity 200ms ease;
+}
+
+.loom-rail-name > small {
+	display: block;
+	font-size: var(--loom-text-xs);
 }
 
 /* The names' own switch only makes sense where they'd fit. */
@@ -967,48 +986,42 @@ button.loom-rail-btn[aria-current]::before {
 		--loom-rail-w: calc(var(--loom-text) * 11);
 	}
 
-	.loom-rail-names button.loom-rail-btn {
+	.loom-rail-names button.loom-rail-btn:not([data-says-more]) {
 		--no-tooltip: true;
-		justify-content: flex-start;
-		gap: 0.6em;
-		padding: 0 0.55em;
-		font-size: calc(var(--loom-text) * 0.9375);
-	}
-
-	.loom-rail-names .loom-rail-name {
-		display: block;
-		text-align: start;
 	}
 
 	.loom-rail-names button.loom-rail-btn:has(small) {
-		height: auto;
-		padding-block: 0.3em;
+		height: calc(var(--loom-text) * 2.9);
 	}
 
-	.loom-rail-names .loom-rail-name > small {
-		display: block;
-		font-size: var(--loom-text-xs);
+	/* A long name gets its dots once the rail stands still: on the way every
+	   name is cut off. */
+	.loom-rail-names .loom-rail-name {
+		text-overflow: ellipsis;
+		opacity: 1;
+		transition:
+			opacity 200ms ease,
+			text-overflow 0s 200ms allow-discrete;
 	}
 }
 
-/* Home's stand-in: only Quick Notes, in its usual corner, with its name out
-   over the page while its panel is closed. */
+/* Home's stand-in: only Focus and Quick Notes, in their usual corner, with
+   their names out over the page while the panel is closed. */
 .loom-rail-minimal {
 	background: transparent;
 	border-right-color: transparent;
 }
 
-.loom-rail-minimal button.loom-rail-btn:not(.is-active) {
-	--no-tooltip: true;
-	justify-content: flex-start;
-	gap: 0.6em;
+.loom-rail-minimal:not(:has(~ .loom-qn-panel-open)) button.loom-rail-btn {
 	width: max-content;
-	padding: 0 0.55em;
-	font-size: calc(var(--loom-text) * 0.9375);
 }
 
-.loom-rail-minimal button.loom-rail-btn:not(.is-active) > .loom-rail-name {
-	display: block;
+.loom-rail-minimal:not(:has(~ .loom-qn-panel-open)) button.loom-rail-btn:not([data-says-more]) {
+	--no-tooltip: true;
+}
+
+.loom-rail-minimal:not(:has(~ .loom-qn-panel-open)) .loom-rail-name {
+	opacity: 1;
 }
 
 /* Marks the button for quick-notes.tsx's focus tracker, without a box. */
@@ -1068,6 +1081,10 @@ button.loom-rail-btn[aria-current]::before {
 	box-shadow: var(--shadow-l, 0 4px 16px rgba(0, 0, 0, 0.2));
 	display: flex;
 	flex-direction: column;
+	/* Stays at the rail's edge while that slides. */
+	transition:
+		width 200ms ease,
+		padding-left 200ms ease;
 }
 
 /* Dims what's behind the open panel. Clicks go through it: with the panel open
@@ -1096,6 +1113,21 @@ button.loom-rail-btn[aria-current]::before {
 	padding: var(--size-4-2) var(--size-4-3) var(--size-4-2) calc(var(--loom-rail-w) + var(--size-4-3));
 	border-bottom: 1px solid var(--background-modifier-border);
 	flex-shrink: 0;
+	transition:
+		margin-left 200ms ease,
+		padding-left 200ms ease;
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.loom-rail,
+	.loom-rail button.loom-rail-btn,
+	.loom-rail .loom-rail-name,
+	.loom-qn-panel-wrap,
+	.loom-qn-panel-wrap.loom-qn-panel-open,
+	.loom-qn-panel,
+	.loom-qn-header {
+		transition: none;
+	}
 }
 
 .loom-qn-title {
@@ -1320,8 +1352,10 @@ button.loom-rail-btn[aria-current]::before {
 	margin: 0 0 var(--size-4-2);
 }
 
-/* The threads: under the circles, from the spool out to each. */
-.loom-home-threads {
+/* A thread, right behind the circle it runs to. It glides into its other path as
+   the circle grows, or the middle one does: `thread` (home-view.tsx) draws them for
+   the sizes the circles have under the pointer. */
+.loom-wheel-thread {
 	position: absolute;
 	inset: 0;
 	width: 100%;
@@ -1329,10 +1363,20 @@ button.loom-rail-btn[aria-current]::before {
 	pointer-events: none;
 }
 
-.loom-home-threads > path {
+.loom-wheel-thread > path {
 	fill: none;
 	opacity: 0.45;
+	stroke: var(--wheel-color);
 	stroke-width: 0.45;
+	transition: d 150ms ease;
+}
+
+.loom-wheel-card:hover + .loom-wheel-thread > path {
+	d: var(--thread-card-grown);
+}
+
+.loom-wheel-center:hover ~ .loom-wheel-thread > path {
+	d: var(--thread-spool-grown);
 }
 
 /* Home wheel: the Loom button centered, satellite cards on a circle around it
@@ -3011,7 +3055,8 @@ button.loom-choice {
 }
 
 .loom-conn-group > .loom-group-head,
-.loom-conn > .loom-md-field {
+.loom-conn > .loom-md-field,
+.loom-conn-when {
 	grid-column: 1 / -1;
 }
 
@@ -3068,9 +3113,15 @@ button.loom-conn-toggle {
 	white-space: nowrap;
 }
 
-.loom-conn > .loom-md-field {
+.loom-conn > .loom-md-field,
+.loom-conn-when {
 	margin: var(--size-2-1) 0 var(--size-4-3) calc(var(--loom-text) * 1.4 + var(--size-2-3));
 	width: auto;
+}
+
+/* Over the text it belongs to. */
+.loom-conn-when {
+	margin-bottom: 0;
 }
 
 @container loom-page (max-width: 620px) {
@@ -5730,6 +5781,8 @@ body.loom-follow-theme-color .loom-setting-color-preview u {
 	--checkbox-marker-color: #fff;
 	--text-muted: currentColor;
 	--text-accent: currentColor;
+	--link-color: currentColor;
+	--link-color-hover: currentColor;
 	--highlight-background: #ffe58a;
 	--loom-measured-h1: currentColor;
 	--loom-measured-h2: currentColor;
@@ -5737,6 +5790,27 @@ body.loom-follow-theme-color .loom-setting-color-preview u {
 	--loom-measured-h4: currentColor;
 	--loom-measured-bold: currentColor;
 	--loom-measured-italic: currentColor;
+}
+
+/* The story so far: a book with a chapter for every session. A name opens its note,
+   so it's underlined under the pointer. */
+.loom-story button.loom-name,
+.loom-story button.loom-name:hover {
+	color: inherit;
+	font-weight: inherit;
+}
+
+.loom-story button.loom-name:hover {
+	text-decoration: underline;
+}
+
+.loom-story .loom-md-field .cm-line:is(.loom-md-h3, .loom-md-h4) {
+	font-size: 1em;
+	font-weight: 700;
+}
+
+.loom-story .loom-md-field .cm-line.loom-md-h4 {
+	font-style: italic;
 }
 
 /* A chapter reads as running text, not as a field. */
@@ -6034,7 +6108,7 @@ button.loom-paper-btn.is-active {
 	color: var(--text-on-accent);
 }
 
-/* In the left margin, by the heading of the scene or chapter it opens. */
+/* In the left margin, by the heading of the scene, chapter or session it's for. */
 .loom-paper-open {
 	position: absolute;
 	top: 50%;
@@ -6502,11 +6576,13 @@ body.loom-follow-theme-color .loom-branch-title-preview-bold {
 	padding: var(--size-2-2) 0 18px 0;
 }
 
-/* Adds a branch to a choice: half over the choice's lower edge. */
+/* Adds a branch to a choice: half over the choice's lower edge, which is drawn
+   after it and mustn't run through its circle. */
 button.loom-fountain-branch-add-btn,
 button.loom-fountain-branch-add-btn:hover {
 	--icon-size: 14px;
 	position: absolute;
+	z-index: 1;
 	left: 1.5rem;
 	bottom: -10px;
 	box-sizing: border-box;
@@ -6515,8 +6591,12 @@ button.loom-fountain-branch-add-btn:hover {
 	padding: 0;
 	border: 1px solid var(--text-accent);
 	border-radius: 50%;
-	background: var(--background-primary);
+	background: #fff;
 	color: var(--text-accent);
+}
+
+.theme-dark button.loom-fountain-branch-add-btn {
+	background: #121314;
 }
 
 button.loom-fountain-branch-add-btn:hover {

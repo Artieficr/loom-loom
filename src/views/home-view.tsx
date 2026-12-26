@@ -65,6 +65,23 @@ export class HomeView extends LoomFileReactView {
 /** How many of the notes last worked on Home offers. */
 const RECENT = 6;
 
+/** The radius of the wheel's middle circle and of the ones around it, in hundredths
+ *  of its width. They grow under the pointer by as much as styles.css says. */
+const SPOOL = 17;
+const CARD = 11;
+/** How far round an edge from the nearest point a thread is tied, in radians. */
+const TIED_AT = 0.38;
+
+/** The thread to a circle around the wheel, from edge to edge. It's tied to the same
+ *  point of an edge whatever the circle's size, so it moves along with one that grows. */
+function thread(x: number, y: number, spool: number, card: number): string {
+	/** A point so far out towards the circle, and so far beside that line. */
+	const at = (out: number, beside: number) =>
+		`${(x * out - y * beside).toFixed(2)} ${(y * out + x * beside).toFixed(2)}`;
+	const [cos, sin] = [Math.cos(TIED_AT), Math.sin(TIED_AT)];
+	return `M${at(spool * cos, spool * sin)}Q${at(23, 7)} ${at(39 - card * cos, card * sin)}`;
+}
+
 /**
  * The project's map-page count for the wheel's Maps entry. Maps live in a JSON
  * file, not in the entity index, so this reads that file directly and re-reads it
@@ -176,16 +193,6 @@ function Home({ view }: { view: HomeView }) {
 			)}
 			<div className="loom-home-space">
 				<div className="loom-home-wheel">
-					{/* A thread runs from the spool to each of them. */}
-					<svg className="loom-home-threads" viewBox="-50 -50 100 100" aria-hidden="true">
-						{satellites.map((s) => (
-							<path
-								key={s.key}
-								style={{ stroke: s.color }}
-								d={`M0 0Q${(s.x * 20 - s.y * 7).toFixed(2)} ${(s.y * 20 + s.x * 7).toFixed(2)} ${(s.x * 39).toFixed(2)} ${(s.y * 39).toFixed(2)}`}
-							/>
-						))}
-					</svg>
 					<button
 						className={
 							loomCustom
@@ -217,6 +224,8 @@ function Home({ view }: { view: HomeView }) {
 							'--wheel-x': s.x.toFixed(4),
 							'--wheel-y': s.y.toFixed(4),
 							'--wheel-color': s.color,
+							'--thread-card-grown': `path("${thread(s.x, s.y, SPOOL, CARD * 1.18)}")`,
+							'--thread-spool-grown': `path("${thread(s.x, s.y, SPOOL * 1.12, CARD)}")`,
 						} as CSSProperties;
 						const lit = s.key === tutorialSatellite;
 						return (
@@ -231,6 +240,9 @@ function Home({ view }: { view: HomeView }) {
 									<span className="loom-wheel-btn-label">{s.label}</span>
 									{s.count ? <span className="loom-wheel-btn-count">{s.count}</span> : null}
 								</button>
+								<svg className="loom-wheel-thread" style={style} viewBox="-50 -50 100 100" aria-hidden="true">
+									<path d={thread(s.x, s.y, SPOOL, CARD)} />
+								</svg>
 								{lit ? (
 									<div className="loom-wheel-cue" style={style}>
 										<StartCue side="left" text={tutorialCueText(tutorialStep)} />

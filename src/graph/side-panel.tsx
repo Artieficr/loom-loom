@@ -1,6 +1,6 @@
 import { PointerEvent as ReactPointerEvent, memo, useRef, useState } from 'react';
 import { Connection, ENTITY_TYPES, EntityRecord, EntityType, entityPlural } from '../types';
-import { connectionText } from '../display';
+import { connectionText, noteTexts } from '../display';
 import { EntityChip, IconButton, SectionHeader } from '../views/common';
 import { MarkdownField } from '../views/markdown-field';
 import type { LinkOption } from '../views/markdown-field';
@@ -140,6 +140,9 @@ export const GraphSidePanel = memo(function GraphSidePanel({
 		deduped.push(...(outgoing.length > 0 ? outgoing : list));
 	}
 
+	/** How what the note says begins. */
+	const firstLine = noteTexts(record)[0]?.split('\n').find((l) => l.trim() !== '');
+
 	const groups = new Map<EntityType, Connection[]>();
 	for (const conn of deduped) {
 		const list = groups.get(conn.record.type) ?? [];
@@ -167,13 +170,12 @@ export const GraphSidePanel = memo(function GraphSidePanel({
 					/>
 					<IconButton icon="x" label={t('view.graph.closePanel')} onClick={onClose} />
 				</div>
-				{record.notes !== '' ? (
-					// The start of the Notes — its first line, kept as markdown so
-					// its links stay live.
+				{firstLine !== undefined ? (
+					// Kept as markdown so its links stay live.
 					<div className="loom-sidepanel-desc loom-quiet-text">
 						<MarkdownField
 							app={plugin.app}
-							value={record.notes.split('\n').find((l) => l.trim() !== '') ?? ''}
+							value={firstLine}
 							names={names}
 							linkLabels={linkLabels}
 							onOpenLink={onOpenLink}

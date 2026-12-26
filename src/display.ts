@@ -62,27 +62,48 @@ export function autoGrowTextarea(el: HTMLTextAreaElement | null): void {
 	el.style.height = `${el.scrollHeight + el.offsetHeight - el.clientHeight}px`;
 }
 
-/**
- * The first line of `text` with anything on it, its markdown reduced to plain
- * text: a link to its label or the linked entity's name, emphasis marks, a
- * heading's `#`s, a list bullet and a checkbox dropped.
- */
-export function plainLine(text: string, sourcePath: string, plugin: LoomLoomPlugin): string {
-	const line = text.split('\n').find((l) => l.trim() !== '') ?? '';
-	return line
+/** `text` with every link as the name it shows. */
+export function linkNames(text: string, sourcePath: string, plugin: LoomLoomPlugin): string {
+	return text
 		.replace(/\[\[([^\]|]*)\|([^\]]*)\]\]/g, '$2')
 		.replace(/\[\[([^\]]*)\]\]/g, (_, target: string) => {
 			const linked = plugin.indexer.resolve(target, sourcePath);
 			return linked ? recordLabel(linked, plugin.indexer.getProjectByRoot(linked.project) ?? null) : target;
-		})
+		});
+}
+
+/** `text` as it reads without its markdown: links as names, no signs for
+ *  headings, bold and the like, no pictures. Lists keep their dashes. */
+export function plainText(text: string, sourcePath: string, plugin: LoomLoomPlugin): string {
+	return linkNames(text.replace(/!\[\[[^\]]*\]\]/g, ''), sourcePath, plugin)
+		.replace(/^([ \t]*)[-+*][ \t]+(\[.\][ \t]+)?/gm, '$1- ')
 		.replace(/[*_~`]+/g, '')
-		.replace(/^\s*(#+|[-+*]|\d+\.|>)\s+(\[.\]\s+)?/, '')
+		.replace(/^[ \t]*#+[ \t]+/gm, '');
+}
+
+/** The first line of `text` with anything on it, as plain text and without its
+ *  bullet, number or checkbox. */
+export function plainLine(text: string, sourcePath: string, plugin: LoomLoomPlugin): string {
+	const line = text.split('\n').find((l) => l.trim() !== '') ?? '';
+	return plainText(line, sourcePath, plugin)
+		.replace(/^\s*([-+]|\d+\.|>)\s+(\[.\]\s+)?/, '')
 		.trim();
 }
 
-/** A one-line preview of a record's Notes. */
+/** Everything a note says: its Notes, then what was written about it session by
+ *  session. An event often has only the second. */
+export const noteTexts = (record: EntityRecord): string[] =>
+	[record.notes, ...record.sessionNotes.map((note) => note.text)].filter((text) => text.trim() !== '');
+
+/** A one-line preview of what a note says. */
 export const notesPreview = (record: EntityRecord, plugin: LoomLoomPlugin): string =>
-	plainLine(record.notes, record.path, plugin);
+	plainLine(noteTexts(record)[0] ?? '', record.path, plugin);
+
+/** The same for a tooltip: 30 words of it at most. */
+export function notesTip(record: EntityRecord, plugin: LoomLoomPlugin): string {
+	const words = notesPreview(record, plugin).split(/\s+/);
+	return words.slice(0, 30).join(' ') + (words.length > 30 ? ' …' : '');
+}
 
 /** The kinds of connection Loom makes by itself, in words: seen from the note
  *  that declares it, and from the other one. '' where the other note's type

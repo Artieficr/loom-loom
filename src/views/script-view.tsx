@@ -1,4 +1,4 @@
-import { Menu, Notice, normalizePath } from 'obsidian';
+import { Menu, Notice } from 'obsidian';
 import { ReactElement, useEffect, useMemo, useRef, useState } from 'react';
 import { t, tn } from '../i18n';
 import { advanceTutorial, currentTutorialStep } from '../tutorial';
@@ -96,6 +96,7 @@ import {
 	ViewShell,
 	noProjectMessage,
 	scrollIntoContainer,
+	saveExport,
 	systemOpen,
 	PageNav,
 	EmptyPage,
@@ -801,77 +802,6 @@ function Script({ view }: { view: ScriptView }) {
 	// --- Menus --------------------------------------------------------------
 
 	/**
-	 * Saves an export wherever the user says.
-	 *
-	 * Prefers the browser's native save dialog (`showSaveFilePicker`), which is
-	 * a real OS file chooser and can write anywhere — including outside the
-	 * vault, which is the point of an export. Falls back to a download, and
-	 * finally to writing beside the script, so the action always completes.
-	 *
-	 * `data` may still be on its way: the dialog has to open right on the click,
-	 * so a slow export is awaited behind it.
-	 */
-	const saveExport = async (name: string, data: Promise<Uint8Array> | string, mime: string) => {
-		const getBytes = async () => (typeof data === 'string' ? new TextEncoder().encode(data) : await data);
-		const picker = (
-			window as unknown as {
-				showSaveFilePicker?: (options: unknown) => Promise<{
-					createWritable: () => Promise<{ write: (d: BlobPart) => Promise<void>; close: () => Promise<void> }>;
-				}>;
-			}
-		).showSaveFilePicker;
-		const ext = name.slice(name.lastIndexOf('.'));
-		if (typeof picker === 'function') {
-			try {
-				const handle = await picker({
-					suggestedName: name,
-					types: [{ description: ext.toUpperCase().slice(1), accept: { [mime]: [ext] } }],
-				});
-				const bytes = await getBytes();
-				const writable = await handle.createWritable();
-				await writable.write(new Blob([bytes as BlobPart], { type: mime }));
-				await writable.close();
-				new Notice(t('view.script.exportedNotice', { name }));
-				return;
-			} catch (err) {
-				// A cancelled dialog throws AbortError — that's a choice, not a
-				// failure, so it must not fall through to writing a file anyway.
-				if ((err as { name?: string }).name === 'AbortError') return;
-				console.error('Loom Loom: save dialog failed, falling back', err);
-			}
-		}
-		const failed = (err: unknown) => {
-			console.error('Loom Loom: export failed', err);
-			new Notice(t('view.script.exportWriteFailed'));
-		};
-		const bytes = await getBytes().catch(failed);
-		if (!bytes) return;
-		try {
-			const url = URL.createObjectURL(new Blob([bytes as BlobPart], { type: mime }));
-			const link = createEl('a');
-			link.href = url;
-			link.download = name;
-			link.click();
-			window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
-			new Notice(t('view.script.exportedNotice', { name }));
-		} catch (err) {
-			console.error('Loom Loom: export download failed, writing into the vault', err);
-			const folder = file.parent?.path ?? '';
-			const path = normalizePath(folder === '' ? name : `${folder}/${name}`);
-			try {
-				const existing = plugin.app.vault.getFileByPath(path);
-				// `slice`: what's behind the bytes can be longer than they are.
-				const buffer = bytes.slice().buffer;
-				if (existing) await plugin.app.vault.modifyBinary(existing, buffer);
-				else await plugin.app.vault.createBinary(path, buffer);
-				new Notice(t('view.script.exportedToPath', { path }));
-			} catch (err2) {
-				failed(err2);
-			}
-		}
-	};
-
-	/**
 	 * Imports an external .fountain over this project's script.
 	 *
 	 * Destructive to the SCRIPT and only to the script: the current text is
@@ -989,6 +919,7 @@ function Script({ view }: { view: ScriptView }) {
 	 */
 	const actionMenu = () => {
 		const stem = file.basename;
+		const folder = file.parent?.path ?? '';
 		const menu = new Menu();
 		menu.addItem((i) =>
 			i
@@ -1012,7 +943,7 @@ function Script({ view }: { view: ScriptView }) {
 						if (!complete) new Notice(t('view.script.pdfLettersMissing'), 10_000);
 						return bytes;
 					});
-					void saveExport(`${stem}.pdf`, pdf, 'application/pdf');
+					void saveExport(plugin.app, folder, `${stem}.pdf`, pdf, 'application/pdf');
 				})
 		);
 		menu.addItem((i) =>
@@ -1021,6 +952,8 @@ function Script({ view }: { view: ScriptView }) {
 				.setIcon('file-down')
 				.onClick(() =>
 					void saveExport(
+						plugin.app,
+						folder,
 						`${stem}.fountain`,
 						stripAnnotationMarkers(stripEntityLinksForDisplay(stripLoomIds(text))),
 						'text/plain'

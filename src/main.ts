@@ -12,6 +12,7 @@ import {
 	VIEW_HOME,
 	VIEW_LIST,
 	VIEW_MAP,
+	VIEW_STORY,
 	VIEW_PROJECTS,
 	VIEW_PROSE,
 	VIEW_SCRIPT,
@@ -35,11 +36,13 @@ import { HomeView } from './views/home-view';
 import { LoomFileReactView, LoomReactView } from './views/react-view';
 import { entityMenu } from './views/entity-menu';
 import { EntityListView } from './views/list-view';
+import { showNotesOnHover } from './views/note-hover';
 import { GraphView } from './views/graph-view';
 import { EntityView } from './views/entity-view';
 import { GroupView } from './views/group-view';
 import { MapView, mapsFilePath, relinkInMapsFile } from './views/map-view';
 import { ScriptView } from './views/script-view';
+import { StoryView } from './views/story-view';
 import { flushAllScripts, scriptFilePath } from './views/script-buffer';
 import { scriptNotesFilePath } from './views/script-notes';
 import { quickNotesFilePath } from './views/quick-notes';
@@ -121,14 +124,21 @@ export default class LoomLoomPlugin extends Plugin {
 
 	/** Every open window's `<body>` — the main one plus any popouts — so the
 	 *  body-level classes/properties below reach views in a popout too. */
-	private windowBodies = new Set<HTMLElement>([document.body]);
+	private windowBodies = new Set<HTMLElement>();
+
+	private addWindow(body: HTMLElement): void {
+		if (this.windowBodies.has(body)) return;
+		this.windowBodies.add(body);
+		showNotesOnHover(this, body);
+	}
 
 	async onload(): Promise<void> {
+		this.addWindow(document.body);
 		registerIcons();
 		await this.loadSettings();
 		this.registerEvent(
 			this.app.workspace.on('window-open', (_w, win) => {
-				this.windowBodies.add(win.document.body);
+				this.addWindow(win.document.body);
 				this.applyTextSize();
 				this.applyThemeTextColoring();
 			})
@@ -154,6 +164,7 @@ export default class LoomLoomPlugin extends Plugin {
 		this.registerView(VIEW_ENTITY, (leaf) => new EntityView(leaf, this));
 		this.registerView(VIEW_GROUP, (leaf) => new GroupView(leaf, this));
 		this.registerView(VIEW_MAP, (leaf) => new MapView(leaf, this));
+		this.registerView(VIEW_STORY, (leaf) => new StoryView(leaf, this));
 		this.registerView(VIEW_SCRIPT, (leaf) => new ScriptView(leaf, this));
 		this.registerView(VIEW_PROSE, (leaf) => new BookView(leaf, this));
 		this.registerView(VIEW_PROJECTS, (leaf) => new ProjectsView(leaf, this));
@@ -312,7 +323,7 @@ export default class LoomLoomPlugin extends Plugin {
 			// until the user happened to toggle the setting off and on again.
 			// Popouts already open when the plugin loads never fire
 			// `window-open`, so pick their bodies up from their leaves here.
-			this.app.workspace.iterateAllLeaves((leaf) => this.windowBodies.add(leaf.view.containerEl.doc.body));
+			this.app.workspace.iterateAllLeaves((leaf) => this.addWindow(leaf.view.containerEl.doc.body));
 			this.applyTextSize();
 			this.applyThemeTextColoring();
 			this.applyProjectsSidebarTab();

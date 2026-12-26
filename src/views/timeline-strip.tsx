@@ -26,12 +26,9 @@ import { LoomNavigator } from './react-view';
 import { AddButton, Icon, Truncated, cx, dealOrder, scrollAtEdges, usePickUp } from './common';
 import { EVENT_KIND_ICONS } from './entity-menu';
 import { CalendarModal, openStoryDate, storyDateLabel, writeStoryDate } from './story-date-field';
-import { notesPreview, recordLabel } from '../display';
+import { notesTip, recordLabel } from '../display';
 import { useIndexVersion } from './hooks';
 import { t } from '../i18n';
-
-/** Longest description shown in the hover tooltip, in words. */
-const TOOLTIP_MAX_WORDS = 30;
 
 /** What the strip shows: the order things are told in (sessions or acts), or
  *  the order they happened in. */
@@ -72,11 +69,6 @@ const RAIL_INSET = 12; // padding-left: bubble edge → nesting rail
 const EVENTS_INDENT = 36; // margin-left(24) + padding-left(12): column edge → bubble
 const COL_GAP = 6; // .loom-col gap: header bottom → events top
 const EVENTS_GAP = 6; // .loom-col-events gap: between event bubbles
-
-function truncateWords(text: string, max: number): string {
-	const words = text.split(/\s+/).filter((w) => w !== '');
-	return words.length <= max ? text : words.slice(0, max).join(' ') + ' …';
-}
 
 interface TooltipState {
 	record: EntityRecord;
@@ -935,6 +927,7 @@ export const TimelineStrip = memo(function TimelineStrip({
 	};
 
 	const bubbleProps = { navigator, setTooltip };
+	const says = tooltip ? notesTip(tooltip.record, plugin) : '';
 	// The demo plays over the first column that has a column after it to move into.
 	const [demoOff, setDemoOff] = useState(false);
 	useEffect(() => setDemoOff(false), [moveDemo]);
@@ -1234,9 +1227,7 @@ export const TimelineStrip = memo(function TimelineStrip({
 							{mode === 'told' && storyDateLabel(tooltip.record) !== '' ? (
 								<div className="loom-tooltip-date">{storyDateLabel(tooltip.record)}</div>
 							) : null}
-							{tooltip.record.notes !== '' ? (
-								<div>{truncateWords(notesPreview(tooltip.record, plugin), TOOLTIP_MAX_WORDS)}</div>
-							) : null}
+							{says !== '' ? <div>{says}</div> : null}
 						</div>,
 						tooltip.body
 					)

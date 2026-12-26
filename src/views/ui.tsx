@@ -236,6 +236,7 @@ export function AddButton({
 	onClick,
 	lit,
 	className,
+	note,
 }: {
 	label: string;
 	icon?: string;
@@ -243,10 +244,13 @@ export function AddButton({
 	/** Lit by the tutorial's spotlight. */
 	lit?: boolean;
 	className?: string;
+	/** Path of the note it adds, which hovering then tells about. */
+	note?: string;
 }) {
 	return (
 		<button
 			className={cx('clickable-icon loom-add-btn', className)}
+			data-loom-note={note}
 			onClick={onClick}
 			data-tutorial-target={lit ? '' : undefined}
 		>

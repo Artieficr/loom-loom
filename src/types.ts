@@ -402,6 +402,9 @@ export interface SessionNoteDecl {
 	 *  later deaths/leaves don't rewrite history). Rendered as one "Group" chip
 	 *  but each member connects individually, exactly like `involved`. */
 	group: string[];
+	/** Names of notes the text mentions and that aren't to be offered here:
+	 *  plain names, since a link would connect them. */
+	notInvolved: string[];
 }
 
 /** One faction membership as declared in the faction's `members` frontmatter.
@@ -795,6 +798,7 @@ export const VIEW_GRAPH = 'loom-loom-graph';
 export const VIEW_ENTITY = 'loom-loom-entity';
 export const VIEW_GROUP = 'loom-loom-group';
 export const VIEW_MAP = 'loom-loom-map';
+export const VIEW_STORY = 'loom-loom-story';
 export const VIEW_SCRIPT = 'loom-loom-script';
 export const VIEW_PROSE = 'loom-loom-prose';
 export const VIEW_PROJECTS = 'loom-loom-projects';
@@ -806,6 +810,12 @@ export const VIEW_PROJECTS = 'loom-loom-projects';
 export const MAPS_ICON = 'map';
 export function mapsLabel(): string {
 	return t('common.mapsLabel');
+}
+
+/** The story so far: every session's events as one text (src/story.ts). */
+export const STORY_ICON = 'book-open-text';
+export function storyLabel(): string {
+	return t('common.storyLabel');
 }
 export const MAPS_FOLDER = 'Entities/Maps';
 export const MAPS_IMAGES_FOLDER = `${MAPS_FOLDER}/Images`;

@@ -19,6 +19,7 @@ export interface LoomNavigator {
 	/** Toggles this leaf's Quick Notes panel, if a callback is currently registered. */
 	toggleQuickNotesPanel(): void;
 	plugin: LoomLoomPlugin;
+	leaf: WorkspaceLeaf;
 }
 
 /**

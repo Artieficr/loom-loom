@@ -22,7 +22,7 @@ import {
  * megabyte of dependency.
  *
  * That Courier only has Western European letters. A script with any other goes
- * through Obsidian's own browser engine instead (`printPages`): the same laid-out
+ * through Obsidian's own browser engine instead (`printHtml`): the same laid-out
  * lines, printed with whatever fonts the computer has for each language.
  *
  * Everything here works from the PARSE, so no `[[loom:…]]` marker can reach the
@@ -424,7 +424,7 @@ export async function renderScreenplayPdf(parsed: ParsedScript): Promise<{ bytes
 		return { bytes: courierPdf(pages), complete: true };
 	}
 	try {
-		return { bytes: await printPages(pages), complete: true };
+		return { bytes: await printHtml(pagesHtml(pages)), complete: true };
 	} catch (err) {
 		console.error('Loom Loom: printing the script failed, writing it in plain Courier', err);
 		return { bytes: courierPdf(pages), complete: false };
@@ -437,8 +437,9 @@ interface PrintFrame extends HTMLElement {
 	printToPDF?: (options: { preferCSSPageSize: boolean }) => Promise<Uint8Array>;
 }
 
-/** Prints laid-out pages through the desktop app's browser engine. */
-async function printPages(pages: PdfLine[][]): Promise<Uint8Array> {
+/** Prints a page of HTML through the desktop app's browser engine; there is none
+ *  on a phone. */
+export async function printHtml(html: string): Promise<Uint8Array> {
 	const frame = activeDocument.body.createEl('webview' as 'div', {
 		cls: 'loom-print-frame',
 		attr: { src: 'about:blank' },
@@ -449,7 +450,7 @@ async function printPages(pages: PdfLine[][]): Promise<Uint8Array> {
 			frame.addEventListener('dom-ready', resolve, { once: true });
 			window.setTimeout(() => reject(new Error('The print frame did not load')), 10_000);
 		});
-		await frame.executeJavaScript(`document.documentElement.innerHTML = ${JSON.stringify(pagesHtml(pages))}; 0`);
+		await frame.executeJavaScript(`document.documentElement.innerHTML = ${JSON.stringify(html)}; 0`);
 		return await frame.printToPDF({ preferCSSPageSize: true });
 	} finally {
 		frame.remove();

@@ -1,5 +1,5 @@
 import { Dispatch, Fragment, type ReactNode, SetStateAction, createElement, useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
-import { type App, Scope, type View } from 'obsidian';
+import { type App, Scope, type View, type WorkspaceLeaf } from 'obsidian';
 import { Transaction } from '@codemirror/state';
 import type { EditorView } from '@codemirror/view';
 import { LoomIndexer, ProjectDef } from '../indexer';
@@ -95,6 +95,47 @@ export function useRememberedScroll(key: string | null): (el: HTMLElement | null
 		},
 		[key]
 	);
+}
+
+const FOCUS_KEY = 'loom-focus';
+
+/** Focus: a page without Obsidian's sidebars beside it. Read from Obsidian
+ *  itself, so one opened or closed by hand counts. Leaving it brings back those
+ *  that were open. `null` where a page has none beside it: in a window of its
+ *  own, or in a sidebar. */
+export function useFocus(app: App, leaf: WorkspaceLeaf): { on: boolean; toggle: () => void } | null {
+	const { workspace } = app;
+	const read = () =>
+		leaf.getRoot() === workspace.rootSplit ? workspace.leftSplit.collapsed && workspace.rightSplit.collapsed : null;
+	const [on, setOn] = useState(read);
+	const latest = useRef(read);
+	latest.current = read;
+	useEffect(() => {
+		const update = () => setOn(latest.current());
+		const refs = [workspace.on('resize', update), workspace.on('layout-change', update)];
+		return () => refs.forEach((ref) => workspace.offref(ref));
+	}, [workspace]);
+	if (on === null) return null;
+	const toggle = () => {
+		const bars = [
+			{ side: 'left', bar: workspace.leftSplit },
+			{ side: 'right', bar: workspace.rightSplit },
+		];
+		const open = bars.filter(({ bar }) => !bar.collapsed);
+		if (open.length > 0) {
+			app.saveLocalStorage(
+				FOCUS_KEY,
+				open.map(({ side }) => side)
+			);
+			for (const { bar } of open) bar.collapse();
+		} else {
+			const were: unknown = app.loadLocalStorage(FOCUS_KEY);
+			for (const { side, bar } of bars) if (!Array.isArray(were) || were.includes(side)) bar.expand();
+		}
+		// At once: Obsidian only tells once they have slid away.
+		setOn(read());
+	};
+	return { on, toggle };
 }
 
 /** Whether the cursor stands in the text of a scene or chapter, also while another app

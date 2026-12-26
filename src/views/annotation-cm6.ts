@@ -177,19 +177,20 @@ export const searchHit: Extension = Prec.highest(
 /** Shows what a search found, or takes the mark away. The focus stays in the search
  *  box: with the words selected in the text, the next Enter would type over them. */
 export function showHit(view: EditorView | null, hit: { from: number; to: number } | null): void {
-	if (!view) return;
-	if (hit) {
-		// CM6 doesn't go to a place in a field that is out of sight as a whole.
-		const box = scrollBoxOf(view);
-		const field = view.dom.getBoundingClientRect();
-		const seen = box.getBoundingClientRect();
-		if (box !== view.scrollDOM && (field.top >= seen.bottom || field.bottom <= seen.top)) {
-			box.scrollBy({ top: field.top - seen.top, behavior: 'instant' });
-		}
+	view?.dispatch({ effects: markHit.of(hit) });
+	if (view && hit) scrollToPos(view, hit.from);
+}
+
+/** Brings a place in the text to the middle of the box it scrolls in. */
+export function scrollToPos(view: EditorView, pos: number): void {
+	// CM6 doesn't go to a place in a field that is out of sight as a whole.
+	const box = scrollBoxOf(view);
+	const field = view.dom.getBoundingClientRect();
+	const seen = box.getBoundingClientRect();
+	if (box !== view.scrollDOM && (field.top >= seen.bottom || field.bottom <= seen.top)) {
+		box.scrollBy({ top: field.top - seen.top, behavior: 'instant' });
 	}
-	view.dispatch({
-		effects: hit ? [markHit.of(hit), EditorView.scrollIntoView(hit.from, { y: 'center' })] : markHit.of(null),
-	});
+	view.dispatch({ effects: EditorView.scrollIntoView(pos, { y: 'center' }) });
 }
 
 /**
@@ -463,7 +464,7 @@ export function changeUnderFields(view: EditorView, change: TransactionSpec): vo
 	after.setSelectionRange(typed.selectionStart, typed.selectionEnd);
 }
 
-const asElement = (target: EventTarget | null): Element | null =>
+export const asElement = (target: EventTarget | null): Element | null =>
 	(target as Node | null)?.instanceOf(Element) ? (target as Element) : null;
 
 /** The right-side gutter for comment/alt-text icons — `side: 'after'` puts it

@@ -1,9 +1,9 @@
 /**
  * Ambient link suggester — a format-agnostic CM6 building block shared by
  * `markdown-field.tsx` and `fountain-field.tsx`. As the user types plain text
- * matching an existing entity's name/alias, a small floating pill appears
- * above the match offering to convert it into a real link — no `[[`/`@[`
- * needed. Click, or press Enter right after the match, to accept.
+ * matching an existing entity's name/alias, declined or not, a small floating
+ * pill appears above the match offering to convert it into a real link — no
+ * `[[`/`@[` needed. Click, or press Enter right after the match, to accept.
  *
  * A CM6 `ViewPlugin` with debounced trailing-phrase matching and a plain
  * `position: fixed` DOM pill positioned via `requestMeasure`+`coordsAtPos`,
@@ -15,16 +15,20 @@
 import { completionStatus } from '@codemirror/autocomplete';
 import { ChangeDesc } from '@codemirror/state';
 import { EditorView, PluginValue, ViewPlugin, ViewUpdate } from '@codemirror/view';
+import { nameAtEnd } from '../names';
 
 const TRIGGER_DEBOUNCE_MS = 150;
 const WORD_BOUNDARY_RE = /[\s.,;:!?()[\]{}"'`«»“”„‘’…–—]/;
 
 /** `insert` is the exact, full string spliced in place of the matched text —
  *  `[[target|label]]` (markdown, brackets included) or `@[Name]` (fountain);
- *  this module never builds link syntax itself. `displayLabel` is what the
- *  pill shows: the clean label, never the raw managed filename. */
+ *  this module never builds link syntax itself. `insertAs` is the same for a
+ *  name that stands there declined: the words stay as they were typed.
+ *  `displayLabel` is what the pill shows: the clean label, never the raw managed
+ *  filename. */
 export interface LinkSuggestEntry {
 	insert: string;
+	insertAs: (typed: string) => string;
 	displayLabel: string;
 }
 
@@ -62,7 +66,8 @@ interface ActiveSuggestion {
 	 *  drops the pill if a later edit changes what's actually there, rather
 	 *  than silently re-anchoring to different text. */
 	phrase: string;
-	entry: LinkSuggestEntry;
+	/** What takes its place. */
+	insert: string;
 	el: HTMLElement;
 	dismissTimer: number | null;
 }
@@ -72,7 +77,7 @@ function findPhraseMatch(
 	maxPhraseWords: number,
 	lineText: string,
 	ch: number
-): { from: number; to: number; entry: LinkSuggestEntry } | null {
+): { from: number; to: number; insert: string; entry: LinkSuggestEntry } | null {
 	// `ch` is right after the word-boundary character that was just typed
 	// (a space/punctuation ending a word) — exclude it from the candidate.
 	const end = ch - 1;
@@ -88,15 +93,21 @@ function findPhraseMatch(
 		if (i === wordEnd) break;
 		wordStarts.push(i);
 	}
+	const declined = nameAtEnd(
+		before,
+		Array.from(corpus.values(), (entry) => ({ name: entry.displayLabel, item: entry }))
+	);
 	// Longest phrase first, so a multi-word entity name wins over a
 	// coincidental single-trailing-word match.
 	for (let k = wordStarts.length - 1; k >= 0; k--) {
 		const start = wordStarts[k];
-		const phrase = before.slice(start, end);
-		const entry = corpus.get(phrase.toLowerCase());
-		if (entry) return { from: start, to: end, entry };
+		if (declined && declined.from < start) break;
+		const entry = corpus.get(before.slice(start, end).toLowerCase());
+		if (entry) return { from: start, to: end, insert: entry.insert, entry };
 	}
-	return null;
+	if (!declined) return null;
+	const { from, items } = declined;
+	return { from, to: end, insert: items[0].insertAs(before.slice(from)), entry: items[0] };
 }
 
 export function buildLinkSuggestExtension(config: LinkSuggestConfig) {
@@ -194,10 +205,10 @@ export function buildLinkSuggestExtension(config: LinkSuggestConfig) {
 				const to = line.from + match.to;
 				if (this.suggestions.some((s) => s.from === from && s.to === to)) return;
 
-				this.show(from, to, match.entry);
+				this.show(from, to, match.insert, match.entry);
 			}
 
-			private show(from: number, to: number, entry: LinkSuggestEntry): void {
+			private show(from: number, to: number, insert: string, entry: LinkSuggestEntry): void {
 				// "Mudstone" gives way to "Mudstone Watch" once that's what stands there.
 				for (const s of this.suggestions) if (s.from < to && s.to > from) this.removePill(s);
 				const el = this.view.dom.doc.body.createDiv({ cls: config.pillClass, text: entry.displayLabel });
@@ -206,7 +217,7 @@ export function buildLinkSuggestExtension(config: LinkSuggestConfig) {
 					from,
 					to,
 					phrase: this.view.state.sliceDoc(from, to).toLowerCase(),
-					entry,
+					insert,
 					el,
 					dismissTimer: null,
 				};
@@ -227,7 +238,7 @@ export function buildLinkSuggestExtension(config: LinkSuggestConfig) {
 			private accept(s: ActiveSuggestion): void {
 				this.removePill(s);
 				this.view.dispatch({
-					changes: { from: s.from, to: s.to, insert: s.entry.insert },
+					changes: { from: s.from, to: s.to, insert: s.insert },
 					userEvent: 'input.complete',
 				});
 				this.view.focus();

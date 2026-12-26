@@ -37,7 +37,8 @@ import { ProjectConfig, parseLoomDate, parseProjectConfig } from './calendar';
 import { managedEntityFileName } from './naming';
 import { betweenLinkUpdates, entryObject, fmValue, stripFrontmatter } from './fm';
 import { t } from './i18n';
-import { projectRoleType } from './project-kind';
+import { NameIndex, findNames, indexNames } from './names';
+import { isInvolvableType, projectRoleType } from './project-kind';
 
 /** A project = a folder containing a .loom home file. */
 export interface ProjectDef {
@@ -728,7 +729,7 @@ export class LoomIndexer extends Component {
 		const rawSessionNotes = fmValue(fm, FM.sessionNotes);
 		if (Array.isArray(rawSessionNotes)) {
 			for (const note of rawSessionNotes) {
-				const { session, text, places, seq, involved, group } = entryObject(note, 'text');
+				const { session, text, places, seq, involved, group, notInvolved } = entryObject(note, 'text');
 				sessionNotes.push({
 					session: typeof session === 'string' ? extractLinkpath(session) : null,
 					text: typeof text === 'string' ? text : '',
@@ -736,6 +737,7 @@ export class LoomIndexer extends Component {
 					seq: typeof seq === 'number' ? seq : null,
 					involved: parseLinkList(involved),
 					group: parseLinkList(group),
+					notInvolved: parseTagList(notInvolved),
 				});
 			}
 		}
@@ -993,6 +995,37 @@ export class LoomIndexer extends Component {
 		}
 		for (const [key, r] of aliases) if (r && !names.has(key)) names.set(key, r);
 		return names;
+	}
+
+	/** The last project whose names were looked for, by what its notes are called. */
+	private names: { root: string; shape: number; index: NameIndex<string> } | null = null;
+
+	/** The notes a text names, in its order: linked, or just called by their name
+	 *  in whatever case. Only those that can be involved in an event. A quest's
+	 *  name is a phrase of its own ("To the harbour!"), so only a link counts. */
+	namedIn(text: string, sourcePath: string, projectRoot: string): EntityRecord[] {
+		if (this.names?.root !== projectRoot || this.names.shape !== this.shapeVersion) {
+			const named = this.getAll(undefined, projectRoot).filter(
+				(r) => isInvolvableType(r.type) && r.type !== 'quest' && r.itemOwner === null
+			);
+			const index = indexNames(
+				named.flatMap((r) =>
+					[r.name, ...r.aliases].map((name) => ({ name, item: r.path, person: r.type === 'character' }))
+				)
+			);
+			this.names = { root: projectRoot, shape: this.shapeVersion, index };
+		}
+		const found: { at: number; path: string }[] = [];
+		const plain = text.replace(/\[\[([^\]|#]+)[^\]]*\]\]/g, (link: string, target: string, at: number) => {
+			const path = this.resolve(target.trim(), sourcePath)?.path;
+			if (path !== undefined) found.push({ at, path });
+			return '\n'.repeat(link.length);
+		});
+		for (const { from, items } of findNames(plain, this.names.index)) {
+			found.push(...items.map((path) => ({ at: from, path })));
+		}
+		const paths = new Set(found.sort((a, b) => a.at - b.at).map(({ path }) => path));
+		return [...paths].flatMap((path) => this.records.get(path) ?? []).filter((r) => isInvolvableType(r.type));
 	}
 
 	/** The scenes (or chapters) whose own act link resolves to `act`. */

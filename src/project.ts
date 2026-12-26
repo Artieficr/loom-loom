@@ -1358,6 +1358,7 @@ export function renderChipEl(
 	const chip = container.createSpan({ cls: 'loom-chip loom-entity-chip' });
 	if (color) chip.setCssProps({ '--chip': color });
 	const name = chip.createSpan({ cls: 'loom-chip-name' });
+	if (record) name.dataset.loomNote = record.path;
 	if (icon) setIcon(name.createSpan({ cls: 'loom-icon' }), icon);
 	name.createSpan({ cls: 'loom-chip-text', text: label });
 	if (onRemove) {
