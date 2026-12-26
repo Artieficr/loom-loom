@@ -3,8 +3,7 @@ import type LoomLoomPlugin from './main';
 import type { ProjectDef } from './indexer';
 import type { ProjectConfig } from './calendar';
 import { BOOK_EXTENSION, ENTITY_META, EntityType, FM, SCRIPT_EXTENSION, SCRIPT_NOTES_FOLDER, MAPS_FOLDER, formatTimestamp } from './types';
-import { parseProjectConfig, serializeProjectConfig } from './calendar';
-import { editVaultFile } from './write-queue';
+import { editProjectConfig } from './calendar';
 import { managedEntityFileName } from './naming';
 import { normalizeLoomRoot } from './settings';
 import { ConfirmModal, ensureFolder, scaffoldProject, trash } from './project';
@@ -107,7 +106,7 @@ export async function startTutorial(plugin: LoomLoomPlugin, kind: ProjectForm, o
 		async () => {
 			// Installing replaces the existing folder.
 			if (option.value) {
-				await installAndOpen(plugin, kind, openAfter ?? existing.config.tutorial?.openAfter);
+				await installAndOpen(plugin, kind, openAfter ?? existing.config.tutorial?.openAfter, existing.root);
 				return;
 			}
 			await restartIfFinished(plugin, existing, openAfter);
@@ -121,23 +120,15 @@ export async function startTutorial(plugin: LoomLoomPlugin, kind: ProjectForm, o
 
 /** A finished tutorial starts again from its first step; a running one keeps its place. */
 async function restartIfFinished(plugin: LoomLoomPlugin, project: ProjectDef, openAfter?: string): Promise<void> {
-	await editVaultFile(
-		plugin.app,
-		project.loomPath,
-		(text) => {
-			const config = parseProjectConfig(text);
-			const tutorial = config.tutorial ?? { step: null, paused: false };
-			config.tutorial = { ...tutorial, paused: false, ...(openAfter ? { openAfter } : {}) };
-			return serializeProjectConfig(config);
-		},
-		'project file'
-	);
+	await editProjectConfig(plugin.app, project, ({ tutorial }) => ({
+		tutorial: { ...(tutorial ?? { step: null }), paused: false, ...(openAfter ? { openAfter } : {}) },
+	}));
 }
 
-async function installAndOpen(plugin: LoomLoomPlugin, kind: ProjectForm, openAfter?: string): Promise<void> {
+async function installAndOpen(plugin: LoomLoomPlugin, kind: ProjectForm, openAfter?: string, replaces?: string): Promise<void> {
 	const notice = new Notice(t('tutorialProject.installing'), 0);
 	try {
-		const loom = await installTutorial(plugin, kind, openAfter);
+		const loom = await installTutorial(plugin, kind, openAfter, replaces);
 		plugin.indexer.rebuild();
 		await openProject(plugin, loom.path);
 		const own = openAfter ? plugin.indexer.getProjects().find((p) => p.root === openAfter) : undefined;
@@ -157,8 +148,14 @@ async function openProject(plugin: LoomLoomPlugin, loomPath: string): Promise<vo
 }
 
 /** Writes every file of the tutorial project; the .loom file goes last, so the
- *  project appears only once all of its notes exist. */
-async function installTutorial(plugin: LoomLoomPlugin, kind: ProjectForm, openAfter?: string): Promise<TFile> {
+ *  project appears only once all of its notes exist. `replaces` is the root of the copy
+ *  it takes the place of, whatever that one is called by now. */
+async function installTutorial(
+	plugin: LoomLoomPlugin,
+	kind: ProjectForm,
+	openAfter?: string,
+	replaces?: string
+): Promise<TFile> {
 	const app = plugin.app;
 	const { pack, lang } = packFor(kind);
 	const root = normalizePath(`${normalizeLoomRoot(plugin.settings.loomRoot)}/${TUTORIALS_FOLDER}/${pack.name}`);
@@ -167,13 +164,14 @@ async function installTutorial(plugin: LoomLoomPlugin, kind: ProjectForm, openAf
 	const content = pack.build({ link: (...a) => `[[${target(...a)}]]`, target });
 
 	// The previous copy (Start over), or a folder left by an interrupted install.
-	const stale = app.vault.getFolderByPath(root);
-	if (stale) {
+	for (const old of new Set([replaces || root, root])) {
+		const stale = app.vault.getFolderByPath(old);
+		if (!stale) continue;
 		// Tabs that aren't a file's (graph, maps, lists) outlive the copy and would
 		// save its cameras and filters again.
 		const tabs: WorkspaceLeaf[] = [];
 		app.workspace.iterateAllLeaves((leaf) => {
-			if (leaf.getViewState().state?.project === root) tabs.push(leaf);
+			if (leaf.getViewState().state?.project === old) tabs.push(leaf);
 		});
 		for (const leaf of tabs) leaf.detach();
 		plugin.deletePromptPause++;
@@ -182,7 +180,7 @@ async function installTutorial(plugin: LoomLoomPlugin, kind: ProjectForm, openAf
 		} finally {
 			plugin.deletePromptPause--;
 		}
-		await plugin.forgetProjectViews(root);
+		await plugin.forgetProjectViews(old);
 	}
 
 	const write = async (path: string, text: string) => {

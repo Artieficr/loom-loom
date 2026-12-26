@@ -1,4 +1,4 @@
-import { BOOK_ICON, ENTITY_TYPES, EntityType, SCRIPT_ICON } from './types';
+import { BOOK_ICON, EntityType, SCRIPT_ICON } from './types';
 import { t } from './i18n';
 
 /**
@@ -145,11 +145,6 @@ export function isInvolvableType(type: EntityType): boolean {
 	return roleOf(type) === null && type !== 'decisionPoint';
 }
 
-/** Every type playing `role` across all kinds — for code that must accept a
- *  record from any project without knowing its kind (e.g. link resolution). */
-export const ANCHOR_TYPES: readonly EntityType[] = ENTITY_TYPES.filter((t) => TYPE_ROLES[t] === 'anchor');
-export const BEAT_TYPES: readonly EntityType[] = ENTITY_TYPES.filter((t) => TYPE_ROLES[t] === 'beat');
-
 /**
  * Which entity types exist in a kind of project. The registry in types.ts
  * holds every type the plugin knows; this is what a given project shows in its
@@ -276,6 +271,12 @@ export function projectTypes(config: KindHolder): readonly EntityType[] {
 
 export function projectRoleType(config: KindHolder, role: TypeRole): EntityType {
 	return roleType(kindOf(config), role, writerModeOf(config));
+}
+
+/** What a quest is received and ends in: a session, and in a story a scene or
+ *  chapter, since an act has no moment of its own. */
+export function questAnchorType(config: KindHolder): EntityType {
+	return projectRoleType(config, kindOf(config) === 'writer' ? 'beat' : 'anchor');
 }
 
 export function features(config: KindHolder): KindFeatures {

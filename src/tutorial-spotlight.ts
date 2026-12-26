@@ -17,18 +17,30 @@ import { preventOrphans } from './fountain';
  * nothing dims; the wheel still scrolls whatever is under the pointer.
  */
 export function startSpotlight(root: HTMLElement): () => void {
-	// The lock is an aid: if building it fails, log it and leave the page
-	// usable rather than letting the error take the whole view down.
-	try {
-		return buildSpotlight(root);
-	} catch (err) {
-		console.error('Loom Loom: tutorial spotlight failed', err);
-		return () => {};
-	}
+	const win = root.win;
+	let frame = 0;
+	let lock: { draw: () => void; remove: () => void } | null = null;
+	const stop = () => {
+		win.cancelAnimationFrame(frame);
+		lock?.remove();
+	};
+	const tick = () => {
+		// The lock is an aid: if it fails, now or in a later frame, log it and
+		// take it off, so the page under it stays usable.
+		try {
+			lock ??= buildSpotlight(root);
+			lock.draw();
+			frame = win.requestAnimationFrame(tick);
+		} catch (err) {
+			console.error('Loom Loom: tutorial spotlight failed', err);
+			stop();
+		}
+	};
+	tick();
+	return stop;
 }
 
-function buildSpotlight(root: HTMLElement): () => void {
-	const win = root.win;
+function buildSpotlight(root: HTMLElement): { draw: () => void; remove: () => void } {
 	const maskId = `loom-tutorial-mask-${Math.random().toString(36).slice(2)}`;
 	// An array: `createSvg` adds a string `cls` with classList.add, which
 	// throws on a space-separated list (unlike `createEl`'s className).
@@ -54,10 +66,9 @@ function buildSpotlight(root: HTMLElement): () => void {
 		}
 	});
 
-	let frame = 0;
 	let last = '';
 	let revealed = false;
-	const tick = () => {
+	const draw = () => {
 		const box = root.getBoundingClientRect();
 		// An open dropdown inside a lit element (a search field's list) hangs
 		// outside it, so it's lit as well.
@@ -81,16 +92,8 @@ function buildSpotlight(root: HTMLElement): () => void {
 			const w = r.width + pad * 2;
 			const h = r.height + pad * 2;
 			const radius = isBox(el) ? getComputedStyle(el).borderTopLeftRadius : '0px';
-			const round = radius.endsWith('%')
-				? parseFloat(radius) >= 50
-				: parseFloat(radius) >= Math.min(r.width, r.height) / 2;
-			if (round) {
-				const rr = Math.max(w, h) / 2;
-				const cx = x + w / 2;
-				const cy = y + h / 2;
-				return `M${cx - rr} ${cy}A${rr} ${rr} 0 1 0 ${cx + rr} ${cy}A${rr} ${rr} 0 1 0 ${cx - rr} ${cy}Z`;
-			}
-			const k = Math.min((parseFloat(radius) || 0) + pad, w / 2, h / 2);
+			const px = (parseFloat(radius) || 0) * (radius.endsWith('%') ? Math.min(r.width, r.height) / 100 : 1);
+			const k = Math.min(px + pad, w / 2, h / 2);
 			return (
 				`M${x + k} ${y}H${x + w - k}A${k} ${k} 0 0 1 ${x + w} ${y + k}V${y + h - k}` +
 				`A${k} ${k} 0 0 1 ${x + w - k} ${y + h}H${x + k}A${k} ${k} 0 0 1 ${x} ${y + h - k}` +
@@ -150,13 +153,13 @@ function buildSpotlight(root: HTMLElement): () => void {
 					: 'none',
 			});
 		}
-		frame = win.requestAnimationFrame(tick);
 	};
-	tick();
-	return () => {
-		win.cancelAnimationFrame(frame);
-		dim.remove();
-		block.remove();
+	return {
+		draw,
+		remove: () => {
+			dim.remove();
+			block.remove();
+		},
 	};
 }
 

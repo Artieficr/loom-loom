@@ -32,11 +32,13 @@ import type LoomLoomPlugin from './main';
 export type LoomTextSize = 'compact' | 'normal' | 'large';
 
 /** A typed Loom root as a vault folder path: no leading/trailing slashes,
- *  '' when nothing usable was typed (the vault root itself isn't allowed —
- *  moving projects "into" it would mean moving them nowhere). */
+ *  '' when nothing usable was typed. The vault root itself isn't allowed:
+ *  moving projects "into" it would mean moving them nowhere. Nor is a folder
+ *  starting with a dot: Obsidian doesn't show those, or anything outside the vault. */
 export function normalizeLoomRoot(raw: string): string {
 	const path = normalizePath(raw.trim());
-	return path === '/' ? '' : path.replace(/^\/+|\/+$/g, '');
+	if (path === '/' || path.split('/').some((part) => part.startsWith('.'))) return '';
+	return path.replace(/^\/+|\/+$/g, '');
 }
 
 /** A darker shade of a hex color. */
@@ -1441,12 +1443,9 @@ export class LoomLoomSettingTab extends PluginSettingTab {
 					},
 				],
 			},
-			// "Global" is the layout's internal term — users just see entity rows.
-			// A `list` (not a plain loop of rows) gives this native drag-to-reorder
-			// for free via `onReorder`, replacing the old up/down arrow buttons.
-			// "Reset order" lives as an `extraButtons` entry on the list's OWN
-			// header — inside the same box the list itself renders in — rather
-			// than a separate row/section underneath it.
+			// "Global" is the layout's internal term; users just see entity rows. A
+			// `list` brings drag-to-reorder through `onReorder`, and "Reset order"
+			// sits in the list's own header (`extraButtons`), inside its box.
 			{
 				type: 'list',
 				heading: t('settings.graph.layersHeading'),

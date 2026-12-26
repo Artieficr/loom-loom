@@ -1,4 +1,5 @@
-import { EditorSelection, EditorState, TransactionSpec } from '@codemirror/state';
+import { useStoredText } from './hooks';
+import { EditorSelection, EditorState } from '@codemirror/state';
 import {
 	Decoration,
 	DecorationSet,
@@ -29,7 +30,8 @@ import {
 	ParsedScript,
 	applyBranchLabels,
 	branchGroupAtLine,
-	branchGroupBounds,
+	branchGroupOf,
+	branchGroups,
 	branchLabelEndLine,
 	decomposeBranchValue,
 	findAnnotationSpans,
@@ -42,14 +44,16 @@ import {
 	parseSceneHeading,
 	promoteTypedBranch,
 	readLoomId,
+	removeBranchFromGroup,
+	renameBranchGroup,
 	renameSectionTitle,
 	scenePrefixOf,
-	setBranchTagValue,
 } from '../fountain';
 import { AltTextEntry, CommentEntry } from './script-notes';
-import { CLICK_TO_OPEN_ATTRS, EntityType, entityLabel } from '../types';
+import { EntityType, clickToOpenAttrs, entityLabel } from '../types';
 import {
 	annotationSpanDecorations,
+	changeUnderFields,
 	changesTo,
 	commentHandles,
 	hiddenMarks,
@@ -61,8 +65,11 @@ import {
 	scrollWithinEditor,
 	searchHit,
 	showHit,
+	watchLeaving,
+	watchUndoneAlts,
 } from './annotation-cm6';
 import { branchCards, goToBranchText, hiddenRows, openBranchCard } from './branch-card';
+import { clipboardMarks, hasChoice, pasteChoice, pasteFromClipboard, takeChoice, writeClipboard } from './clipboard';
 import { LinkSuggestEntry, buildLinkSuggestExtension } from './link-suggest-cm6';
 
 /**
@@ -205,7 +212,7 @@ function scanEntityLinks(
 		if (touches(link.from, link.to)) continue;
 		const path = byName.get(link.name.toLowerCase());
 		const attributes = path
-			? { 'data-loom-fountain-entity': path, ...CLICK_TO_OPEN_ATTRS }
+			? { 'data-loom-fountain-entity': path, ...clickToOpenAttrs() }
 			: undefined;
 		// The visible "@" (kept, not hidden) and the visible display text are
 		// two separate mark ranges around the hidden `[`/`Name|`/`]` pieces.
@@ -218,33 +225,19 @@ function scanEntityLinks(
 }
 
 export interface FountainFieldHandle {
-	/** Selects `[from, to)` and scrolls it into view — what the Script
-	 *  view's search jumps to a match with, instead of a raw textarea's
-	 *  `setSelectionRange`/`scrollTop`. */
+	/** Selects `[from, to)` and scrolls it into view. */
 	selectRange: (from: number, to: number) => void;
 	/** Marks what a search found and brings it in sight; `null` takes the mark away. */
 	showHit: (hit: { from: number; to: number } | null) => void;
 	focus: () => void;
-	/** The CURRENT live document text, read straight from the `EditorView`
-	 *  rather than through React's own `text`/`value` state — for a caller
-	 *  that just dispatched a document change THROUGH this handle (alt-text
-	 *  cycling/drafting/accepting/deleting, all triggered from `AltTextModal`,
-	 *  which never focuses this editor) and needs to `commit()` the result
-	 *  immediately: `onChange` fires synchronously as part of that same
-	 *  `dispatch`, but whether the CALLER's own React `text` state has
-	 *  actually re-rendered by the time execution returns to it is not
-	 *  something to rely on, and the write-on-blur path this editor normally
-	 *  uses to persist typing never fires at all here, since nothing ever put
-	 *  focus on it in the first place — a change applied this way that never
-	 *  gets an explicit `commit()` sits in the live CM6 document only, lost
-	 *  the moment the file is reloaded from disk. */
+	/** The text as the editor holds it right now. For a caller that has just changed it
+	 *  through this handle and has to save it: React's own copy may not have caught up,
+	 *  and nothing saves on blur where nothing had the focus. */
 	getValue: () => string;
-	/** The 0-based line nearest the top of the visible viewport — what the
-	 *  Script/Pages mode switch reads to figure out "where was I" before
-	 *  handing off to the other pane. */
+	/** The 0-based line nearest the top of what's visible: where the reader was before
+	 *  switching tabs. */
 	getTopLine: () => number;
-	/** Scrolls (without selecting or focusing) so the given 0-based line
-	 *  sits near the top — the other half of the Script/Pages scroll sync. */
+	/** Scrolls the given 0-based line near the top, without selecting or focusing. */
 	scrollToLine: (line: number) => void;
 	/** Replaces the text currently between an alt-text span's markers (found
 	 *  fresh from the live document by id) with `text` — the one thing a
@@ -253,23 +246,11 @@ export interface FountainFieldHandle {
 	 *  component holds the live `EditorView`. A no-op if the id no longer
 	 *  resolves to a live span (the marker was deleted from under the caller). */
 	replaceAltContent: (id: string, text: string) => void;
-	/** Strips just the marker TOKENS of one comment/alt-text span (found fresh
-	 *  from the live document by id), leaving the wrapped content untouched —
-	 *  the document-side half of deleting a comment thread down to zero
-	 *  replies: removing the sidecar entry alone left an ORPHANED marker pair
-	 *  with no data behind it, which kept rendering as a live (and, with no
-	 *  entries to check "all resolved" against, PERMANENTLY unresolved-tinted)
-	 *  span even though the popover now showed nothing. A no-op if the id no
-	 *  longer resolves to a live span. */
+	/** Takes the two hidden marks of a comment or alternative out of the text and
+	 *  leaves what they wrapped: the text's half of deleting a comment (a pair of marks
+	 *  with no comment behind it would stay tinted forever). Does nothing when the id
+	 *  is no longer there. */
 	removeAnnotationMarkers: (id: string) => void;
-	/** Replaces the ENTIRE document with `newValue` and places the cursor at
-	 *  `cursorLine` (0-based) — unconditionally, bypassing the focus-gated
-	 *  external-value sync (not tagged `loom.externalSync`, so it fires
-	 *  `onChange` like a real edit). For a caller that already knows exactly
-	 *  what the body should show (Scene's "Paste branch group"): a disk round
-	 *  trip would go through `sceneScriptText`, which strips trailing
-	 *  whitespace and so erases the blank landing line before it can be used. */
-	replaceBody: (newValue: string, cursorLine: number) => void;
 }
 
 /**
@@ -282,9 +263,11 @@ export interface FountainFieldHandle {
  */
 interface BranchActions {
 	rename: (sectionId: string, title: string) => void;
-	setName: (groupId: string, value: string) => void;
+	/** The name of the choice this branch is in. */
+	setName: (sectionId: string, value: string) => void;
 	remove: (sectionId: string) => void;
-	add: (groupId: string) => void;
+	/** One more branch beside this one. */
+	add: (sectionId: string) => void;
 	/** Puts the cursor in the branch's text. */
 	write: (sectionId: string) => void;
 }
@@ -374,30 +357,30 @@ class BranchTitleRow extends BranchRowWidget {
 class BranchNameRow extends BranchRowWidget {
 	constructor(
 		readonly sectionId: string,
-		readonly groupId: string,
+		readonly name: string,
 		readonly isFirst: boolean,
 		readonly actions: BranchActions
 	) {
 		super();
 	}
 	eq(other: BranchNameRow): boolean {
-		return other.sectionId === this.sectionId && other.groupId === this.groupId && other.isFirst === this.isFirst;
+		return other.sectionId === this.sectionId && other.name === this.name && other.isFirst === this.isFirst;
 	}
 	toDOM(): HTMLElement {
 		const row = branchRow('loom-fountain-branch-header-row loom-branch-label-row', 'inline-flex');
 		row.createSpan({ cls: 'loom-branch-label loom-branch-label-synopsis', text: '= branch:' });
 		const combo = row.createDiv({ cls: 'loom-branch-combo-row' });
-		const named = decomposeBranchValue(this.groupId);
+		const named = decomposeBranchValue(this.name);
 		const parts: [value: string, placeholder?: string][] = named
 			? [
 					[named.identifier, t('view.script.branch.identifierPlaceholder')],
 					[named.subidentifier, t('view.script.branch.subidentifierPlaceholder')],
 					[named.number, t('view.script.branch.numberPlaceholder')],
 				]
-			: [[this.groupId]];
+			: [[this.name]];
 		const commit = () => {
 			const wanted = inputs.map((input, i) => input.value.trim() || parts[i][0]).join('-');
-			if (wanted !== this.groupId) this.actions.setName(this.groupId, wanted);
+			if (wanted !== this.name) this.actions.setName(this.sectionId, wanted);
 			else inputs.forEach((input, i) => (input.value = parts[i][0]));
 		};
 		const inputs = parts.map(([value, placeholder], i) => {
@@ -435,14 +418,15 @@ class BranchPrintedTitle extends BranchRowWidget {
  *  `= gather` line, or after its last line in a script that has none. */
 class BranchEndRow extends BranchRowWidget {
 	constructor(
-		readonly groupId: string,
+		/** The last branch. */
+		readonly sectionId: string,
 		readonly gather: boolean,
 		readonly actions: BranchActions
 	) {
 		super();
 	}
 	eq(other: BranchEndRow): boolean {
-		return other.groupId === this.groupId && other.gather === this.gather;
+		return other.sectionId === this.sectionId && other.gather === this.gather;
 	}
 	toDOM(): HTMLElement {
 		const row = branchRow('loom-fountain-branch-gather-row', 'inline-block');
@@ -450,26 +434,9 @@ class BranchEndRow extends BranchRowWidget {
 		const add = row.createEl('button', { cls: 'clickable-icon loom-fountain-branch-add-btn', attr: { type: 'button' } });
 		add.setAttr('aria-label', t('view.script.branch.addBranchAria'));
 		setIcon(add, 'plus');
-		add.addEventListener('click', () => this.actions.add(this.groupId));
+		add.addEventListener('click', () => this.actions.add(this.sectionId));
 		return row;
 	}
-}
-
-/** Changes the text while a field in one of its rows may have the focus: a row
- *  that's drawn anew takes over its focus, cursor and unsaved text. */
-function changeUnderFields(view: EditorView, change: TransactionSpec): void {
-	const controls = () => Array.from(view.contentDOM.querySelectorAll<HTMLElement>('input, button'));
-	const focused = () => controls().find((el) => el === view.dom.doc.activeElement);
-	const before = focused();
-	const index = before ? controls().indexOf(before) : -1;
-	const typed = before?.instanceOf(HTMLInputElement) ? before : null;
-	view.dispatch(change);
-	const after = controls()[index];
-	if (!after || focused() === after) return;
-	after.focus();
-	if (!typed || !after.instanceOf(HTMLInputElement)) return;
-	if (typed.value !== typed.defaultValue) after.value = typed.value;
-	after.setSelectionRange(typed.selectionStart, typed.selectionEnd);
 }
 
 /** Applies `baseClass` (plus `-first`/`-last` boundary modifiers) as a line
@@ -506,6 +473,7 @@ const completionHover = EditorView.baseTheme({
 export const FountainField = forwardRef(function FountainField(
 	{
 		value,
+		elsewhere = 0,
 		placeholder,
 		onChange,
 		onBlur,
@@ -522,20 +490,16 @@ export const FountainField = forwardRef(function FountainField(
 		onOpenComment,
 		onCycleAlt,
 		onOpenAltMenu,
-		highlightedAnnotationId,
+		onAltUndone,
 		ambientSuggestDismissMs,
-		ambientExcludeEntityName,
 		script,
-		onPasteBranchGroup,
-		branchClipboardAvailable,
-		onCutBranchGroup,
-		onCopyBranchGroup,
 		embeddedBranchCards = false,
-		onDeleteBranch,
-		showAnnotationGutter = true,
+		confirmDeleteBranch,
 		escapeOverflowForTooltips = false,
 	}: {
 		value: string;
+		/** Counts the changes of the script made anywhere but here (`useStoredText`). */
+		elsewhere?: number;
 		/** Shown while the text is empty. */
 		placeholder?: string;
 		/** `urgent` is `true` only for a transaction CM6's `history()` tags
@@ -545,9 +509,9 @@ export const FountainField = forwardRef(function FountainField(
 		 *  read the pre-undo state back from disk and revive what was undone.
 		 *  Plain typing gets `urgent: false`. */
 		onChange: (value: string, urgent: boolean) => void;
-		/** Fires once, on losing focus — mirrors the old textarea's onBlur,
-		 *  which is where `ensureSceneIds`/`syncScenes` actually run. */
-		onBlur?: () => void;
+		/** The cursor went from the field, which is when the caller saves; see
+		 *  `watchLeaving` for `left`. Also when the field is taken away. */
+		onBlur?: (left: boolean) => void;
 		/** Existing character names — the character-cue autocomplete only
 		 *  offers names that already exist (creating a brand new one is
 		 *  still just typing it; the parser doesn't need it pre-declared). */
@@ -594,63 +558,19 @@ export const FountainField = forwardRef(function FountainField(
 		 *  option-picker window (`AltTextModal`, project.ts — a real Modal,
 		 *  centered, no anchor point needed). */
 		onOpenAltMenu?: (id: string) => void;
-		/** A marker id a search match currently points at — its gutter icon
-		 *  gets a highlight class without touching the document. */
-		highlightedAnnotationId?: string | null;
+		/** An undo or redo put another wording of a passage into the text. */
+		onAltUndone?: (id: string, text: string) => void;
 		/** Ambient link suggester (link-suggest-cm6.ts) — always on. */
 		ambientSuggestDismissMs?: number;
-		/** This project's own current entity's name — suppresses ambient
-		 *  suggestions offering to link it to itself. Only meaningful on a
-		 *  Character/Faction/Location/Item's own embedded Script section;
-		 *  the main Script view (no single "current entity") leaves it unset. */
-		ambientExcludeEntityName?: string;
-		/** The whole script this text is a part of, for the numbers a new
-		 *  branch can't take. */
-		script?: ParsedScript | null;
-		/** A right-click landed on an EMPTY line and the caller's own
-		 *  in-memory branch clipboard (`branchClipboardAvailable`) has
-		 *  something in it — offers "Paste branch group", passed the 0-based
-		 *  line clicked. The caller re-validates the line is STILL empty at
-		 *  paste time (`pasteBranchGroup`, fountain.ts) rather than trusting
-		 *  this snapshot, in case a concurrent edit landed in between. */
-		onPasteBranchGroup?: (line: number) => void;
-		/** Whether the caller's own branch clipboard currently holds a cut
-		 *  decision point — gates whether "Paste branch group" is offered at
-		 *  all. A plain boolean, not the clipboard's own content: this field
-		 *  never needs to read what's IN it, only whether the menu item
-		 *  should appear. */
-		branchClipboardAvailable?: boolean;
-		/** Fires when "Cut branch group" is chosen from the right-click menu on
-		 *  a line inside an existing decision point (`embeddedBranchCards` on —
-		 *  the group is resolved via `branchGroupAtLine`, below) — removes the
-		 *  WHOLE decision point from the document and stashes it in the
-		 *  caller's own in-memory branch clipboard. */
-		onCutBranchGroup?: (groupId: string) => void;
-		/** Fires when "Copy branch group" is chosen — same in-memory branch
-		 *  clipboard as `onCutBranchGroup`, but the source stays in the
-		 *  document untouched. A later "Paste branch group" of a copy that's
-		 *  still present renumbers/re-ids the incoming block automatically
-		 *  (`pasteBranchGroup`, fountain.ts) — pasting a cut (whose source is
-		 *  already gone) always travels verbatim instead. */
-		onCopyBranchGroup?: (groupId: string) => void;
+		/** The whole script this text is a part of: for the number of a new choice, and
+		 *  the marks a pasted text can have back. */
+		script?: string | null;
 		/** Draws a choice's `###`, `= branch:`, `>**Title**<` and `= gather`
 		 *  lines as rows of fields (see `BranchActions`); what's written in a
 		 *  branch stays ordinary text. Only a Scene page turns it on. */
 		embeddedBranchCards?: boolean;
-		/** A branch's own delete (trash) button — `removeBranchFromGroup`
-		 *  (fountain.ts) through the caller's own confirm dialog. */
-		onDeleteBranch?: (sectionId: string) => void;
-		/** Whether to mount the right-side comment/alt-text gutter at all —
-		 *  default `true` (every existing caller: the main Script view, the
-		 *  Scene/Act pages). Meant for a caller that never wires up
-		 *  `comments`/`altText`: the gutter would otherwise render as a
-		 *  permanently empty column, and being CM6's own `gutter()`
-		 *  extension, it still reserves real horizontal space for that
-		 *  column regardless of whether any line ever has a marker,
-		 *  narrowing `.cm-content`'s own available width on the side it
-		 *  sits on (`side: 'after'`, i.e. the right) relative to a field
-		 *  with no gutter at all. */
-		showAnnotationGutter?: boolean;
+		/** Asks whether a branch may go, with its text. */
+		confirmDeleteBranch?: () => Promise<boolean>;
 		/** Mounts CM6's `tooltips({ parent: hostRef.current.doc.body })` — default `false`.
 		 *  With CM6's default tooltip host, the character-cue autocomplete near
 		 *  the bottom of a long scene extended the scroll container instead of
@@ -681,26 +601,12 @@ export const FountainField = forwardRef(function FountainField(
 	const onOpenCommentRef = useRef(onOpenComment);
 	const onCycleAltRef = useRef(onCycleAlt);
 	const onOpenAltMenuRef = useRef(onOpenAltMenu);
-	const highlightedAnnotationIdRef = useRef(highlightedAnnotationId ?? null);
+	const onAltUndoneRef = useRef(onAltUndone);
 	const ambientDismissMsRef = useRef(ambientSuggestDismissMs ?? 0);
-	const ambientExcludeNameRef = useRef(ambientExcludeEntityName);
 	const scriptRef = useRef(script);
-	const onPasteBranchGroupRef = useRef(onPasteBranchGroup);
-	const branchClipboardAvailableRef = useRef(branchClipboardAvailable ?? false);
-	const onCutBranchGroupRef = useRef(onCutBranchGroup);
-	const onCopyBranchGroupRef = useRef(onCopyBranchGroup);
-	const onDeleteBranchRef = useRef(onDeleteBranch);
-	/** An external `value` change that arrived while this field was FOCUSED,
-	 *  stashed until blur (the value-sync effect only applies while unfocused
-	 *  and only re-runs when `value` changes again). Applied from the update
-	 *  listener's blur branch. `null` = nothing pending. */
-	const pendingExternalValueRef = useRef<string | null>(null);
+	const confirmDeleteBranchRef = useRef(confirmDeleteBranch);
 	scriptRef.current = script;
-	onPasteBranchGroupRef.current = onPasteBranchGroup;
-	branchClipboardAvailableRef.current = branchClipboardAvailable ?? false;
-	onCutBranchGroupRef.current = onCutBranchGroup;
-	onCopyBranchGroupRef.current = onCopyBranchGroup;
-	onDeleteBranchRef.current = onDeleteBranch;
+	confirmDeleteBranchRef.current = confirmDeleteBranch;
 	onChangeRef.current = onChange;
 	onBlurRef.current = onBlur;
 	charactersRef.current = characters;
@@ -716,9 +622,8 @@ export const FountainField = forwardRef(function FountainField(
 	onOpenCommentRef.current = onOpenComment;
 	onCycleAltRef.current = onCycleAlt;
 	onOpenAltMenuRef.current = onOpenAltMenu;
+	onAltUndoneRef.current = onAltUndone;
 	ambientDismissMsRef.current = ambientSuggestDismissMs ?? 0;
-	ambientExcludeNameRef.current = ambientExcludeEntityName;
-	highlightedAnnotationIdRef.current = highlightedAnnotationId ?? null;
 
 	useImperativeHandle(ref, () => ({
 		selectRange: (from, to) => {
@@ -753,20 +658,6 @@ export const FountainField = forwardRef(function FountainField(
 			const span = findAnnotationSpans(view.state.doc.toString()).find((s) => s.kind === 'alt' && s.id === id);
 			if (!span) return;
 			view.dispatch({ changes: { from: span.contentFrom, to: span.contentTo, insert: text } });
-		},
-		replaceBody: (newValue, cursorLine) => {
-			const view = viewRef.current;
-			if (!view) return;
-			const lines = newValue.split('\n');
-			const target = Math.min(Math.max(cursorLine, 0), lines.length - 1);
-			let offset = 0;
-			for (let i = 0; i < target; i++) offset += lines[i].length + 1;
-			view.dispatch({
-				changes: changesTo(view.state.doc.toString(), newValue),
-				selection: { anchor: offset },
-				filter: false,
-			});
-			view.focus();
 		},
 		removeAnnotationMarkers: (id) => {
 			const view = viewRef.current;
@@ -818,15 +709,13 @@ export const FountainField = forwardRef(function FountainField(
 					const renamed = renameSectionTitle(text, id, title);
 					return renamed === null ? null : applyBranchLabels(renamed);
 				}),
-			setName: (group, value) => editRow((text) => setBranchTagValue(text, group, value)),
-			remove: (id) => onDeleteBranchRef.current?.(id),
-			add: (group) =>
+			setName: (id, name) => editRow((text) => renameBranchGroup(text, id, name)),
+			remove: (id) =>
+				void confirmDeleteBranchRef.current?.().then((ok) => ok && editRow((text) => removeBranchFromGroup(text, id))),
+			add: (id) =>
 				editRow(
-					(text) => insertBranch(text, { afterGroupId: group }, { title: 'Untitled', branchValue: group }),
-					() => {
-						const added = branchGroupBounds(parseFountain(view.state.doc.toString()), group)?.branches.pop();
-						if (added) pickField(added.loomId);
-					}
+					(text) => insertBranch(text, { beside: id }, t('view.script.branch.untitled')),
+					() => pickField(branchGroupOf(parseFountain(view.state.doc.toString()), id)?.branches.pop()?.loomId ?? '')
 				),
 			write: (id) => {
 				const heading = parseFountain(view.state.doc.toString()).sections.find((s) => s.loomId === id);
@@ -853,89 +742,49 @@ export const FountainField = forwardRef(function FountainField(
 				if (docLine.to > docLine.from) replaced.push({ from: docLine.from, to: docLine.to });
 			};
 
-			const seenGroups = new Set<string>();
-			for (const sec of parsed.sections) {
-				if (sec.branchGroup === null || seenGroups.has(sec.branchGroup)) continue;
-				seenGroups.add(sec.branchGroup);
-				const bounds = branchGroupBounds(parsed, sec.branchGroup);
-				if (!bounds || bounds.branches.length === 0) continue;
-				const groupId = sec.branchGroup;
+			for (const { name, branches, start, end, gatherLine } of branchGroups(parsed)) {
+				// One without an id was pasted or typed as text just now and stays text until
+				// the field is left.
+				const drawn = branches.flatMap((b) => (b.loomId === null ? [] : { ...b, id: b.loomId }));
+				if (drawn.length === 0) continue;
 
-				// Each sibling's own [startLine, endLine) — 0-based, exclusive —
-				// up to its next sibling, or the group's own gather line/overall
-				// end for the last one.
-				const spans = bounds.branches.map((branchSection, i) => ({
-					section: branchSection,
-					startLine: branchSection.line,
-					endLine:
-						i + 1 < bounds.branches.length ? bounds.branches[i + 1].line : (bounds.gatherLine ?? bounds.end),
-				}));
+				// The frame around the whole choice, its gather included.
+				pushBoxLines(view.state, decos, start, end, 'loom-fountain-branch-group-line');
 
-				// Outer box across the WHOLE group — every branch, the gather
-				// line, all of it.
-				pushBoxLines(view.state, decos, bounds.start, bounds.end, 'loom-fountain-branch-group-line');
-
-				for (const { section: branchSection, startLine, endLine } of spans) {
-					const isFirst = branchSection.loomId === bounds.branches[0].loomId;
-					const tagLine = startLine + 1;
-
-					replaceLine(
-						startLine,
-						new BranchTitleRow(branchSection.loomId, branchSection.text, branchActions)
-					);
-					replaceLine(
-						tagLine,
-						new BranchNameRow(branchSection.loomId, groupId, isFirst, branchActions)
-					);
+				for (const branch of drawn) {
+					const tagLine = branch.line + 1;
+					replaceLine(branch.line, new BranchTitleRow(branch.id, branch.text, branchActions));
+					replaceLine(tagLine, new BranchNameRow(branch.id, name, branch.line === start, branchActions));
 
 					// The printed title is the line right before the branch's
 					// text, if it's there: a branch typed by hand has none
 					// until its first save.
-					const bodyStart = Math.min(branchLabelEndLine(lines, startLine), endLine);
+					const bodyStart = Math.min(branchLabelEndLine(lines, branch.line), branch.end);
 					const labelLine = bodyStart - 1;
-					const labelFound = labelLine > tagLine && /^>.*<$/.test(lines[labelLine]?.trim() ?? '');
-					if (labelFound) {
-						replaceLine(labelLine, new BranchPrintedTitle(branchSection.loomId, branchSection.text));
-					}
-					// Empty lines between the tag and the printed title go with
-					// the next save (`collapseBranchBlankLines`, fountain.ts);
-					// until then they're drawn thin. They stay ordinary lines:
-					// hiding them would take a decoration over a line break.
-					if (labelFound) {
+					if (labelLine > tagLine && /^>.*<$/.test(lines[labelLine]?.trim() ?? '')) {
+						replaceLine(labelLine, new BranchPrintedTitle(branch.id, branch.text));
+						// Empty lines between the tag and the printed title go with
+						// the next save (`collapseBranchBlankLines`, fountain.ts);
+						// until then they're drawn thin. They stay ordinary lines:
+						// hiding them would take a decoration over a line break.
 						for (let ln = tagLine + 1; ln < labelLine; ln++) {
-							if (ln >= docLines) break;
-							const spacerLine = view.state.doc.line(ln + 1);
-							decos.push({
-								from: spacerLine.from,
-								to: spacerLine.from,
-								deco: Decoration.line({ class: 'loom-fountain-branch-spacer-line' }),
-							});
+							const { from } = view.state.doc.line(ln + 1);
+							decos.push({ from, to: from, deco: Decoration.line({ class: 'loom-fountain-branch-spacer-line' }) });
 						}
 					}
 
-					// The branch's own real prose body — box chrome only, the
-					// text itself untouched, so native cut/copy/paste on it is
-					// just ordinary CM6 editing.
-					pushBoxLines(view.state, decos, bodyStart, endLine, 'loom-fountain-branch-body-line');
+					// What's written in the branch: only framed, it stays ordinary text.
+					pushBoxLines(view.state, decos, bodyStart, branch.end, 'loom-fountain-branch-body-line');
 				}
 
-				if (bounds.gatherLine !== null) {
-					replaceLine(bounds.gatherLine, new BranchEndRow(groupId, true, branchActions));
+				const last = drawn[drawn.length - 1].id;
+				if (gatherLine !== null) {
+					replaceLine(gatherLine, new BranchEndRow(last, true, branchActions));
 				} else {
-					// No gather to attach to (a hand-typed/imported script only —
-					// every group created through the app has one from birth) —
-					// append the "+" as its own row right after the last
-					// branch's own last line instead.
-					const lastSpan = spans[spans.length - 1];
-					const lastLine = Math.max(lastSpan.endLine - 1, lastSpan.startLine);
-					if (lastLine < docLines) {
-						const lastDocLine = view.state.doc.line(lastLine + 1);
-						decos.push({
-							from: lastDocLine.to,
-							to: lastDocLine.to,
-							deco: Decoration.widget({ widget: new BranchEndRow(groupId, false, branchActions), side: 1 }),
-						});
-					}
+					// Without a gather, in a script written by hand, the "+" stands behind the
+					// last line.
+					const { to } = view.state.doc.line(Math.min(end, docLines));
+					decos.push({ from: to, to, deco: Decoration.widget({ widget: new BranchEndRow(last, false, branchActions), side: 1 }) });
 				}
 			}
 			return { decos, replaced };
@@ -1002,7 +851,7 @@ export const FountainField = forwardRef(function FountainField(
 							to: docLine.to,
 							deco: Decoration.mark({
 								class: 'loom-fountain-char-link',
-								attributes: { 'data-loom-fountain-char': element.text, ...CLICK_TO_OPEN_ATTRS },
+								attributes: { 'data-loom-fountain-char': element.text, ...clickToOpenAttrs() },
 							}),
 						});
 					}
@@ -1018,7 +867,7 @@ export const FountainField = forwardRef(function FountainField(
 						to: docLine.to,
 						deco: Decoration.mark({
 							class: 'loom-fountain-scene-link',
-							attributes: { 'data-loom-fountain-scene': loomId, ...CLICK_TO_OPEN_ATTRS },
+							attributes: { 'data-loom-fountain-scene': loomId, ...clickToOpenAttrs() },
 						}),
 					});
 				}
@@ -1032,7 +881,7 @@ export const FountainField = forwardRef(function FountainField(
 						to: docLine.to,
 						deco: Decoration.mark({
 							class: 'loom-fountain-act-link',
-							attributes: { 'data-loom-fountain-act': loomId, ...CLICK_TO_OPEN_ATTRS },
+							attributes: { 'data-loom-fountain-act': loomId, ...clickToOpenAttrs() },
 						}),
 					});
 				}
@@ -1044,7 +893,7 @@ export const FountainField = forwardRef(function FountainField(
 			}
 
 			entries.push(
-				...annotationSpanDecorations(text, 'loom-fountain', commentsRef.current, highlightedAnnotationIdRef.current, false)
+				...annotationSpanDecorations(text, 'loom-fountain', commentsRef.current, false)
 			);
 
 			// Orphan prevention (fountain.ts `ORPHAN_WORDS`/`findOrphanPairs`,
@@ -1089,11 +938,8 @@ export const FountainField = forwardRef(function FountainField(
 					// selection-independent (they never read `view.state.selection`),
 					// but `scanEntityLinks` is deliberately raw-at-cursor, so a
 					// selection/focus change can change what it hides — same
-					// rebuild triggers as markdown-field.tsx. The annotation-span
-					// mark also reads `highlightedAnnotationIdRef`, which a search
-					// match can change with no document edit at all — same
-					// `refreshAnnotations` effect the gutter's own `lineMarkerChange`
-					// already watches for.
+					// rebuild triggers as markdown-field.tsx. A comment's state changes with no
+					// document edit: `refreshAnnotations`.
 					if (
 						update.docChanged ||
 						update.selectionSet ||
@@ -1107,13 +953,9 @@ export const FountainField = forwardRef(function FountainField(
 			{ decorations: (v) => v.decorations }
 		);
 
-		/** An existing character's name, offered while starting a line right
-		 *  after a blank one (a real character-cue position) — the full known
-		 *  list shows immediately on landing there (empty `trimmed`), same as
-		 *  the INT./EXT. list above. Still gated on the line actually being a
-		 *  cue position rather than "looks all-caps", so it doesn't pop up
-		 *  over every new paragraph of ordinary action text (which also
-		 *  always starts after a blank line). */
+		/** A character's name, offered on a line after a blank one, where a cue can
+		 *  stand. The whole list shows at once there; it doesn't show over a new
+		 *  paragraph's text once that can't be a name. */
 		const characterCompletion = (ctx: CompletionContext): CompletionResult | null => {
 			const line = ctx.state.doc.lineAt(ctx.pos);
 			const before = ctx.state.sliceDoc(line.from, ctx.pos);
@@ -1255,60 +1097,16 @@ export const FountainField = forwardRef(function FountainField(
 			else onCreateAltRef.current?.(id, selectedText);
 		};
 
-		/** Reads the real OS clipboard — the one thing genuinely new here:
-		 *  nothing else in this codebase touches `navigator.clipboard` (the
-		 *  "branch clipboard", branch-clipboard.ts, is a separate in-memory,
-		 *  plugin-only mechanism for moving a whole decision point, kept
-		 *  deliberately off the OS clipboard). Returns `null` on an empty
-		 *  clipboard (silently — an empty native paste is a no-op, not an
-		 *  error) or a genuine read failure (permission denied — surfaced
-		 *  with a Notice, since that's not something the user can fix by
-		 *  just trying again). */
-		const readClipboardText = async (): Promise<string | null> => {
-			try {
-				const text = await navigator.clipboard.readText();
-				return text.length > 0 ? text : null;
-			} catch {
-				new Notice(t('view.script.contextMenu.clipboardReadFailed'));
-				return null;
-			}
+		/** Whether a choice can begin on this line: an empty one outside every other choice. */
+		const canBeginChoice = (view: EditorView, line0: number): boolean => {
+			const { doc } = view.state;
+			return doc.line(line0 + 1).text.trim() === '' && branchGroupAtLine(parseFountain(doc.toString()), line0) === null;
 		};
 
-		/** Writes to the real OS clipboard, surfacing a Notice on failure
-		 *  (mirrors `readClipboardText` above) rather than a silent no-op —
-		 *  a failed Cut/Copy with no feedback would look like it worked. */
-		const writeClipboardText = async (text: string): Promise<void> => {
-			try {
-				await navigator.clipboard.writeText(text);
-			} catch {
-				new Notice(t('view.script.contextMenu.clipboardWriteFailed'));
-			}
-		};
-
-		/** Shared eligibility check behind "Create branch"/"Paste branch
-		 *  group" — a bare caret on a blank line not already inside a
-		 *  decision point. Used by both `openContextMenu` (below) and the
-		 *  `paste` DOM event interception further down, so a cut-or-copied
-		 *  branch group can be pasted either through the right-click menu OR
-		 *  a plain Ctrl/Cmd+V, with the identical rule for where it's
-		 *  allowed to land. */
-		const branchSlotEligibleAt = (view: EditorView, line0: number): boolean => {
-			const doc = view.state.doc;
-			const isEmptyLine = doc.line(line0 + 1).text.trim() === '';
-			if (!isEmptyLine) return false;
-			const parsed = parseFountain(doc.toString());
-			return branchGroupAtLine(parsed, line0) === null;
-		};
-
-		/** The ONE contextmenu handler for this editor, replacing Electron's
-		 *  native menu — Open page (a link's Ctrl/Cmd+click, for a finger),
-		 *  Cut/Copy/Paste, Comment/Alternative text, Create branch/Paste
-		 *  branch group, in that order. Every item is always
-		 *  present, enabled or disabled by context, so the menu never changes
-		 *  shape. The click is resolved with `posAtCoords(…, false)`: a precise
-		 *  lookup returns `null` for a line outside CM6's rendered viewport
-		 *  (the first/last visible line), and returning `false` there would let
-		 *  the native menu show through. */
+		/** The editor's whole right-click menu, in place of the system's. Every item is
+		 *  always there and only greyed out, so the menu keeps its shape. The place is
+		 *  looked up with `posAtCoords(…, false)`: the precise lookup finds nothing on
+		 *  a line at the edge of what's drawn, and the system's menu would show. */
 		const openContextMenu = (view: EditorView, event: MouseEvent): boolean => {
 			event.preventDefault();
 			event.stopPropagation();
@@ -1319,46 +1117,24 @@ export const FountainField = forwardRef(function FountainField(
 				? sel.head
 				: (view.posAtCoords({ x: event.clientX, y: event.clientY }, false) ?? doc.length);
 			const line0 = doc.lineAt(pos).number - 1;
-			// A branch's own PROSE BODY is real, unreplaced document text
-			// (`embeddedBranchCards`'s own doc comment) — a right-click landing
-			// there reaches this handler exactly like any other line, so
-			// "Cut/Copy branch group" has to be derived from WHERE the click
-			// landed rather than an explicit prop: whichever group (if any)
-			// the click/selection's own line currently sits inside.
-			const branchGroupId = embeddedBranchCards ? branchGroupAtLine(parseFountain(doc.toString()), line0) : null;
+			// In a branch's text, with nothing selected, Cut and Copy take the whole choice.
+			const group = embeddedBranchCards && !hasSelection ? branchGroupAtLine(parseFountain(doc.toString()), line0) : null;
+			const branchId = group?.branches.find((b) => b.loomId !== null)?.loomId ?? null;
 
-			// A selection that partially crosses an existing marked span
-			// (nesting fully inside or sitting fully outside one is fine)
-			// can't host a NEW comment/alt-text span — surfaced once, right
-			// when the menu opens, same as before this menu was unified.
+			// A selection that cuts into a marked span can't become a comment or an
+			// alternative itself (wholly inside or outside is fine).
 			const spans = hasSelection ? findAnnotationSpans(doc.toString()) : [];
 			const overlapsSpan = hasSelection && spans.some((s) => partiallyOverlaps(sel.from, sel.to, s.from, s.to));
 			if (overlapsSpan) new Notice(t('view.script.overlapNotice.create'));
 
-			// Create branch / Paste branch group share the identical
-			// eligibility (a bare caret on a blank line not already inside
-			// a decision point). A right-click on a branch's own metadata
-			// lines (heading/tag/preview/gather) never reaches this handler
-			// at all — those are widget-replaced content, intercepted by the
-			// widget's own DOM — but a right-click inside its real, unreplaced
-			// PROSE BODY does, which is exactly what `branchGroupAtLine`
-			// guards against here (that's a Cut/Copy-branch-group click, per
-			// `branchGroupId` above, not a Create/Paste one). A disabled item
-			// explains why with the one shared reason rather than each
-			// re-deriving its own text.
-			const branchSlotEligible = !hasSelection && branchSlotEligibleAt(view, line0);
-			const branchSlotSuffix = branchSlotEligible ? '' : ` ${t('view.script.contextMenu.branchSlotDisabledReason')}`;
+			// "Create branch" and "Paste branch group" need the same kind of place, and say
+			// so when they're off.
+			const canBegin = embeddedBranchCards && !hasSelection && canBeginChoice(view, line0);
+			const canBeginSuffix = canBegin ? '' : ` ${t('view.script.contextMenu.branchSlotDisabledReason')}`;
 
-			// Obsidian's own `.menu-item.is-disabled` colors both text and
-			// icon with `--text-faint` (confirmed against the extracted
-			// app.css) — legible on Obsidian's own chrome, but reads as
-			// barely dimmed against some themes' menu background, reported
-			// directly against this menu. `MenuItem.dom` is a stable
-			// (undocumented) internal — every `MenuItem` is built with
-			// `this.dom = createDiv('menu-item tappable')` — used here only
-			// to add one scoped class (styles.css) so a disabled item in
-			// THIS menu specifically reads clearly paler, without touching
-			// Obsidian's own menu styling everywhere else.
+			// Obsidian's `--text-faint` for disabled items is hard to tell from an
+			// enabled one in some themes, so this menu's disabled items get a class of
+			// their own (styles.css). `MenuItem.dom` isn't documented.
 			const addMenuItem = (
 				m: Menu,
 				opts: { title: string; icon: string; disabled: boolean; onClick: () => void | Promise<void> }
@@ -1384,51 +1160,37 @@ export const FountainField = forwardRef(function FountainField(
 			menu.addSeparator();
 
 			addMenuItem(menu, {
-				title: branchGroupId ? t('view.script.contextMenu.cutBranchGroup') : t('view.script.contextMenu.cut'),
+				title: branchId ? t('view.script.contextMenu.cutBranchGroup') : t('view.script.contextMenu.cut'),
 				icon: 'scissors',
-				disabled: branchGroupId ? !onCutBranchGroupRef.current : !hasSelection,
-				onClick: branchGroupId
-					? () => onCutBranchGroupRef.current?.(branchGroupId)
-					: async () => {
-							await writeClipboardText(view.state.sliceDoc(sel.from, sel.to));
-							view.dispatch({ changes: { from: sel.from, to: sel.to } });
-							view.focus();
-						},
+				disabled: !branchId && !hasSelection,
+				onClick: async () => {
+					if (branchId) return takeChoice(view, branchId, true);
+					const text = view.state.sliceDoc(sel.from, sel.to);
+					if (!(await writeClipboard(view, text)) || view.state.sliceDoc(sel.from, sel.to) !== text) return;
+					view.dispatch({ changes: { from: sel.from, to: sel.to }, userEvent: 'delete.cut' });
+					view.focus();
+				},
 			});
 			addMenuItem(menu, {
-				title: branchGroupId ? t('view.script.contextMenu.copyBranchGroup') : t('view.script.contextMenu.copy'),
+				title: branchId ? t('view.script.contextMenu.copyBranchGroup') : t('view.script.contextMenu.copy'),
 				icon: 'copy',
-				disabled: branchGroupId ? !onCopyBranchGroupRef.current : !hasSelection,
-				onClick: branchGroupId
-					? () => onCopyBranchGroupRef.current?.(branchGroupId)
-					: async () => {
-							await writeClipboardText(view.state.sliceDoc(sel.from, sel.to));
-						},
+				disabled: !branchId && !hasSelection,
+				onClick: async () => {
+					if (branchId) await takeChoice(view, branchId, false);
+					else await writeClipboard(view, view.state.sliceDoc(sel.from, sel.to));
+				},
 			});
 			addMenuItem(menu, {
 				title: t('view.script.contextMenu.paste'),
 				icon: 'clipboard-paste',
 				disabled: false,
-				onClick: async () => {
-					const text = await readClipboardText();
-					if (text === null) return;
-					const target = view.state.selection.main;
-					view.dispatch({
-						changes: { from: target.from, to: target.to, insert: text },
-						selection: { anchor: target.from + text.length },
-					});
-					view.focus();
-				},
+				onClick: () => pasteFromClipboard(view),
 			});
 			addMenuItem(menu, {
-				title: t('view.script.contextMenu.pasteBranchGroup') + branchSlotSuffix,
+				title: t('view.script.contextMenu.pasteBranchGroup') + canBeginSuffix,
 				icon: 'clipboard-paste',
-				disabled: !branchSlotEligible || !branchClipboardAvailableRef.current || !onPasteBranchGroupRef.current,
-				// The caller (`handlePasteBranchGroupInScene`, entity-view.tsx)
-				// resyncs this field via `replaceBody` once its write lands,
-				// bypassing the focus-gated sync — Obsidian's menu items never
-				// blur the editor.
-				onClick: () => onPasteBranchGroupRef.current?.(line0),
+				disabled: !canBegin || !hasChoice(),
+				onClick: () => pasteChoice(view, pos),
 			});
 
 			menu.addSeparator();
@@ -1449,12 +1211,12 @@ export const FountainField = forwardRef(function FountainField(
 			menu.addSeparator();
 
 			addMenuItem(menu, {
-				title: t('view.script.contextMenu.createBranch') + branchSlotSuffix,
+				title: t('view.script.contextMenu.createBranch') + canBeginSuffix,
 				icon: 'git-branch-plus',
-				disabled: !branchSlotEligible || !embeddedBranchCards,
+				disabled: !canBegin,
 				onClick: () =>
 					openBranchCard(view, pos, (key) =>
-						nextComboNumber(scriptRef.current ?? parseFountain(view.state.doc.toString()), key)
+						nextComboNumber(parseFountain(scriptRef.current ?? view.state.doc.toString()), key)
 					),
 			});
 
@@ -1462,32 +1224,8 @@ export const FountainField = forwardRef(function FountainField(
 			return true;
 		};
 
-		/** A plain Ctrl/Cmd+V (native `paste` event) redirects to "Paste
-		 *  branch group" when there's one to paste AND the caret sits
-		 *  somewhere it could actually land (`branchSlotEligibleAt`, shared
-		 *  with the right-click menu item above) — so a cut-or-copied
-		 *  decision point can be pasted the ordinary keyboard way, not just
-		 *  through the menu. Deliberately takes over the WHOLE paste in that
-		 *  case, never falling through to also insert the OS clipboard's own
-		 *  text: the two clipboards are separate (branch-clipboard.ts's own
-		 *  doc comment), and there's no sane way to do both against the same
-		 *  single caret position. Every other case (no branch clipboard, a
-		 *  real selection, an ineligible line) returns `false` and lets CM6's
-		 *  own default paste handling run exactly as before. */
-		const handleBranchPasteShortcut = (view: EditorView, event: ClipboardEvent): boolean => {
-			if (!onPasteBranchGroupRef.current || !branchClipboardAvailableRef.current) return false;
-			const sel = view.state.selection.main;
-			if (!sel.empty) return false;
-			const line0 = view.state.doc.lineAt(sel.head).number - 1;
-			if (!branchSlotEligibleAt(view, line0)) return false;
-			event.preventDefault();
-			onPasteBranchGroupRef.current(line0);
-			return true;
-		};
-
 		const annotationGutter = makeAnnotationGutter('loom-fountain', {
 			comments: () => commentsRef.current,
-			highlightedId: () => highlightedAnnotationIdRef.current,
 			onOpenComment: (id, rect) => onOpenCommentRef.current?.(id, rect),
 			onAltClick: (_view, id) => onCycleAltRef.current?.(id),
 			onOpenAltMenu: (id) => onOpenAltMenuRef.current?.(id),
@@ -1535,14 +1273,8 @@ export const FountainField = forwardRef(function FountainField(
 		 *  all. `promoteTypedBranch` (fountain.ts) does the actual text
 		 *  transform, in memory, no disk write — this has to land as ONE
 		 *  synchronous CM6 transaction, not a round-trip through React state/
-		 *  `mutateScriptBufferAndFlush` the way every OTHER branch mutation in
-		 *  this codebase works: this fires while the field is still focused
-		 *  (the user is mid-keystroke), and the external-value-sync effect
-		 *  further down only ever applies a changed `value` prop while
-		 *  UNFOCUSED (its own `pendingExternalValueRef` stash notwithstanding
-		 *  — that only closes the gap until the NEXT blur, not "instantly") —
-		 *  a change routed through React would sit invisible in the live
-		 *  buffer until then, defeating "the instant `:` is typed."
+		 *  `mutateScriptBufferAndFlush`: this fires in the middle of a
+		 *  keystroke, whose own text would be written over it.
 		 *  Everything here reads/simulates against `v.state`, the state
 		 *  BEFORE this pending keystroke lands (same convention
 		 *  `entityBracketPairing` above already uses), never the actual
@@ -1579,19 +1311,13 @@ export const FountainField = forwardRef(function FountainField(
 			return true;
 		});
 
-		// Ambient link suggester (link-suggest-cm6.ts) — no caching here (unlike
-		// markdown-field.tsx): `entityOptions` isn't memoized by its one real
-		// caller (script-view.tsx builds it fresh every render), so a cache
-		// keyed on reference identity would falsely invalidate constantly.
-		// Rebuilding a plain Map from a project's own cast/location/item list
-		// (realistically dozens to low hundreds of entries) on each ~150ms
-		// debounced trigger is cheap enough to not need caching at all.
+		// Suggests links while typing (link-suggest-cm6.ts). The list of names is made
+		// anew each time: it's short, and the options arrive as a new array on every
+		// draw.
 		const linkSuggestExt = buildLinkSuggestExtension({
 			getCorpus: () => {
 				const map = new Map<string, LinkSuggestEntry>();
-				const exclude = ambientExcludeNameRef.current;
 				for (const opt of entityOptionsRef.current) {
-					if (exclude !== undefined && opt.name === exclude) continue;
 					const key = opt.name.toLowerCase();
 					if (!map.has(key)) map.set(key, { insert: `@[${mentionText(opt)}]`, displayLabel: opt.name });
 				}
@@ -1617,10 +1343,16 @@ export const FountainField = forwardRef(function FountainField(
 					scrollWithinEditor,
 					searchHit,
 					fountainDecorations,
-					...(showAnnotationGutter ? [annotationGutter] : []),
+					annotationGutter,
 					...(escapeOverflowForTooltips ? [tooltips({ parent: hostRef.current.doc.body })] : []),
 					commentHandles(),
+					watchUndoneAlts(() => altTextRef.current, (id, text) => onAltUndoneRef.current?.(id, text)),
 					protectHidden((doc) => [...hiddenMarks(doc), ...(embeddedBranchCards ? hiddenRows(doc) : [])]),
+					clipboardMarks({
+						whole: () => scriptRef.current ?? null,
+						known: (id) => id in commentsRef.current || id in altTextRef.current,
+						script: true,
+					}),
 					linkSuggestExt,
 					entityBracketPairing,
 					...(embeddedBranchCards ? [branchAutoCreate, branchCards] : []),
@@ -1648,35 +1380,6 @@ export const FountainField = forwardRef(function FountainField(
 							const urgent = update.transactions.some((tr) => tr.isUserEvent('undo') || tr.isUserEvent('redo'));
 							onChangeRef.current(update.state.doc.toString(), urgent);
 						}
-						if (update.focusChanged && !update.view.hasFocus) {
-							onBlurRef.current?.();
-							// Apply a stashed external change now that it's actually
-							// safe to — a real content change, so it can't be done
-							// synchronously from inside this same update listener
-							// (CM6 throws "Calls to EditorView.update are not allowed
-							// while an update is in progress" for a nested dispatch);
-							// deferred a genuine macrotask out, same reasoning as
-							// `onAnyScroll`'s own `setTimeout` further down this
-							// file. `viewRef.current !== view` guards against the
-							// field having unmounted by the time this fires.
-							if (pendingExternalValueRef.current !== null) {
-								const blurredView = update.view;
-								blurredView.dom.win.setTimeout(() => {
-									if (viewRef.current !== blurredView) return;
-									const pending = pendingExternalValueRef.current;
-									if (pending === null) return;
-									pendingExternalValueRef.current = null;
-									const current = blurredView.state.doc.toString();
-									if (current !== pending) {
-										blurredView.dispatch({
-											changes: changesTo(current, pending),
-											filter: false,
-											userEvent: 'loom.externalSync',
-										});
-									}
-								}, 0);
-							}
-						}
 						// A bare `selectionSet` also fires for Up/Down-arrow motion
 						// ("select", vs. a click's "select.pointer"); opening the list
 						// there would make the next arrow press navigate the popup
@@ -1692,38 +1395,22 @@ export const FountainField = forwardRef(function FountainField(
 					EditorView.domEventHandlers({
 						mousedown: openLinkOnMousedown,
 						contextmenu: (event, cmView) => openContextMenu(cmView, event),
-					paste: (event, cmView) => handleBranchPasteShortcut(cmView, event),
 					}),
 				],
 			}),
 		});
 		viewRef.current = view;
+		watchLeaving(view, (left) => onBlurRef.current?.(left));
 		return () => {
 			// Explicit, rather than relying on `destroy()`'s native blur: a
 			// caller that commits only on blur must still flush on unmount.
-			if (view.hasFocus) onBlurRef.current?.();
+			if (view.dom.contains(view.dom.doc.activeElement)) onBlurRef.current?.(true);
 			view.destroy();
 			viewRef.current = null;
 		};
 	}, []);
 
-	// External value changes (loaded from disk, `ensureSceneIds`/`syncScenes`
-	// rewrites, another open pane's edit to this scene via the shared script
-	// buffer) apply only while unfocused, so a live edit's cursor is never
-	// disturbed by our own echo. While focused, a different `value` is stashed
-	// in `pendingExternalValueRef` and applied on blur (update listener).
-	useEffect(() => {
-		const view = viewRef.current;
-		if (!view) return;
-		const current = view.state.doc.toString();
-		// Cleared once the text has caught up: a stale one would undo on leaving
-		// the field what was typed since.
-		pendingExternalValueRef.current = view.hasFocus && current !== value ? value : null;
-		if (view.hasFocus || current === value) return;
-		// Tagged so the update listener doesn't take it for typing and write it
-		// back as if it was.
-		changeUnderFields(view, { changes: changesTo(current, value), filter: false, userEvent: 'loom.externalSync' });
-	}, [value]);
+	useStoredText(viewRef, value, elsewhere);
 
 	// A comment's resolved state (or an alt-text's option list, or which id a
 	// search match currently highlights) can change from the caller's own
@@ -1735,7 +1422,7 @@ export const FountainField = forwardRef(function FountainField(
 		const view = viewRef.current;
 		if (!view) return;
 		view.dispatch({ effects: refreshAnnotations.of(null) });
-	}, [comments, altText, highlightedAnnotationId]);
+	}, [comments, altText]);
 
 	return <div className="loom-fountain-field" ref={hostRef} />;
 });

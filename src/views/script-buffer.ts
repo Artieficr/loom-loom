@@ -1,10 +1,10 @@
 import { useCallback, useSyncExternalStore } from 'react';
-import { Notice, TFile } from 'obsidian';
+import { TFile } from 'obsidian';
 import type LoomLoomPlugin from '../main';
 import type { ProjectDef } from '../indexer';
 import { SCRIPT_EXTENSION } from '../types';
 import { t } from '../i18n';
-import { editVaultFile } from '../write-queue';
+import { editVaultFile, readVaultFile } from '../write-queue';
 import {
 	applyBranchLabels,
 	cleanAnnotationMarkers,
@@ -41,16 +41,17 @@ interface ScriptBufferState {
 	/** Current in-memory canonical text — what every reader/writer actually
 	 *  operates against. */
 	text: string;
-	/** Text as of the last CONFIRMED disk write — the echo baseline
+	/** What the file holds, as far as this buffer knows: the echo baseline
 	 *  (`reconcileScriptText`'s own doc comment, fountain.ts, has the full
 	 *  reasoning) and the merge base. */
 	lastFlushedText: string;
+	/** See `changedElsewhere`. */
+	elsewhere: number;
 	version: number;
 	subscribers: Set<() => void>;
 	activeRegion: { sceneId: string } | null;
 	debounceTimer: number | null;
-	flushing: Promise<void> | null;
-	flushAgainAfter: boolean;
+	flushing: Promise<boolean> | null;
 	/** Resolves once the buffer's first disk read has landed (or resolves
 	 *  immediately if the project has no script file yet) — see
 	 *  `ensureScriptBufferLoaded`'s own doc comment for why this exists. */
@@ -74,12 +75,7 @@ export function registerPostFlushHook(hook: PostFlushHook): void {
 }
 
 /**
- * The project's Fountain script file's path: `<root>/<Project>.fountain`.
- * Moved here (from script-view.tsx) alongside `findScriptFile`/
- * `createScriptFile`/`editScript`/`prepareScriptText` — genuinely
- * low-level script I/O primitives with no dependency on the rest of
- * script-view.tsx, and needed here to keep this module's own dependency
- * direction one-way.
+ * The path of the project's script: `<root>/<Project>.fountain`.
  */
 export function scriptFilePath(project: ProjectDef): string {
 	return projectPath(project, `${project.name}.${SCRIPT_EXTENSION}`);
@@ -99,21 +95,15 @@ export async function createScriptFile(plugin: LoomLoomPlugin, project: ProjectD
 }
 
 /**
- * Reads the script, applies `apply`, writes it back if changed — the one
- * low-level primitive every script write (whether through the buffer's own
- * `flushScriptBufferNow` or a still-unmigrated direct caller) funnels
- * through. Serialized via `write-queue.ts`'s `'script'` registry, keyed by
- * `scriptFilePath(project)`, so overlapping writers against the SAME
- * project's script never race each other's read-modify-write cycle.
+ * Reads the script, applies `apply` and writes it back if that changed anything. Every
+ * write of the script goes through here, queued per file (write-queue.ts).
  */
 export async function editScript(
 	plugin: LoomLoomPlugin,
 	project: ProjectDef,
 	apply: (text: string) => string | null
-): Promise<boolean> {
-	return editVaultFile(plugin.app, scriptFilePath(project), apply, 'script', () =>
-		new Notice(t('view.script.editWriteFailed'))
-	);
+): Promise<boolean | null> {
+	return editVaultFile(plugin.app, scriptFilePath(project), apply, 'script', t('view.script.editWriteFailed'));
 }
 
 /**
@@ -142,12 +132,12 @@ function newState(): ScriptBufferState {
 		loaded: false,
 		text: '',
 		lastFlushedText: '',
+		elsewhere: 0,
 		version: 0,
 		subscribers: new Set(),
 		activeRegion: null,
 		debounceTimer: null,
 		flushing: null,
-		flushAgainAfter: false,
 		loadPromise: Promise.resolve(),
 	};
 }
@@ -180,9 +170,9 @@ function reconcile(plugin: LoomLoomPlugin, project: ProjectDef, state: ScriptBuf
 		return;
 	}
 	const result = reconcileScriptText(state.text, state.lastFlushedText, diskText, state.activeRegion);
+	if (result.kind === 'echo') return;
+	state.elsewhere++;
 	switch (result.kind) {
-		case 'echo':
-			return;
 		case 'adopt':
 			adopt(state, result.text);
 			return;
@@ -212,7 +202,7 @@ function ensureBuffer(plugin: LoomLoomPlugin, project: ProjectDef): ScriptBuffer
 	const read = () => {
 		const file = findScriptFile(plugin, project);
 		if (!file) return Promise.resolve();
-		return plugin.app.vault.read(file).then((raw) => reconcile(plugin, project, state, raw));
+		return readVaultFile(plugin.app, file).then((raw) => reconcile(plugin, project, state, raw));
 	};
 	state.loadPromise = read();
 	const touched = (f: { path: string }) => {
@@ -230,27 +220,15 @@ function ensureBuffer(plugin: LoomLoomPlugin, project: ProjectDef): ScriptBuffer
 }
 
 /**
- * Awaits the buffer's first disk read — for a caller with no React
- * component of its own to `useScriptBuffer` from (a creation modal in
- * project.ts, which can't use hooks): await this before the first
- * `mutateScriptBuffer` call, so a scene/act created against a COLD buffer
- * (no Script/Scene page opened for this project yet this session) doesn't
- * silently no-op — `mutateScriptBuffer` warns and does nothing when
- * `!state.loaded`, exactly the state a just-created buffer starts in before
- * its async initial read resolves. A no-op await once the buffer is
- * already loaded (every OTHER caller's own first hook-driven read already
- * happened), so this is safe to call unconditionally right before a write.
+ * Waits for the buffer's first read of the file. Call it before `mutateScriptBuffer`
+ * anywhere outside a component that uses `useScriptBuffer`: with no page of the
+ * project open yet the buffer is empty, and the change would be dropped.
  */
 export async function ensureScriptBufferLoaded(plugin: LoomLoomPlugin, project: ProjectDef): Promise<void> {
 	await ensureBuffer(plugin, project).loadPromise;
 }
 
-/** Subscribes a component to one project's script buffer; returns its
- *  current text (`null` until the first disk read lands, matching the old
- *  `useScriptText`'s own "loading" contract) so data read from it during
- *  render stays fresh — a `useSyncExternalStore`-based hook, following the
- *  same precedent `hooks.ts`'s `useIndexVersion` already establishes in
- *  this codebase rather than a new state-sharing idiom. */
+/** The script's current text, kept fresh for a component. Null until the first read. */
 export function useScriptBuffer(plugin: LoomLoomPlugin, project: ProjectDef | null): string | null {
 	const path = project ? scriptFilePath(project) : null;
 	const subscribe = useCallback(
@@ -281,18 +259,21 @@ export function readScriptBuffer(project: ProjectDef): string | null {
 	return state?.loaded ? state.text : null;
 }
 
-/** Fully synchronous, in-memory-only mutation — no disk I/O at all. Every
- *  script write migrates to this for its in-memory half, followed by
- *  `scheduleFlush` for the disk-persist half. Returns whether a change was
- *  actually made (mirrors `editScript`'s own `apply === null ||
- *  apply === current` no-op contract) — `false` also (with a console
- *  warning) if the buffer isn't loaded yet, matching how every existing
- *  call site already gated on `scriptText !== null` before allowing an
- *  edit. */
+/** How often the script was changed other than by typing in a scene's field: in another
+ *  app, or by anything else Loom does. That field takes such a change in even while the
+ *  cursor is in it (`useStoredText`, hooks.ts). */
+export function changedElsewhere(project: ProjectDef): number {
+	return buffers.get(scriptFilePath(project))?.elsewhere ?? 0;
+}
+
+/** Changes the text in memory only; `scheduleFlush` or `flushScriptBufferNow` puts it
+ *  on disk. Returns whether anything changed: false (with a warning) while the buffer
+ *  isn't loaded. `typed`: it's what a scene's field holds. */
 export function mutateScriptBuffer(
 	plugin: LoomLoomPlugin,
 	project: ProjectDef,
-	apply: (text: string) => string | null
+	apply: (text: string) => string | null,
+	typed = false
 ): boolean {
 	const state = ensureBuffer(plugin, project);
 	if (!state.loaded) {
@@ -302,24 +283,22 @@ export function mutateScriptBuffer(
 	const next = apply(state.text);
 	if (next === null || next === state.text) return false;
 	state.text = next;
+	if (!typed) state.elsewhere++;
 	notify(state);
 	return true;
 }
 
 /**
- * `mutateScriptBuffer` + an immediate `flushScriptBufferNow`, combined into
- * one call with the same async boolean-return shape `editScriptAndSync`
- * (script-view.tsx) has — a near drop-in replacement for a caller that
- * doesn't need fine control over WHEN the flush happens. A genuinely
- * debounced typing surface (the Scene page's own field, mid-keystroke)
- * should keep calling `mutateScriptBuffer` + `scheduleFlush` separately
- * instead — this one flushes right away every time.
+ * Changes the text and writes it to disk right away; the notes follow. Typing goes
+ * through `mutateScriptBuffer` and a delayed `scheduleFlush` instead. The change shows at
+ * once, unless no page has read the script yet: then the file is read first.
  */
 export async function mutateScriptBufferAndFlush(
 	plugin: LoomLoomPlugin,
 	project: ProjectDef,
 	apply: (text: string) => string | null
 ): Promise<boolean> {
+	if (readScriptBuffer(project) === null) await ensureScriptBufferLoaded(plugin, project);
 	const applied = mutateScriptBuffer(plugin, project, apply);
 	if (applied) await flushScriptBufferNow(plugin, project);
 	return applied;
@@ -334,12 +313,14 @@ export function registerActiveRegion(plugin: LoomLoomPlugin, project: ProjectDef
 	state.activeRegion = region;
 }
 
-/** The disk-persist step — debounced by default (`opts.debounceMs`,
- *  0 = flush on next tick, coalescing synchronous callers within the same
- *  tick), `600` used only by the Scene body's own non-urgent typing path
- *  (the one genuinely-debounced edit surface in this app; every other
- *  mutation already schedules an immediate flush). Resets any previously
- *  scheduled timer for this buffer — the usual debounce contract. */
+export async function flushAllScripts(plugin: LoomLoomPlugin): Promise<void> {
+	for (const project of plugin.indexer.getProjects()) {
+		if (buffers.has(scriptFilePath(project))) await flushScriptBufferNow(plugin, project);
+	}
+}
+
+/** Writes the text to disk soon: on the next tick, or after `debounceMs` without
+ *  another call (a scene being typed in uses 600). */
 export function scheduleFlush(plugin: LoomLoomPlugin, project: ProjectDef, opts?: { debounceMs?: number }): void {
 	const state = ensureBuffer(plugin, project);
 	if (state.debounceTimer !== null) window.clearTimeout(state.debounceTimer);
@@ -355,54 +336,50 @@ export function scheduleFlush(plugin: LoomLoomPlugin, project: ProjectDef, opts?
  *  landed, e.g. before showing a `Notice`, should `await` this directly
  *  instead of `scheduleFlush`), then runs the registered post-flush hook
  *  (`syncScenes` + the sidecar prune, script-view.tsx's
- *  `pruneOrphanedAnnotations`) against the confirmed disk text. Coalesces
- *  overlapping calls: a flush requested while one is already in flight
- *  doesn't start a second overlapping write — it waits on the current one,
- *  then reflushes once, covering whatever changed in between. */
-export async function flushScriptBufferNow(plugin: LoomLoomPlugin, project: ProjectDef): Promise<void> {
+ *  `pruneOrphanedAnnotations`) against the confirmed disk text. A
+ *  flush asked for while one is in flight waits for it, then writes whatever
+ *  changed in between, so awaiting it always means the caller's own edit is
+ *  on disk. Resolves true when it wrote, and so brought the notes in line. */
+export async function flushScriptBufferNow(plugin: LoomLoomPlugin, project: ProjectDef): Promise<boolean> {
 	const state = ensureBuffer(plugin, project);
-	if (state.flushing) {
-		state.flushAgainAfter = true;
-		return state.flushing;
-	}
+	while (state.flushing) await state.flushing.catch(() => undefined);
 	const run = (async () => {
-		if (!state.loaded || state.text === state.lastFlushedText) return;
+		if (!state.loaded || state.text === state.lastFlushedText) return false;
 		const baseline = state.lastFlushedText;
 		const desired = state.text;
+		let saved = null as string | null;
 		const changed = await editScript(plugin, project, (diskRaw) => {
 			if (diskRaw !== baseline) return null;
-			return prepareScriptText(desired);
+			saved = prepareScriptText(desired);
+			// Set before the write lands: its own 'modify' event comes back first, and is
+			// told from a change made elsewhere by this.
+			state.lastFlushedText = saved;
+			return saved;
 		});
-		if (!changed) {
-			// The disk moved out from under `baseline` between this flush's
-			// own turn in `write-queue.ts`'s queue and now — a genuine
-			// external write racing in. That write's own `vault.on('modify')`
-			// event has already reconciled (or is about to), which re-set
-			// `lastFlushedText` and scheduled its own flush — nothing further
-			// to do here.
-			return;
+		if (changed === null) {
+			// The write failed: what's typed still waits for the next one.
+			if (state.lastFlushedText === saved) state.lastFlushedText = baseline;
+			return false;
 		}
-		const scriptFile = findScriptFile(plugin, project);
-		if (!scriptFile) return;
-		const raw = await plugin.app.vault.read(scriptFile);
-		state.lastFlushedText = raw;
+		// The disk moved out from under `baseline` between this flush's own turn in
+		// `write-queue.ts`'s queue and now — a genuine external write racing in. That
+		// write's own `vault.on('modify')` event has already reconciled (or is about
+		// to), which re-set `lastFlushedText` and scheduled its own flush.
+		if (saved === null) return false;
 		if (state.text === desired) {
 			// No newer local edit arrived while this flush was in flight —
 			// fold in whatever `prepareScriptText` itself changed (renumbering,
 			// label sync, marker cleanup) so the buffer matches disk exactly.
-			state.text = raw;
+			state.text = saved;
 		}
 		notify(state);
-		await postFlushHook?.(plugin, project, raw);
+		if (changed) await postFlushHook?.(plugin, project, saved);
+		return changed;
 	})();
 	state.flushing = run;
 	try {
-		await run;
+		return await run;
 	} finally {
 		state.flushing = null;
-		if (state.flushAgainAfter) {
-			state.flushAgainAfter = false;
-			await flushScriptBufferNow(plugin, project);
-		}
 	}
 }

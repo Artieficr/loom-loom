@@ -26,10 +26,12 @@ import {
 	findAnnotationSpans,
 	findEntityLinks,
 	hasTitlePage,
+	lacksIds,
 	liveSceneIds,
 	moveSceneToSection,
 	nextTopSectionLine,
 	parseFountain,
+	printedActTitles,
 	preventOrphans,
 	reattachSceneIds,
 	reattachSectionIds,
@@ -40,6 +42,7 @@ import {
 	sceneAtLine,
 	sceneBodyLineOffset,
 	sceneEndLine,
+	sceneScriptText,
 	reorderTopLevelEntries,
 	stripAnnotationMarkers,
 	stripEntityLinksForDisplay,
@@ -49,10 +52,9 @@ import {
 	splitTitlePage,
 	wrapAnnotationMarkersForDisplay,
 	renameSectionTitle,
+	branchGroups,
 } from '../fountain';
 import {
-	AltTextEntry,
-	ScriptNotesFile,
 	AnnotationIO,
 	CommentEntry,
 	useAnnotationHandlers,
@@ -62,14 +64,13 @@ import {
 } from './script-notes';
 import { pageOfLine as pageOfLineIn, pageRange, pdfPages, renderScreenplayPdf } from '../pdf';
 import { ProjectDef, linkTargetOf } from '../indexer';
-import { setEntityName, setLoomKey } from '../fm';
+import { setEntityName, setLoomKey, writeFmAt } from '../fm';
 import {
 	editScript,
 	findScriptFile,
 	flushScriptBufferNow,
 	mutateScriptBuffer,
 	mutateScriptBufferAndFlush,
-	prepareScriptText,
 	readScriptBuffer,
 	registerPostFlushHook,
 	scheduleFlush,
@@ -82,16 +83,16 @@ import {
 	deleteEntityNote,
 	findOrCreateSublocation,
 	renameEntityRecord,
+	renameManagedFile,
+	syncActNote,
+	syncNotes,
 } from '../project';
-import { managedEntityFileName } from '../naming';
 import { features } from '../project-kind';
 import { deleteBookEntity, editBookAndSync } from './book-view';
 import { renameBookActTitle, renameBookChapterTitle } from '../prose';
 import { LoomFileReactView } from './react-view';
 import {
 	Icon,
-	MatchStat,
-	SearchNav,
 	ViewShell,
 	noProjectMessage,
 	scrollIntoContainer,
@@ -110,8 +111,9 @@ import { IdeaBoard } from './idea-board';
 import { CommentPopover } from './annotation-popover';
 import { Outline, OutlineAct, OutlineBreak, OutlineLine } from './outline';
 import { PanelRow, WriterPanel, WriterPanelKind, WriterPanelToggles } from './writer-panel';
-import { annotationButtonClass, annotationIcon, annotationLabel, isUnresolvedComment } from './annotation-cm6';
-import { useIndexVersion, usePersistedChoice } from './hooks';
+import { FindBox, highlight, printedHits, printedNote, showPrinted } from './find';
+import { ANNOTATION_BUTTON, annotationIcon, annotationLabel, isUnresolvedComment } from './annotation-cm6';
+import { isWriting, useIndexVersion, usePersistedChoice, useWhenBack } from './hooks';
 import type LoomLoomPlugin from '../main';
 
 const SCRIPT_TABS = ['pages', 'outline', 'ideas'] as const;
@@ -151,11 +153,21 @@ export class ScriptView extends LoomFileReactView {
  * an orphan (surfaced in the view) rather than silently destroying whatever was
  * written on it.
  */
-export async function syncScenes(
+export function syncScenes(
 	plugin: LoomLoomPlugin,
 	project: ProjectDef,
 	parsed: ParsedScript,
 	text: string
+): Promise<void> {
+	return syncNotes(plugin, project, (made) => syncScenesNow(plugin, project, parsed, text, made));
+}
+
+async function syncScenesNow(
+	plugin: LoomLoomPlugin,
+	project: ProjectDef,
+	parsed: ParsedScript,
+	text: string,
+	made: Map<string, string>
 ): Promise<void> {
 	const lines = text.split(/\r?\n/);
 	const existing = new Map<string, EntityRecord>();
@@ -201,10 +213,12 @@ export async function syncScenes(
 			map.set(key, { ...pcGroupStub(project.root), path: created.path, name, type });
 		}
 	};
-	const mainLocationNames = [
-		...new Set(parsed.scenes.map((s) => splitLocationSub(s.location).main).filter((n) => n !== '')),
-	];
-	await ensureNamed('character', parsed.characters, characters);
+	// A heading without an id is one still being typed into a scene's text.
+	const scenes = parsed.scenes.filter((s): s is ParsedScene & { loomId: string } => s.loomId !== null);
+	const mainLocationNames = [...new Set(scenes.map((s) => splitLocationSub(s.location).main).filter((n) => n !== ''))];
+	// A speaker whose name is being typed gets a note when the text is left, or every
+	// pause would leave one behind for half a name.
+	if (!isWriting()) await ensureNamed('character', parsed.characters, characters);
 	await ensureNamed('location', mainLocationNames, mainLocations);
 
 	/** Resolves the most specific location a scene's heading names — the
@@ -250,45 +264,14 @@ export async function syncScenes(
 		return best;
 	};
 
+	const printedTitles = printedActTitles(text);
 	const actById = new Map<string, EntityRecord>();
 	for (const [id, section] of sectionsById) {
 		const found = actsById.get(id);
 		if (found) {
 			// Acts order by their position in the script, so moving a section
 			// reorders them without anyone dragging anything.
-			if (found.seq !== section.seq || found.name !== section.title) {
-				const actFile = plugin.app.vault.getFileByPath(found.path);
-				if (actFile) {
-					const renamed = found.name !== section.title;
-					await plugin.app.fileManager.processFrontMatter(
-						actFile,
-						(fm: Record<string, unknown>) => {
-							setLoomKey(fm, FM.seq, section.seq);
-							if (renamed) setEntityName(fm, found.name, section.title);
-						}
-					);
-					// The managed file name embeds the title too — without this the
-					// note's `loomName` and its actual file name silently disagree
-					// the moment the title is edited (from the script OR from the
-					// Act page's own Title field).
-					if (renamed) {
-						const base = managedEntityFileName(project.name, 'act', section.title);
-						const dir = actFile.parent?.path ?? '';
-						let newPath = normalizePath(dir === '' ? `${base}.md` : `${dir}/${base}.md`);
-						for (let i = 2; plugin.app.vault.getAbstractFileByPath(newPath) !== null; i++) {
-							newPath = normalizePath(dir === '' ? `${base} ${i}.md` : `${dir}/${base} ${i}.md`);
-						}
-						if (newPath !== actFile.path) {
-							try {
-								await plugin.app.fileManager.renameFile(actFile, newPath);
-							} catch (e) {
-								console.error('Loom Loom: act rename failed', e);
-							}
-						}
-					}
-				}
-			}
-			actById.set(id, found);
+			actById.set(id, await syncActNote(plugin, project, found, section.title, section.seq));
 			continue;
 		}
 		if (plugin.holdsNoteRecreate(project.root, id)) continue;
@@ -298,9 +281,12 @@ export async function syncScenes(
 			date: '',
 			notes: '',
 		});
+		made.set(created.path, id);
 		await plugin.app.fileManager.processFrontMatter(created, (fm: Record<string, unknown>) => {
 			setLoomKey(fm, FM.actId, id);
 			setLoomKey(fm, FM.seq, section.seq);
+			const printed = printedTitles.get(id) ?? section.title;
+			if (printed !== section.title) setLoomKey(fm, FM.displayTitle, printed);
 		});
 		// The index hasn't caught the new file yet — stand in a record shaped
 		// just enough for `linkTargetOf` and the lookups below.
@@ -312,8 +298,8 @@ export async function syncScenes(
 		});
 	}
 
-	for (const scene of parsed.scenes) {
-		if (scene.loomId === null) continue;
+	for (const [i, scene] of scenes.entries()) {
+		const seq = i + 1;
 		const name = sceneName(scene);
 		const act = actById.get(sectionIdOf(scene));
 		const location = await resolveSceneLocation(scene);
@@ -378,7 +364,7 @@ export async function syncScenes(
 			);
 			// Scene order follows the script, so the graph and lists read in
 			// script order without anyone dragging anything.
-			setLoomKey(fm, FM.seq, scene.index);
+			setLoomKey(fm, FM.seq, seq);
 		};
 
 		const record = existing.get(scene.loomId);
@@ -397,7 +383,7 @@ export async function syncScenes(
 				record.sceneIntExt === scene.intExt &&
 				record.sceneTime === scene.timeOfDay &&
 				record.sceneLocation === (location ? linkTargetOf(location) : '') &&
-				record.seq === scene.index &&
+				record.seq === seq &&
 				sameLinks(record.sceneCast, cast) &&
 				sameLinks(record.sceneFactions, factionsHere) &&
 				sameLinks(record.sceneItems, itemsHere) &&
@@ -409,6 +395,7 @@ export async function syncScenes(
 				apply(fm);
 				if (record.name !== name) setEntityName(fm, record.name, name);
 			});
+			if (record.name !== name) await renameManagedFile(plugin, project, file, 'scene', name);
 			continue;
 		}
 		if (plugin.holdsNoteRecreate(project.root, scene.loomId)) continue;
@@ -418,49 +405,9 @@ export async function syncScenes(
 			date: '',
 			notes: '',
 		});
+		made.set(file.path, scene.loomId);
 		await plugin.app.fileManager.processFrontMatter(file, apply);
 	}
-}
-
-/** A search match is either a plain text hit, a hit inside a comment's body,
- *  or a hit inside one of an alt-text's OPTIONS (not necessarily the
- *  currently active one) — comment/alt matches come from the sidecar, not
- *  the document text, so they need their own kinds rather than a bare
- *  offset. Shared by the main Script view and the Scene/Act pages' own
- *  search (entity-view.tsx), so all three branch on match kind identically. */
-export type ScriptSearchMatch =
-	| { kind: 'text'; offset: number }
-	| { kind: 'comment'; id: string }
-	| { kind: 'altOption'; id: string; optionIndex: number };
-
-/** Every match for `query`: plain hits in `text`, plus comment bodies and
- *  alt-text options from the sidecar — sorted into document order, a
- *  comment/alt-text match by its marker's position in `spans`. */
-export function scriptSearchMatches(
-	text: string,
-	spans: AnnotationSpan[],
-	notes: ScriptNotesFile,
-	query: string
-): ScriptSearchMatch[] {
-	const matches: ScriptSearchMatch[] = [];
-	if (query.trim() === '') return matches;
-	const needle = query.toLowerCase();
-	const hay = text.toLowerCase();
-	for (let at = hay.indexOf(needle); at !== -1; at = hay.indexOf(needle, at + needle.length)) {
-		matches.push({ kind: 'text', offset: at });
-	}
-	for (const [id, entries] of Object.entries(notes.comments)) {
-		if (entries.some((e) => e.text.toLowerCase().includes(needle))) matches.push({ kind: 'comment', id });
-	}
-	for (const [id, entry] of Object.entries(notes.altText)) {
-		entry.options.forEach((opt, optionIndex) => {
-			if (opt.toLowerCase().includes(needle)) matches.push({ kind: 'altOption', id, optionIndex });
-		});
-	}
-	const posOf = (m: ScriptSearchMatch) =>
-		m.kind === 'text' ? m.offset : (spans.find((sp) => sp.id === m.id)?.from ?? Infinity);
-	// The notes are the whole project's: only those on this text count.
-	return matches.filter((m) => posOf(m) < Infinity).sort((a, b) => posOf(a) - posOf(b));
 }
 
 /** A scene's display name: the heading without its INT./EXT. prefix. */
@@ -527,17 +474,9 @@ function Script({ view }: { view: ScriptView }) {
 	const [query, setQuery] = useState('');
 	/** The panel over the pages' left edge: contents, comments, alternatives. */
 	const [panel, setPanel] = useState<WriterPanelKind | null>(null);
-	/** The Title page `<details>` — a plain native element (its open/closed
-	 *  state isn't otherwise tracked in React), so jumping to it means
-	 *  reaching through this ref rather than the line-based `jumpToLine`
-	 *  every other nav target uses; it renders above the Script/Pages/Outline
-	 *  tabs regardless of mode, so opening it is the same act in all three. */
+	/** The Title page's `<details>`. Jumping to it opens this native element;
+	 *  everything else in Contents jumps by line. */
 	const titleDetailsRef = useRef<HTMLDetailsElement | null>(null);
-	const [matchIndex, setMatchIndex] = useState(0);
-	/** A marker id the CURRENT search match points at — highlights an
-	 *  alt-text's icon, or a comment's icon while its popover is being
-	 *  auto-opened. Cleared on a plain text match. */
-	const [highlightedAnnotationId, setHighlightedAnnotationId] = useState<string | null>(null);
 	/** Paths already given their one post-load ensure-ids/sync pass — see the
 	 *  effect below. */
 	const committedFor = useRef<string | null>(null);
@@ -557,21 +496,17 @@ function Script({ view }: { view: ScriptView }) {
 		handleCycleAlt,
 		handleOpenAltMenu,
 	} = useAnnotationHandlers(plugin, project ?? null, scriptAnnotationIO(plugin, project ?? null));
-	/** `openComment.rect` is a one-time snapshot — without this, scrolling
-	 *  the editor/pages content left the popover floating in the same screen
-	 *  spot while the commented text scrolled out from under it. While a
-	 *  comment popover is open, re-measure its icon's rect on every scroll
-	 *  and follow it (closing if the icon can no longer be found, e.g. a
-	 *  mode switch unmounted it). Capture phase on `document` — 'scroll'
-	 *  doesn't bubble, so this is the only way to hear about a scroll on
-	 *  some nested scrollable ancestor without knowing which one. */
+	/** Keeps an open comment's popover beside its icon: `openComment.rect` is measured
+	 *  once, so it's measured again on every scroll, and the popover closes when the
+	 *  icon is gone. Capturing on `document`, since 'scroll' doesn't bubble and any box
+	 *  around it may be the one that scrolls. */
 	useEffect(() => {
 		if (!openComment) return;
 		const id = openComment.id;
 		const track = () => {
 			const container = pagesRef.current;
 			const icon = container?.querySelector(`[data-loom-annotation-id="${id}"]`);
-			if (!(icon instanceof HTMLElement)) {
+			if (!icon?.instanceOf(HTMLElement)) {
 				setOpenComment(null);
 				return;
 			}
@@ -596,13 +531,8 @@ function Script({ view }: { view: ScriptView }) {
 		ownerDoc.addEventListener('scroll', track, true);
 		return () => ownerDoc.removeEventListener('scroll', track, true);
 	}, [openComment?.id]);
-	/** The Script/Pages/Outline tabs row — clicking any of the three scrolls
-	 *  the outer view so this row lands at the top, same as Pages preview
-	 *  already did as a side effect of its own internal `scrollIntoView`
-	 *  (bringing a page element into view drags every scrollable ancestor,
-	 *  the outer shell body included). Script and Outline had no such effect
-	 *  of their own, so this makes it deliberate and uniform across all
-	 *  three — including a re-click on the pane that's already active. */
+	/** The row of tabs. A click on any of them scrolls the page so that this row is at
+	 *  the top, also on the tab that's already open. */
 	const tabsRef = useRef<HTMLDivElement | null>(null);
 
 	// The read side is entirely `useScriptBuffer`'s job now (above) — its own
@@ -629,32 +559,25 @@ function Script({ view }: { view: ScriptView }) {
 		const container = pagesRef.current;
 		if (!container) return;
 		const el = container.querySelector(`[data-page="${page}"]`);
-		if (!(el instanceof HTMLElement)) return; // pages not rendered yet this tick
+		if (!el?.instanceOf(HTMLElement)) return; // pages not rendered yet this tick
 		restoredInitialPage.current = true;
 		if (page === 1) return; // already there, nothing to scroll
 		scrollIntoContainer(container, el, 'auto');
 	}, [mode, page, text]);
 
-	// Pages preview: the page-number readout should track manual scrolling, not
-	// just the explicit jump buttons — otherwise it silently goes stale the
-	// moment the user scrolls with the wheel instead of clicking Next/Prev.
-	useEffect(() => {
-		if (mode !== 'pages') return;
+	/** The page number follows any scrolling, the mouse wheel's included. */
+	const followPages = () => {
 		const el = pagesRef.current;
 		if (!el) return;
-		const onScroll = () => {
-			const top = el.getBoundingClientRect().top;
-			const threshold = top + el.clientHeight / 3;
-			let current = 1;
-			for (const node of el.querySelectorAll<HTMLElement>('[data-page]')) {
-				if (node.getBoundingClientRect().top <= threshold) current = Number(node.dataset.page);
-			}
-			setPage(current);
-		};
-		el.addEventListener('scroll', onScroll, { passive: true });
-		onScroll();
-		return () => el.removeEventListener('scroll', onScroll);
-	}, [mode]);
+		const threshold = el.getBoundingClientRect().top + el.clientHeight / 3;
+		let current = 1;
+		for (const node of el.querySelectorAll<HTMLElement>('[data-page]')) {
+			if (node.getBoundingClientRect().top <= threshold) current = Number(node.dataset.page);
+		}
+		setPage(current);
+	};
+	// The pages are drawn anew, from the top, whenever their tab is opened.
+	useEffect(followPages, [mode]);
 
 	// The outline re-parses on every keystroke — that's cheap and needs no ids.
 	const parsed = useMemo(() => (text === null ? null : parseFountain(text)), [text]);
@@ -665,11 +588,8 @@ function Script({ view }: { view: ScriptView }) {
 	// so this hook always runs, same reasoning as `parsed` just above.
 	const bodyPages = useMemo(() => (parsed === null ? [] : pdfPages(parsed)), [parsed]);
 
-	// Load, then one ensure-ids/sync pass so a script dropped in from elsewhere
-	// gets its ids and Scene notes without anyone touching it. The buffer's
-	// flush already renumbers/labels/cleans (`prepareScriptText`); this adds
-	// `ensureSceneIds` (flushes never assign fresh ids) and `pushActTitles`
-	// (needs `syncScenes` to have run so a new/renamed act's record exists).
+	// Once per open, so a script dropped in from elsewhere gets its ids and Scene
+	// notes without anyone touching it.
 	useEffect(() => {
 		if (!file || !project || text === null) return;
 		if (committedFor.current === file.path) return;
@@ -687,21 +607,13 @@ function Script({ view }: { view: ScriptView }) {
 		// pass, so this is free once the index is already built.
 		void plugin.indexer.rebuildNow().then(async () => {
 			// The view may have moved on to a different file while this awaited.
-			if (committedFor.current !== path) return;
-			const withIds = ensureSceneIds(text);
-			if (withIds.changed) {
-				mutateScriptBuffer(plugin, project, () => withIds.text);
-				await flushScriptBufferNow(plugin, project);
-			} else {
-				// Nothing to write, but still run the sync/prune pass once per
-				// open — self-heals e.g. a Scene note deleted out from under an
-				// already-id'd heading, matching the old `runCommit`'s own
-				// every-open behavior even when the text itself needs no change.
-				await pruneOrphanedAnnotations(plugin, project, withIds.text);
-			}
-			await pushActTitles(plugin, project);
+			if (committedFor.current === path) await settleScript(plugin, project);
 		});
 	}, [file?.path, project?.root, text !== null]);
+	// A script worked on in another app while it's open here.
+	useWhenBack(project !== undefined && parsed !== null && lacksIds(parsed), view.contentEl, () => {
+		if (project) void settleScript(plugin, project);
+	});
 
 	// Above the early returns below: a hook after them crashes React (#310).
 	// Tutorial: the Script is where opening it and its Outline complete.
@@ -846,42 +758,8 @@ function Script({ view }: { view: ScriptView }) {
 	const moveScene = (id: string, act: string, before: string | null) =>
 		write(moveSceneToSection(text, id, act, before));
 
-	// --- Search -------------------------------------------------------------
-	const annotationSpans = findAnnotationSpans(text);
-	const matches = scriptSearchMatches(text, annotationSpans, scriptNotes, query);
-	/** Line index a character offset falls on. */
-	const lineAt = (offset: number) => text.slice(0, offset).split('\n').length - 1;
-
 	/** The 1-based typeset page a line renders on. */
 	const pageOfLine = (line: number) => pageOfLineIn(bodyPages, line, titleFirst ? 1 : 0);
-
-	const gotoMatch = (index: number) => {
-		if (matches.length === 0) return;
-		const next = ((index % matches.length) + matches.length) % matches.length;
-		setMatchIndex(next);
-		const m = matches[next];
-		if (m.kind === 'text') {
-			setOpenComment(null);
-			setHighlightedAnnotationId(null);
-			scrollToPage(pageOfLine(lineAt(m.offset)));
-			return;
-		}
-		const span = annotationSpans.find((s) => s.id === m.id);
-		if (!span) return;
-		if (m.kind === 'altOption') {
-			setOpenComment(null);
-			setHighlightedAnnotationId(m.id);
-		} else {
-			setHighlightedAnnotationId(null);
-		}
-		scrollToPage(pageOfLine(lineAt(span.from)));
-		if (m.kind === 'comment') {
-			window.requestAnimationFrame(() => {
-				const icon = pagesRef.current?.querySelector(`[data-loom-annotation-id="${m.id}"]`);
-				if (icon instanceof HTMLElement) handleOpenComment(m.id, icon.getBoundingClientRect());
-			});
-		}
-	};
 
 	/** Scrolls the preview to a page (the pages all exist; navigation moves). */
 	const scrollToPage = (target: number, behavior: ScrollBehavior = 'smooth') => {
@@ -892,7 +770,7 @@ function Script({ view }: { view: ScriptView }) {
 			// `scrollIntoContainer`, never `Element.scrollIntoView` — the latter
 			// cascades through every scrollable ancestor by default, dragging
 			// the outer view's own scroll along with it on every search/nav jump.
-			if (container && el instanceof HTMLElement) scrollIntoContainer(container, el, behavior);
+			if (container && el?.instanceOf(HTMLElement)) scrollIntoContainer(container, el, behavior);
 		});
 	};
 
@@ -962,7 +840,12 @@ function Script({ view }: { view: ScriptView }) {
 				console.error('Loom Loom: save dialog failed, falling back', err);
 			}
 		}
-		const bytes = await getBytes();
+		const failed = (err: unknown) => {
+			console.error('Loom Loom: export failed', err);
+			new Notice(t('view.script.exportWriteFailed'));
+		};
+		const bytes = await getBytes().catch(failed);
+		if (!bytes) return;
 		try {
 			const url = URL.createObjectURL(new Blob([bytes as BlobPart], { type: mime }));
 			const link = createEl('a');
@@ -977,12 +860,13 @@ function Script({ view }: { view: ScriptView }) {
 			const path = normalizePath(folder === '' ? name : `${folder}/${name}`);
 			try {
 				const existing = plugin.app.vault.getFileByPath(path);
-				if (existing) await plugin.app.vault.modifyBinary(existing, bytes.buffer as ArrayBuffer);
-				else await plugin.app.vault.createBinary(path, bytes.buffer as ArrayBuffer);
+				// `slice`: what's behind the bytes can be longer than they are.
+				const buffer = bytes.slice().buffer;
+				if (existing) await plugin.app.vault.modifyBinary(existing, buffer);
+				else await plugin.app.vault.createBinary(path, buffer);
 				new Notice(t('view.script.exportedToPath', { path }));
 			} catch (err2) {
-				console.error('Loom Loom: export failed', err2);
-				new Notice(t('view.script.exportWriteFailed'));
+				failed(err2);
 			}
 		}
 	};
@@ -1010,10 +894,8 @@ function Script({ view }: { view: ScriptView }) {
 		const known = parsed.scenes
 			.filter((sc): sc is ParsedScene & { loomId: string } => sc.loomId !== null)
 			.map((sc) => ({ id: sc.loomId, heading: sc.heading }));
-		// Top-level sections (acts) need the same recovery: an export → edit
-		// elsewhere → import round trip strips their `[[loom:…]]` markers too, and
-		// without reattaching them every reimport orphaned the old Act notes
-		// (silently losing their display titles).
+		// Acts get their ids back the same way, or each import would leave the old Act
+		// notes behind.
 		const knownSections = parsed.sections
 			.filter((sec): sec is typeof sec & { loomId: string } => sec.level === 1 && sec.loomId !== null)
 			.map((sec) => ({ id: sec.loomId, title: sec.text }));
@@ -1058,15 +940,12 @@ function Script({ view }: { view: ScriptView }) {
 			() =>
 				void (async () => {
 					try {
-						// One buffer mutation + flush replaces the old two-write
-						// sequence (a direct `vault.modify` immediately followed by
-						// `commit`'s own renumber/clean/sync pass) — `ensureSceneIds`
-						// here covers any newly-imported heading `reattachSceneIds`
-						// didn't match against a known scene, `flushScriptBufferNow`'s
-						// own `prepareScriptText` pipeline covers the rest.
+						// Headings `reattachSceneIds` found no known scene for get
+						// new ids; the flush does the rest (`prepareScriptText`).
 						const withIds = ensureSceneIds(result.text);
 						mutateScriptBuffer(plugin, project, () => withIds.text);
 						await flushScriptBufferNow(plugin, project);
+						await adoptActTitles(plugin, project, withIds.text);
 						await pushActTitles(plugin, project);
 						new Notice(tn('view.script.importedNotice', incoming.scenes.length, { name: sourceName }));
 					} catch (err) {
@@ -1085,7 +964,13 @@ function Script({ view }: { view: ScriptView }) {
 		input.addEventListener('change', () => {
 			const picked = input.files?.[0];
 			if (!picked) return;
-			void picked.text().then((raw) => importScript(raw, picked.name));
+			picked.text().then(
+				(raw) => importScript(raw, picked.name),
+				(err) => {
+					console.error('Loom Loom: could not read the script to import', err);
+					new Notice(t('view.script.importFailed'));
+				}
+			);
 		});
 		input.click();
 	};
@@ -1151,6 +1036,8 @@ function Script({ view }: { view: ScriptView }) {
 		<label className="loom-field">
 			<span className="loom-field-label">{label}</span>
 			<input
+				// A title page changed elsewhere (an import, a sync) shows here too.
+				key={parsed.titlePage[field] as string}
 				type="text"
 				placeholder={placeholder}
 				defaultValue={parsed.titlePage[field] as string}
@@ -1181,26 +1068,11 @@ function Script({ view }: { view: ScriptView }) {
 	const unresolvedCommentRowsList = unresolvedCommentRows(text, scriptNotes.comments);
 	const undecidedAltRowsList = undecidedAltRows(text, scriptNotes.altText);
 
-	/** Both browser panels' own "jump to this text" action — closes whichever
-	 *  side panel is open, switches to Pages if Outline is active, and
-	 *  scrolls to the span's page. A comment span also opens its popover
-	 *  (same "wait a frame, then find the rendered icon" lookup `gotoMatch`
-	 *  uses); an alt-text span just highlights its icon — there's no popover
-	 *  for alt-text, only the right-click picker. */
+	/** The panels' rows lead to the pages. */
 	const jumpToAnnotation = (span: AnnotationSpan) => {
 		setPanel(null);
-		setMode('pages');
-		scrollToPage(pageOfLine(lineAt(span.from)));
-		if (span.kind === 'comment') {
-			setHighlightedAnnotationId(null);
-			window.requestAnimationFrame(() => {
-				const icon = pagesRef.current?.querySelector(`[data-loom-annotation-id="${span.id}"]`);
-				if (icon instanceof HTMLElement) handleOpenComment(span.id, icon.getBoundingClientRect());
-			});
-		} else {
-			setOpenComment(null);
-			setHighlightedAnnotationId(span.id);
-		}
+		setOpenComment(null);
+		showPrinted(pagesRef.current, printedNote(pagesRef.current, span.id), handleOpenComment);
 	};
 
 	const sidePanel = (
@@ -1270,22 +1142,18 @@ function Script({ view }: { view: ScriptView }) {
 							<>
 								{/* Pages only: nothing else shows what they lead to. */}
 								<WriterPanelToggles open={panel} onToggle={setPanel} nav />
-								<SearchNav
+								<FindBox
 									placeholder={t('view.script.searchPlaceholder')}
 									query={query}
-									onQuery={(q) => {
-										setQuery(q);
-										setMatchIndex(0);
+									onQuery={setQuery}
+									count={() => printedHits(pagesRef.current, scriptNotes, query).length}
+									onGo={(i, open) => {
+										setOpenComment(null);
+										const pages = pagesRef.current;
+										const hit = i === null ? null : printedHits(pages, scriptNotes, query)[i];
+										showPrinted(pages, hit ?? null, open ? handleOpenComment : undefined);
 									}}
-									onEnter={(e) => {
-										e.preventDefault();
-										gotoMatch(e.shiftKey ? matchIndex - 1 : matchIndex + 1);
-									}}
-									matchCount={matches.length}
-									onPrev={() => gotoMatch(matchIndex - 1)}
-									onNext={() => gotoMatch(matchIndex + 1)}
 								/>
-								<MatchStat query={query} count={matches.length} index={matchIndex} />
 							</>
 						) : null}
 						<div className="loom-shell-spacer" />
@@ -1353,7 +1221,7 @@ function Script({ view }: { view: ScriptView }) {
 						// Every page in one scroller, like a PDF viewer: the page box
 						// navigates by scrolling to a page rather than swapping which
 						// one exists, so reading straight through still works.
-						<div className="loom-screenplay" ref={pagesRef}>
+						<div className="loom-screenplay" ref={pagesRef} onScroll={followPages}>
 							{sidePanel}
 							{titleFirst ? (
 								// Mirrors the PDF's title page: title a third down,
@@ -1382,12 +1250,10 @@ function Script({ view }: { view: ScriptView }) {
 								query={query}
 								rawText={text}
 								comments={scriptNotes.comments}
-								altText={scriptNotes.altText}
 								onOpenComment={handleOpenComment}
 								onCycleAlt={handleCycleAlt}
 								onOpenAltMenu={handleOpenAltMenu}
 								onOpenScene={openThisScene}
-								highlightedAnnotationId={highlightedAnnotationId}
 							/>
 						</div>
 					)}
@@ -1445,31 +1311,12 @@ function Script({ view }: { view: ScriptView }) {
 }
 
 /**
- * Wraps search matches in `<mark>` inside already-rendered HTML.
- *
- * Splits on tags first so a query like "strong" can't match inside `<strong>`
- * and corrupt the markup.
- */
-export function highlight(html: string, query: string): string {
-	const needle = query.trim();
-	if (needle === '') return html;
-	const escaped = needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-	const re = new RegExp(escaped, 'gi');
-	return html
-		.split(/(<[^>]*>)/)
-		.map((part) => (part.startsWith('<') ? part : part.replace(re, (m) => `<mark>${m}</mark>`)))
-		.join('');
-}
-
-/**
- * The Pages-preview page-rendering loop, shared by the main Script view and
- * the Act/Scene pages' Script sections (entity-view.tsx). Owns `data-line` on
- * every element (margin-icon placement and exact-line search scrolling use
- * it) and the comment/alt-text margin icons in the page's unused 1in right
- * margin (`.loom-sp-annotation-icons`) — a sibling of each `<p>`, not a child
- * (that would collide with `dangerouslySetInnerHTML`), both inside one
- * `.loom-sp-line-wrap`, which has no margin/padding so the `<p>` margins
- * still collapse through it.
+ * The printed pages of a script, on the Script and on the Act and Scene pages. Every
+ * element carries its `data-line` (search and jumps look for it), and the comment and
+ * alternative icons stand in the page's empty right margin (`.loom-sp-annotation-
+ * icons`): beside each `<p>`, since its content is set as HTML, both inside a `.loom-
+ * sp-line-wrap` without margin or padding so that the paragraphs' margins still
+ * collapse through it.
  */
 export function PagesPreviewBody({
 	pages,
@@ -1477,12 +1324,10 @@ export function PagesPreviewBody({
 	query,
 	rawText,
 	comments,
-	altText,
 	onOpenComment,
 	onCycleAlt,
 	onOpenAltMenu,
 	onOpenScene,
-	highlightedAnnotationId,
 }: {
 	pages: FountainElement[][];
 	/** Page number to label the FIRST entry of `pages` with (the main Script
@@ -1497,7 +1342,6 @@ export function PagesPreviewBody({
 	 *  not per-element). */
 	rawText: string;
 	comments: Record<string, CommentEntry[]>;
-	altText: Record<string, AltTextEntry>;
 	onOpenComment: (id: string, anchorRect: DOMRect) => void;
 	onCycleAlt: (id: string) => void;
 	onOpenAltMenu: (id: string) => void;
@@ -1509,10 +1353,6 @@ export function PagesPreviewBody({
 	 *  Scene page's own excerpt preview never passes it — a right-click
 	 *  there would only ever resolve back to the scene already being read. */
 	onOpenScene?: (line: number) => void;
-	/** A marker id a search match currently points at — its icon gets a
-	 *  highlight class (an alt-text match's icon, or a comment's icon while
-	 *  its popover is being auto-opened) without touching the document. */
-	highlightedAnnotationId?: string | null;
 }): ReactElement {
 	const spansByLine = new Map<number, AnnotationSpan[]>();
 	for (const s of findAnnotationSpans(rawText)) {
@@ -1521,8 +1361,7 @@ export function PagesPreviewBody({
 		if (list) list.push(s);
 		else spansByLine.set(ln, [s]);
 	}
-	// Comment ids still needing attention — fed to `wrapAnnotationMarkersForDisplay`
-	// so its span-box class matches the live editor's own persistent tint.
+	// Comments still to be resolved, which are tinted like in the Write field.
 	const unresolvedCommentIds = new Set(
 		Object.entries(comments)
 			.filter(([, entries]) => isUnresolvedComment('comment', entries))
@@ -1539,7 +1378,6 @@ export function PagesPreviewBody({
 							const html = highlight(
 								wrapAnnotationMarkersForDisplay(
 									renderInline(preventOrphans(stripEntityLinksForDisplay(elementText(el)))),
-									highlightedAnnotationId ?? null,
 									unresolvedCommentIds
 								),
 								query
@@ -1593,7 +1431,7 @@ export function PagesPreviewBody({
 														key={s.id}
 														data-loom-annotation-id={s.id}
 														data-loom-annotation-kind={s.kind}
-														className={annotationButtonClass(highlightedAnnotationId === s.id)}
+														className={ANNOTATION_BUTTON}
 														aria-label={annotationLabel(s.kind)}
 														onClick={(e) => {
 															if (s.kind === 'comment') onOpenComment(s.id, e.currentTarget.getBoundingClientRect());
@@ -1638,7 +1476,7 @@ export interface NavNode {
 export type NavItem =
 	| { kind: 'scene'; scene: ParsedScene; items: NavItem[] }
 	| { kind: 'section'; node: NavNode }
-	| { kind: 'branchPoint'; id: string; items: NavItem[] };
+	| { kind: 'branchPoint'; name: string; line: number; items: NavItem[] };
 
 /**
  * Builds the script navigation tree — every section LEVEL, not just the
@@ -1675,6 +1513,7 @@ export function buildNavTree(parsed: ParsedScript, startLine = 0, endLine = Infi
 	type SceneItem = Extract<NavItem, { kind: 'scene' }>;
 	const stack: { node: NavNode; level: number }[] = [{ node: root, level: 0 }];
 	let lastScene: SceneItem | null = null;
+	const groups = branchGroups(parsed);
 	const merged = [
 		...parsed.sections
 			.filter((s) => s.line >= startLine && s.line < endLine)
@@ -1702,23 +1541,17 @@ export function buildNavTree(parsed: ParsedScript, startLine = 0, endLine = Infi
 				items: [],
 			};
 			if (m.branchGroup !== null && lastScene) {
-				// Every sibling sharing this decision point's identifier nests
-				// under ONE shared parent (rather than sitting as flush siblings
-				// under the scene), so the nav panel shows the decision point
-				// itself — and how many of them a scene has — not just its
-				// branches. Several groups in a row (a reaction choice, then an
-				// item choice) each get their own parent; find-by-id rather than
-				// "reuse the last one" copes with that even if they aren't
-				// perfectly contiguous.
-				let group = lastScene.items.find(
-					(it): it is Extract<NavItem, { kind: 'branchPoint' }> =>
-						it.kind === 'branchPoint' && it.id === m.branchGroup
+				// All branches of one choice stand under one shared line, so the
+				// choice shows as such, and two of them in a scene as two.
+				const { start = m.line } = groups.find((g) => g.branches.some((b) => b.line === m.line)) ?? {};
+				let point = lastScene.items.find(
+					(it): it is Extract<NavItem, { kind: 'branchPoint' }> => it.kind === 'branchPoint' && it.line === start
 				);
-				if (!group) {
-					group = { kind: 'branchPoint', id: m.branchGroup, items: [] };
-					lastScene.items.push(group);
+				if (!point) {
+					point = { kind: 'branchPoint', name: m.branchGroup, line: start, items: [] };
+					lastScene.items.push(point);
 				}
-				group.items.push({ kind: 'section', node });
+				point.items.push({ kind: 'section', node });
 			} else {
 				top.node.items.push({ kind: 'section', node });
 			}
@@ -1750,10 +1583,10 @@ export function renderNavTreeItem(item: NavItem, depth: number, jump: (line: num
 	if (item.kind === 'section') return renderNavTreeNode(item.node, depth, jump);
 	if (item.kind === 'branchPoint') {
 		return (
-			<div key={`branch-${item.id}`}>
+			<div key={`branch-${item.line}`}>
 				{/* Not clickable: a decision point has no line of its own, it's the
 				    name its branches share (`= branch: <id>`). */}
-				<div className="loom-field-label loom-panel-point">{item.id}</div>
+				<div className="loom-field-label loom-panel-point">{item.name}</div>
 				<div className="loom-panel-nest">
 					{item.items.map((child) => renderNavTreeItem(child, depth + 1, jump))}
 				</div>
@@ -1773,7 +1606,7 @@ export function renderNavTreeItem(item: NavItem, depth: number, jump: (line: num
 }
 
 /** Renders one nav tree level, recursing into nested sections. `depth` 1 is
- *  a top-level act (styled like today); 2+ is a nested `##`/`###`
+ *  a top-level act; 2+ is a nested `##`/`###`
  *  section, indented and lighter-weight so it reads as a sub-level. A
  *  branch-tagged section gets its own modifier class too. */
 export function renderNavTreeNode(node: NavNode, depth: number, jump: (line: number) => void): ReactElement {
@@ -1793,19 +1626,6 @@ export function renderNavTreeNode(node: NavNode, depth: number, jump: (line: num
 	);
 }
 
-/** The lines of the script belonging to one scene, by its loom id. Trailing
- *  whitespace is kept: blank lines the user left at the end of a scene
- *  (including the one `insertBranch` writes after a `= gather`) are real
- *  landing lines for the Scene page, and `sceneEndLine` already finds the
- *  structural boundary however many blank lines separate scenes. */
-export function sceneScriptText(script: string | null, sceneId: string): string | null {
-	if (script === null || sceneId === '') return null;
-	const parsed = parseFountain(script);
-	const scene = parsed.scenes.find((sc) => sc.loomId === sceneId);
-	if (!scene) return null;
-	return script.split(/\r?\n/).slice(scene.line, sceneEndLine(parsed, scene)).join('\n');
-}
-
 /** The lines of the script belonging to one act (its `#` section line
  *  through every scene under it), by the section's loom id — the Act
  *  page's own Script section excerpt, mirroring `sceneScriptText`. */
@@ -1822,6 +1642,18 @@ export function actScriptText(script: string | null, actId: string): string | nu
 		.replace(/\s+$/, '');
 }
 
+/** Brings the Act notes' display titles in line with what an imported script prints. */
+async function adoptActTitles(plugin: LoomLoomPlugin, project: ProjectDef, text: string): Promise<void> {
+	const titles = printedActTitles(text);
+	for (const act of plugin.indexer.getAll('act', project.root)) {
+		const printed = titles.get(act.actId);
+		const displayTitle = printed === act.name ? '' : printed;
+		if (displayTitle === undefined || displayTitle === act.displayTitle) continue;
+		plugin.indexer.patchRecord(act.path, { displayTitle });
+		await writeFmAt(plugin.app, act.path, (fm) => setLoomKey(fm, FM.displayTitle, displayTitle));
+	}
+}
+
 /**
  * Re-writes the script's centered act-title lines from the Act notes.
  *
@@ -1830,8 +1662,7 @@ export function actScriptText(script: string | null, actId: string): string | nu
  * disagree until the script was next touched.
  */
 export async function pushActTitles(plugin: LoomLoomPlugin, project: ProjectDef): Promise<void> {
-	const scriptFile = findScriptFile(plugin, project);
-	if (!scriptFile) return;
+	if (!findScriptFile(plugin, project)) return;
 	const titles = new Map<string, string>();
 	for (const act of plugin.indexer.getAll('act', project.root)) {
 		if (act.actId !== '') {
@@ -1839,61 +1670,37 @@ export async function pushActTitles(plugin: LoomLoomPlugin, project: ProjectDef)
 		}
 	}
 	if (titles.size === 0) return;
-	try {
-		const raw = await plugin.app.vault.read(scriptFile);
-		const next = applyDisplayTitles(raw, titles);
-		if (next !== raw) await plugin.app.vault.modify(scriptFile, next);
-	} catch (e) {
-		console.error('Loom Loom: could not write act titles into the script', e);
-	}
+	await mutateScriptBufferAndFlush(plugin, project, (raw) => applyDisplayTitles(raw, titles));
 }
 
 /**
- * Re-syncs Scene/Act notes from `raw` (`syncScenes`) and prunes the
- * comment/alt-text sidecar of any marker id no longer live in it — the
- * post-write half of `editScriptAndSync`, pulled out for the same reuse
- * reason as `prepareScriptText` above.
+ * What follows every write of the script: brings the Scene and Act notes in line with
+ * `raw` and drops the comments and alternatives whose marks are gone from it.
  */
 export async function pruneOrphanedAnnotations(plugin: LoomLoomPlugin, project: ProjectDef, raw: string): Promise<void> {
 	await syncScenes(plugin, project, parseFountain(raw), raw);
 	pruneScriptNotes(plugin.app, project, raw);
 }
 
-// Registered once at module load so `script-buffer.ts` can run this same
-// sync/prune pass after a flush without importing this module back (which
-// would cycle — this file already imports `editScript`/`findScriptFile`/
-// `prepareScriptText` FROM script-buffer.ts, above).
+// script-buffer.ts runs this after a flush. It can't import it: this file imports
+// script-buffer.ts.
 registerPostFlushHook(pruneOrphanedAnnotations);
 
 /**
- * Like `editScript`, but also re-syncs Scene/Act notes from the result.
- *
- * `editScript` alone only rewrites the .fountain file — the notes' derived
- * fields (act link, location, cast, script order, …) are otherwise
- * re-synced only when the Script view itself is open and commits. Structural
- * edits made from elsewhere (the Act/Scene pages' own move/reorder/
- * delete/heading actions) need that sync to happen immediately, or the note
- * silently disagrees with the script until the Script view is next opened —
- * which is what made "move to another act" look broken from the Scene
- * page: the script moved, but the note's own act link never updated.
+ * Gives headings that have none their id, which makes them scenes and acts of their own,
+ * writes the script and brings the notes in line with it: when the Script opens, when a
+ * scene's text is left, and when another app added something. Never while a text is being
+ * typed in, where a heading may be half there (`pageEndLine`, fountain.ts).
  */
-export async function editScriptAndSync(
-	plugin: LoomLoomPlugin,
-	project: ProjectDef,
-	apply: (text: string) => string | null
-): Promise<boolean> {
-	const changed = await editScript(plugin, project, (raw) => {
-		const applied = apply(raw);
-		return applied === null ? null : prepareScriptText(applied);
-	});
-	if (changed) {
-		const scriptFile = findScriptFile(plugin, project);
-		if (scriptFile) {
-			const raw = await plugin.app.vault.read(scriptFile);
-			await pruneOrphanedAnnotations(plugin, project, raw);
-		}
+export async function settleScript(plugin: LoomLoomPlugin, project: ProjectDef): Promise<void> {
+	mutateScriptBuffer(plugin, project, (raw) => ensureSceneIds(raw).text);
+	if (!(await flushScriptBufferNow(plugin, project))) {
+		// With nothing to write the notes may still be behind: a speaker's name typed a
+		// while ago waits for its note, and a heading may have lost its own.
+		const text = readScriptBuffer(project);
+		if (text !== null) await pruneOrphanedAnnotations(plugin, project, text);
 	}
-	return changed;
+	await pushActTitles(plugin, project);
 }
 
 /** Replaces an alt-text span's wrapped content, wherever in the script it
@@ -1981,8 +1788,8 @@ export async function deleteEntity(plugin: LoomLoomPlugin, project: ProjectDef, 
 }
 
 /** Renames a note. An act's or a chapter's name is its heading in the script or
- *  the book: it's written there, and the sync renames the note after it. False
- *  when nothing was renamed. */
+ *  the book: it's written there, and the sync renames the note after it. One whose
+ *  heading is gone has only the note's own name. False when nothing was renamed. */
 export async function renameEntity(
 	plugin: LoomLoomPlugin,
 	project: ProjectDef,
@@ -1991,22 +1798,20 @@ export async function renameEntity(
 ): Promise<boolean> {
 	const name = rawName.trim();
 	if (name === '' || name === record.name) return false;
-	switch (entityBacking(project, record)) {
-		case 'script':
-			// A scene is named by the parts of its heading, on its own page.
-			if (record.type !== 'act') return false;
-			await mutateScriptBufferAndFlush(plugin, project, (raw) => renameSectionTitle(raw, record.actId, name));
-			return true;
-		case 'book':
-			await editBookAndSync(plugin, project, (raw) =>
-				record.type === 'act'
-					? renameBookActTitle(raw, record.actId, name)
-					: renameBookChapterTitle(raw, record.chapterId, name)
-			);
-			return true;
-		default:
-			return renameEntityRecord(plugin, project, record, name);
+	const backing = entityBacking(project, record);
+	// A scene is named by the parts of its heading, on its own page.
+	if (backing === 'script' && record.type !== 'act') return false;
+	let written: boolean | null = false;
+	if (backing === 'script') {
+		written = await mutateScriptBufferAndFlush(plugin, project, (raw) => renameSectionTitle(raw, record.actId, name));
+	} else if (backing === 'book') {
+		written = await editBookAndSync(plugin, project, (raw) =>
+			record.type === 'act'
+				? renameBookActTitle(raw, record.actId, name)
+				: renameBookChapterTitle(raw, record.chapterId, name)
+		);
 	}
+	return written === false ? renameEntityRecord(plugin, project, record, name) : written === true;
 }
 
 /** Which file backs a Scene/Act/Chapter note in this project, if any. Gated
@@ -2035,7 +1840,8 @@ export function entityBacking(project: ProjectDef, record: EntityRecord): 'scrip
  * have to go together. Deleting an Act cascades onto every Scene note
  * that pointed at it (`sceneAct`): the act's script block held their
  * headings too, so once it's gone those notes have nothing left to reflect
- * and are trashed rather than left as permanent orphans.
+ * and are trashed rather than left as permanent orphans. Nothing goes when
+ * the script can't be written.
  */
 export async function deleteScriptEntity(
 	plugin: LoomLoomPlugin,
@@ -2053,11 +1859,11 @@ export async function deleteScriptEntity(
 		// has no way to opt out of its own always-runs `pruneOrphanedAnnotations`
 		// post-flush pass, so keeping this on the low-level primitive is what
 		// preserves that choice rather than silently reversing it.
-		await editScript(plugin, project, (raw) => removeScene(raw, sceneId));
+		if ((await editScript(plugin, project, (raw) => removeScene(raw, sceneId))) === null) return;
 	} else if (record.type === 'act' && record.actId !== '') {
 		const actId = record.actId;
 		const scenes = plugin.indexer.membersOfAct(record, 'scene');
-		await editScript(plugin, project, (raw) => removeAct(raw, actId));
+		if ((await editScript(plugin, project, (raw) => removeAct(raw, actId))) === null) return;
 		for (const sc of scenes) await deleteEntityNote(plugin, sc);
 	}
 	await deleteEntityNote(plugin, record);

@@ -155,9 +155,11 @@ export function IdeaBoard({
 	 *  takes the card's place. */
 	const turnInto = (card: IdeaCard, col: BoardColumn) => {
 		const above = col.items.slice(0, col.items.indexOf(card.id)).filter((id) => beats.has(id));
+		const act = acts.find((a) => a.id === col.act);
 		new CreateEntityModal(plugin, beatType, project, {
-			defaultAct: acts.find((a) => a.id === col.act)?.note,
-			insertIndex: above.length,
+			defaultAct: act?.note,
+			// From Unsorted it goes where any new one does.
+			insertBefore: act?.beats[above.length]?.id,
 			notes: card.text,
 			onCreated: (_file, id = '') => {
 				const now = latestActs.current.find((a) => a.id === col.act)?.beats.map((b) => b.id) ?? [];

@@ -15,8 +15,8 @@ import { ActivateResult, DeactivateResult, LicenseProvider, ValidateResult } fro
  * **API versioning**: every request pins `Polar-Version: 2026-10`. Polar keeps
  * three versions live (Current, Deprecated, Next) and rotates quarterly
  * (Jan/Apr/Jul/Oct); without the header a request gets whatever is Current
- * at that moment. A retired version answers every request with 404, which
- * `validate` reads as a definite rejection and revokes the license, so
+ * at that moment. A retired version answers every request with 404, so
+ * nobody can activate and every license runs out its grace period:
  * `POLAR_API_VERSION` must move to a newer, tested version before the pinned
  * one retires. 2026-10 stays supported through the 2027-01 release.
  *
@@ -63,7 +63,16 @@ export class PolarLicenseProvider implements LicenseProvider {
 			organization_id: this.organizationId,
 			activation_id: activationId,
 		});
-		return res.ok ? { ok: true } : { ok: false, reason: res.reason };
+		if (res.ok) {
+			// A refunded or disabled key can still be found; its status says so.
+			const status = res.body.status;
+			return status === undefined || status === 'granted' ? { ok: true } : { ok: false };
+		}
+		// Only Polar's own "no such key or activation" is a definite no. A server
+		// error, a rate limit or a proxy's 404 says nothing about the license, so
+		// it counts as not having reached the server.
+		if (res.status === 404 && res.error === 'ResourceNotFound') return { ok: false, reason: res.reason };
+		throw new Error(res.reason);
 	}
 
 	async deactivate(key: string, activationId: string, deviceId: string): Promise<DeactivateResult> {
@@ -82,7 +91,7 @@ export class PolarLicenseProvider implements LicenseProvider {
 	private async post(
 		endpoint: 'activate' | 'validate' | 'deactivate',
 		body: Record<string, unknown>
-	): Promise<{ ok: true; body: Record<string, unknown> } | { ok: false; reason: string; status: number }> {
+	): Promise<{ ok: true; body: Record<string, unknown> } | { ok: false; reason: string; status: number; error: unknown }> {
 		try {
 			const response = await requestUrl({
 				url: `${BASE_URL}/${endpoint}`,
@@ -109,14 +118,14 @@ export class PolarLicenseProvider implements LicenseProvider {
 			if (response.status >= 200 && response.status < 300) {
 				return { ok: true, body: parsed ?? {} };
 			}
-			// TODO: confirm Polar's actual error-body shape once live — guessing
-			// at a `detail`/`message` field, falling back to the raw status.
-			const errBody = parsed as { detail?: unknown; message?: unknown } | null;
+			// The reason is only shown to the user, so an unknown shape falls back to
+			// the status.
+			const errBody = parsed as { detail?: unknown; message?: unknown; error?: unknown } | null;
 			const reason =
 				(typeof errBody?.detail === 'string' && errBody.detail) ||
 				(typeof errBody?.message === 'string' && errBody.message) ||
 				t('settings.license.requestFailed', { status: response.status });
-			return { ok: false, reason, status: response.status };
+			return { ok: false, reason, status: response.status, error: errBody?.error };
 		} catch (e) {
 			// requestUrl threw — couldn't reach the server at all (offline/DNS/
 			// timeout). Rethrow so LicenseManager treats this as "unreachable",

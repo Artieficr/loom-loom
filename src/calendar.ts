@@ -1,9 +1,11 @@
+import type { App } from 'obsidian';
 import { LoomDate, PC_GROUP_NAME } from './types';
 import { DEFAULT_PROJECT_KIND, DEFAULT_WRITER_MODE, ProjectKind, WriterMode, isProjectKind, isWriterMode } from './project-kind';
 import { TUTORIAL_STEPS, TutorialState } from './tutorial';
 import { SCRIPT_LANGUAGES, ScriptLanguage } from './fountain';
 import { EMPTY_CALENDAR, StoryCalendar } from './story-date';
 import { activeLocale } from './i18n';
+import { editVaultFile } from './write-queue';
 
 /**
  * A project's config (stored in its .loom file) and its real-world dates: the
@@ -114,6 +116,29 @@ export function serializeProjectConfig(config: ProjectConfig): string {
 	return JSON.stringify({ version: 1, ...config }, null, '\t');
 }
 
+/** Writes what `change` returns (null = nothing) into a project's .loom file.
+ *  Everything else in it stays, keys this version doesn't know included, and a
+ *  file that can't be read is left alone. */
+export function editProjectConfig(
+	app: App,
+	project: { loomPath: string },
+	change: (config: ProjectConfig) => Partial<ProjectConfig> | null,
+	failed?: string
+): Promise<boolean | null> {
+	return editVaultFile(
+		app,
+		project.loomPath,
+		(text) => {
+			const data: unknown = JSON.parse(text.trim() || '{}');
+			if (typeof data !== 'object' || data === null || Array.isArray(data)) throw new Error('not a project file');
+			const patch = change(parseProjectConfig(text));
+			return patch && JSON.stringify({ ...data, ...patch }, null, '\t');
+		},
+		'project file',
+		failed
+	);
+}
+
 // --- Parsing ---------------------------------------------------------------
 
 const DATE_RE = /^(\d{1,4})-(\d{1,2})-(\d{1,2})(?!\d)/;
@@ -196,10 +221,4 @@ export function formatLoomDate(date: LoomDate, config: ProjectConfig): string {
 		case 'DD.MM':
 			return `${pad2(date.day)}.${pad2(date.month)}`;
 	}
-}
-
-/** A session date in the compact form ("Jun 2nd, 2026") whatever the project's
- *  display format, for tight spots like session pickers. */
-export function formatLoomDateShort(date: LoomDate): string {
-	return written(date, 'short', true);
 }

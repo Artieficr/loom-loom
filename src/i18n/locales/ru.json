@@ -59,7 +59,6 @@
 			"pickSession": "Выберите сессию…",
 			"reward": "Награда",
 			"date": "Дата",
-			"anchorDescRequired": "{anchor}, к которой относится этот элемент («{type}»).",
 			"anchorDescOptional": "Когда это произошло; оставьте пустым для лорного события без привязки к сессии.",
 			"pickAnchor": "Выберите: {anchor}…",
 			"involvedEntities": "Задействованные сущности",

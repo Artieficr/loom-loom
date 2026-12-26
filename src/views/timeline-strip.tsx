@@ -11,9 +11,10 @@ import {
 } from 'react';
 import { createPortal } from 'react-dom';
 import { ENTITY_META, EntityRecord, EntityType, FM, TimelineDef, entityLabel, newEntityTitle, bySeq } from '../types';
-import { moveSceneToSection, reorderScenesInSection } from '../fountain';
+import { firstInText, moveSceneToSection, reorderScenesInSection } from '../fountain';
 import { moveBookChapterToAct, reorderBookChaptersInAct } from '../prose';
-import { editScriptAndSync, entityBacking } from './script-view';
+import { mutateScriptBufferAndFlush } from './script-buffer';
+import { entityBacking } from './script-view';
 import { editBookAndSync } from './book-view';
 import { projectRoleType, roleOf } from '../project-kind';
 import { WorldColumn, WorldDate, buildColumns, buildWorld, sameDateOrder, storyCalendar } from '../columns';
@@ -343,15 +344,8 @@ export const TimelineStrip = memo(function TimelineStrip({
 			.map((c) => c.record);
 	};
 
-	/** Frontmatter write with the strip's own failure Notice. */
-	const writeFm = (path: string, key: string, mutate: (fm: Record<string, unknown>) => void) => {
-		writeFmAt(plugin.app, path, mutate).catch((e) => {
-			console.error(`Loom Loom: failed to update ${key}`, e);
-			new Notice(t('timeline.saveChangeFailed'));
-		});
-	};
 	const editList = (path: string, key: string, apply: (arr: unknown[]) => unknown[] | void) =>
-		writeFm(path, key, (fm) => editLoomList(fm, key, apply));
+		void writeFmAt(plugin.app, path, (fm) => editLoomList(fm, key, apply));
 
 	/**
 	 * Rewrites every frontmatter binding between the event and its current
@@ -440,14 +434,14 @@ export const TimelineStrip = memo(function TimelineStrip({
 	 * `insertIndex` is its slot among the act's other beats.
 	 */
 	const moveInText = (beat: EntityRecord, act: EntityRecord, insertIndex: number) => {
-		const before = listByKey(act.path).filter((r) => r.path !== beat.path)[insertIndex];
+		const after = listByKey(act.path).filter((r) => r.path !== beat.path).slice(insertIndex);
 		if (entityBacking(project, beat) === 'script') {
-			void editScriptAndSync(plugin, project, (raw) =>
-				moveSceneToSection(raw, beat.sceneId, act.actId, before?.sceneId)
+			void mutateScriptBufferAndFlush(plugin, project, (raw) =>
+				moveSceneToSection(raw, beat.sceneId, act.actId, firstInText(raw, after.map((r) => r.sceneId)))
 			);
 		} else {
 			void editBookAndSync(plugin, project, (raw) =>
-				moveBookChapterToAct(raw, beat.chapterId, act.actId, before?.chapterId)
+				moveBookChapterToAct(raw, beat.chapterId, act.actId, firstInText(raw, after.map((r) => r.chapterId)))
 			);
 		}
 	};
@@ -585,7 +579,7 @@ export const TimelineStrip = memo(function TimelineStrip({
 		dealOrder(plugin, next);
 		// A scene's or chapter's place is its place in the text.
 		if (backing === 'script') {
-			void editScriptAndSync(plugin, project, (raw) =>
+			void mutateScriptBufferAndFlush(plugin, project, (raw) =>
 				reorderScenesInSection(raw, act?.actId ?? '', next.map((r) => r.sceneId))
 			);
 		} else if (backing === 'book') {
@@ -716,9 +710,11 @@ export const TimelineStrip = memo(function TimelineStrip({
 			overKey = at < 0 ? null : `${GAP}${press.x < left + width / 2 ? at : at + 1}`;
 		}
 		const overSnap = overKey !== null ? press.snapshot.get(overKey) : undefined;
-		// Which slot the cursor sits over, snapped to the grid and clamped to the
-		// list's ends; the ghost lands exactly on that slot. Where the order isn't
-		// free, the slot is where the note sorts.
+		// Which slot it would land in, clamped to the list's ends; the ghost lies
+		// exactly on that slot. In its own list that's the slot nearest to the held
+		// bubble, whichever part of it the cursor has; in another, the one the
+		// cursor is at. Where the order isn't free, it's where the note sorts.
+		const y = overKey === press.originKey ? press.startTop + press.y - press.startY : press.y;
 		const record = indexer.get(press.path);
 		const order = sameDateOrder(project);
 		const insertIndex =
@@ -728,7 +724,7 @@ export const TimelineStrip = memo(function TimelineStrip({
 					? listByKey(overKey).filter((r) => r.path !== press.path && order(r, record) < 0).length
 					: Math.max(
 							0,
-							Math.min(overSnap.otherCount, Math.floor((press.y - overSnap.areaTop) / overSnap.slot + 0.5))
+							Math.min(overSnap.otherCount, Math.floor((y - overSnap.areaTop) / overSnap.slot + 0.5))
 						);
 		const ghost = overSnap
 			? { x: overSnap.left, y: overSnap.areaTop + insertIndex * overSnap.slot, width: press.ghostWidth }
@@ -1212,10 +1208,8 @@ export const TimelineStrip = memo(function TimelineStrip({
 					)
 				: null}
 			{drag !== null && drag.ghost !== null && pressRef.current !== null
-				? // Landing preview: a translucent copy of the dragged bubble at the
-					// exact slot it would occupy on drop (replaces the old drop-zone
-					// dashed outline). Portalled to the body so it's never clipped by
-					// the scroll container.
+				? // The held bubble's exact place if it's dropped now. Portalled to
+					// the body so the scrolling box never clips it.
 					createPortal(
 						<div
 							className="loom-chip loom-bubble loom-bubble-ghost"

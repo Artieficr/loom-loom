@@ -11,21 +11,13 @@
 import { Platform } from 'obsidian';
 import { LocaleKey, t } from './i18n';
 
-/** The Ctrl/Cmd+click-to-open hint on script/prose CM6 link decorations
- *  (`fountain-field.tsx` scene/act/character/entity links, `markdown-field.tsx`
- *  Book heading links), naming the modifier on the user's own keyboard
- *  (`Platform.isMacOS`). Lives here, not common.tsx, to avoid an import cycle
- *  through the two fields. It's set as `aria-label` on a `Decoration.mark`:
- *  Obsidian's tooltips come from one delegated `[aria-label]` listener on
- *  `document.body` (what `setTooltip` sets up too), so the attribute alone
- *  gets the styled tooltip — unlike a native `title`. */
-const CLICK_TO_OPEN_TOOLTIP = t('common.clickToOpen', { key: Platform.isMacOS ? 'Cmd' : 'Ctrl' });
-
-/** Spread at every call site: `aria-label` plus `data-tooltip-delay`, which
- *  Obsidian's tooltip handler reads with `parseInt` (hence a string). Its
- *  default delay is 1000ms; this hint sits on every link in a script, so
- *  500ms reads snappier without flickering on a pass-through. */
-export const CLICK_TO_OPEN_ATTRS = { 'aria-label': CLICK_TO_OPEN_TOOLTIP, 'data-tooltip-delay': '500' };
+/** The "Ctrl/Cmd+click to open" hint on a link in the script's editor. As `aria-label` on
+ *  a `Decoration.mark` it gets Obsidian's own tooltip, which comes from one listener on
+ *  `document.body`; `data-tooltip-delay` is how long that waits (1000 ms by itself). */
+export const clickToOpenAttrs = (): Record<string, string> => ({
+	'aria-label': t('common.clickToOpen', { key: Platform.isMacOS ? 'Cmd' : 'Ctrl' }),
+	'data-tooltip-delay': '500',
+});
 
 export const ENTITY_TYPES = [
 	'character',
@@ -503,6 +495,9 @@ export interface EntityRecord {
 	 *  (empty until then). Previews and list search use it. */
 	notes: string;
 	relationships: RelationshipDecl[];
+	/** What the note links to, in its text and in its properties, except for keys
+	 *  that never connect (`HIDDEN_LINK_KEYS`). */
+	links: string[];
 	/** Session-scoped notes; each picked session becomes a connection. */
 	sessionNotes: SessionNoteDecl[];
 	/** Session only: the real-world day it was played. */
@@ -660,6 +655,7 @@ export function pcGroupStub(projectRoot: string, name = PC_GROUP_NAME): EntityRe
 		loomTags: [],
 		notes: '',
 		relationships: [],
+		links: [],
 		sessionNotes: [],
 		date: null,
 		storyDate: '',

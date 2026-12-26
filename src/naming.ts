@@ -13,6 +13,12 @@ export function sanitizeFileName(name: string): string {
 	return name.replace(/[\\/:*?"<>|#^[\]]/g, ' ').replace(/\s+/g, ' ').trim();
 }
 
+/** What a project, its folder and its .loom file are called. A folder can't start with a
+ *  dot (Obsidian doesn't show those) or end with one (Windows drops it). */
+export function projectFileName(name: string): string {
+	return sanitizeFileName(name).replace(/^[. ]+|[. ]+$/g, '');
+}
+
 export function managedSessionFileName(projectName: string, dateRaw: string): string {
 	return sanitizeFileName(`${projectName} Session ${dateRaw}`.trim()) || `Session ${dateRaw}`;
 }

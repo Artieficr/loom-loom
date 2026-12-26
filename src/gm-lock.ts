@@ -2,6 +2,7 @@ import { App, TFile } from 'obsidian';
 import { setLoomKey } from './fm';
 import { decisionPointEventsOf } from './gm-decision-point';
 import { LoomIndexer } from './indexer';
+import { features } from './project-kind';
 import { EntityRecord, EventKind, FM, SpecialCondition, SpecialConditionGroup } from './types';
 
 /**
@@ -187,4 +188,16 @@ export async function recomputeEventLocks(app: App, indexer: LoomIndexer, projec
 			console.error('Loom Loom: failed to update an event lock state', e);
 		}
 	}
+}
+
+/** `recomputeEventLocks` for a GM project, once an edit to the note at `path` is
+ *  in the index. Whatever changes what a lock depends on calls it: an event's
+ *  status, conditions and Decision Point, who is alive or in the party, what
+ *  they carry. */
+export async function recheckLocks(app: App, indexer: LoomIndexer, path: string): Promise<void> {
+	const project = indexer.projectForPath(path);
+	if (!project || !features(project.config).eventPlanning) return;
+	const file = app.vault.getFileByPath(path);
+	if (file) await waitForMetadataSync(app, file);
+	await recomputeEventLocks(app, indexer, project.root);
 }

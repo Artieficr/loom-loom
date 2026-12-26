@@ -16,7 +16,7 @@ import {
 import { ConfirmModal, SetupProjectModal, TextInputModal, moment, scriptLanguageName, setScriptLanguage, trash } from '../project';
 import { CalendarModal } from './story-date-field';
 import { SCRIPT_LANGUAGES } from '../fountain';
-import { sanitizeFileName } from '../naming';
+import { projectFileName } from '../naming';
 import { SnapshotsModal } from '../snapshots';
 import { TutorialPickModal } from '../tutorial-project';
 import type { ProjectDef } from '../indexer';
@@ -86,7 +86,7 @@ export function projectMenu(plugin: LoomLoomPlugin, project: ProjectDef): Menu {
 			desc: t('view.projects.renameDetail'),
 			initial: project.name,
 			cta: t('view.list.rename'),
-			onSubmit: (name) => void plugin.renameProject(project, sanitizeFileName(name)),
+			onSubmit: (name) => void plugin.renameProject(project, projectFileName(name)),
 		}).open()
 	);
 	row(t('calendar.menu'), 'calendar', () => new CalendarModal(plugin, project).open());
@@ -123,7 +123,11 @@ function confirmDelete(plugin: LoomLoomPlugin, project: ProjectDef): void {
 		t('view.projects.deleteDetail', { name: project.name }),
 		async () => {
 			const folder = plugin.app.vault.getAbstractFileByPath(project.root);
-			if (!(folder instanceof TFolder)) return;
+			// A project straight in the vault has no folder of its own to delete.
+			if (!(folder instanceof TFolder)) {
+				new Notice(t('view.projects.deleteFailed'));
+				return;
+			}
 			plugin.deletePromptPause++;
 			try {
 				await trash(plugin.app, folder);

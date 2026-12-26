@@ -116,23 +116,27 @@ export function findStrayAnnotationMarkers(text: string): { from: number; to: nu
 }
 
 /** One pass over every marker token: each close pairs with the latest open
- *  of the same kind+id. An open superseded by a second open of the same id
- *  (shouldn't happen — ids are fresh per creation), a close with no open, and
- *  an open never closed are strays. */
+ *  of the same kind+id. An open followed by a second open of the same id, a
+ *  close with no open, an open never closed and everything after an id's first
+ *  pair (a passage copied outside Loom) are strays. */
 function pairAnnotationMarkers(text: string): { spans: AnnotationSpan[]; strays: { from: number; to: number }[] } {
 	type Token = { kind: 'comment' | 'alt'; id: string; from: number; to: number };
 	const open = new Map<string, Token>();
+	const paired = new Set<string>();
 	const spans: AnnotationSpan[] = [];
 	const strays: { from: number; to: number }[] = [];
 	for (const m of text.matchAll(ANNOTATION_MARKER_RE)) {
 		const tok: Token = { kind: m[2] as 'comment' | 'alt', id: m[3], from: m.index ?? 0, to: (m.index ?? 0) + m[0].length };
 		const key = `${tok.kind}:${tok.id}`;
 		const opener = open.get(key);
-		if (m[1] !== '/') {
+		if (paired.has(key)) {
+			strays.push({ from: tok.from, to: tok.to });
+		} else if (m[1] !== '/') {
 			if (opener) strays.push({ from: opener.from, to: opener.to });
 			open.set(key, tok);
 		} else if (opener) {
 			open.delete(key);
+			paired.add(key);
 			spans.push({ kind: tok.kind, id: tok.id, from: opener.from, to: tok.to, contentFrom: opener.to, contentTo: tok.from });
 		} else {
 			strays.push({ from: tok.from, to: tok.to });
@@ -171,8 +175,7 @@ export function cleanAnnotationMarkers(text: string): { text: string; changed: b
 /** Marker ids currently backed by a COMPLETE pair — the annotation
  *  equivalent of `liveSceneIds`/`liveActIds` further down, feeding the
  *  sidecar-pruning GC pass in script-view.tsx's `pruneOrphanedAnnotations`
- *  (run after every successful `script-buffer.ts` flush, and directly by
- *  `editScriptAndSync`). */
+ *  (run after every successful `script-buffer.ts` flush). */
 export function liveAnnotationIds(text: string): Set<string> {
 	return new Set(findAnnotationSpans(text).map((s) => s.id));
 }
@@ -344,6 +347,16 @@ export function stripAnnotationMarkers(text: string): string {
 	return text.replace(ANNOTATION_MARKER_RE, '');
 }
 
+/**
+ * Takes Loom's hidden marks out of a text: heading ids, comments and other wordings.
+ * `goes` can keep some of them, by id; an id of a heading comes with the kind `null`.
+ */
+export function stripMarks(text: string, goes: (id: string, kind: string | null) => boolean = () => true): string {
+	return text
+		.replace(ANNOTATION_MARKER_RE, (mark, _close: string, kind: string, id: string) => (goes(id, kind) ? '' : mark))
+		.replace(LOOM_ID_RE_G, (mark) => (goes(readLoomId(mark) ?? '', null) ? '' : mark));
+}
+
 /** Matches a BALANCED marker pair — the backreference (`\1`/`\2`) ties a
  *  close to the open of the SAME kind+id, so nested spans of different ids
  *  each self-pair correctly regardless of what sits between them. */
@@ -366,7 +379,6 @@ const ANNOTATION_PAIR_RE = /\[\[loom-(comment|alt):([A-Za-z0-9]+)\]\]([\s\S]*?)\
  */
 export function wrapAnnotationMarkersForDisplay(
 	text: string,
-	highlightedId: string | null,
 	/** Comment marker ids that still need attention (no replies yet, or at
 	 *  least one unresolved) — mirrors the live CM6 editor's own persistent
 	 *  tint for the same state (fountain-field.tsx's `buildDecorations`). A
@@ -379,8 +391,7 @@ export function wrapAnnotationMarkersForDisplay(
 	const wrapped = text.replace(ANNOTATION_PAIR_RE, (_match, kind: string, id: string, inner: string) => {
 		const cls =
 			`loom-sp-annotation-span loom-sp-annotation-span-${kind}` +
-			(kind === 'comment' && unresolvedCommentIds.has(id) ? ' loom-sp-annotation-span-unresolved' : '') +
-			(id === highlightedId ? ' loom-sp-annotation-span-highlight' : '');
+			(kind === 'comment' && unresolvedCommentIds.has(id) ? ' loom-sp-annotation-span-unresolved' : '');
 		return `<span class="${cls}" data-loom-annotation-content="${id}">${inner}</span>`;
 	});
 	return stripAnnotationMarkers(wrapped);
@@ -448,6 +459,15 @@ function titleFieldFor(key: string): keyof TitlePage | null {
 
 const TITLE_KEY_RE = /^([A-Za-z][A-Za-z ]*):(.*)$/;
 
+const isKnownTitleKey = (line: string): boolean => titleFieldFor(TITLE_KEY_RE.exec(line)?.[1] ?? '') !== null;
+
+/** Whether a title page can begin with this line. Many scripts open with `FADE IN:`,
+ *  so without a value only a known key counts, or one with indented lines under it. */
+function opensTitlePage(lines: string[], i: number): boolean {
+	const m = TITLE_KEY_RE.exec(lines[i]);
+	return !!m && (m[2].trim() !== '' || isKnownTitleKey(lines[i]) || /^\s+\S/.test(lines[i + 1] ?? ''));
+}
+
 /**
  * Splits the title page off the body. A title page exists only if the very
  * first non-empty line is a `Key:` line; otherwise the whole text is body
@@ -460,18 +480,17 @@ export function splitTitlePage(lines: string[]): { title: TitlePage; bodyStart: 
 	const title = emptyTitlePage();
 	let i = 0;
 	while (i < lines.length && lines[i].trim() === '') i++;
-	if (i >= lines.length || !TITLE_KEY_RE.test(lines[i])) return { title, bodyStart: 0 };
+	if (i >= lines.length || !opensTitlePage(lines, i)) return { title, bodyStart: 0 };
 
 	const raw: { key: string; value: string }[] = [];
 	let current: { key: string; value: string } | null = null;
 	for (; i < lines.length; i++) {
 		const line = lines[i];
 		if (line.trim() === '') {
-			// A blank line ends the title page — but only once we've read at
-			// least one key, and only if what follows isn't another key.
+			// A blank line ends the title page, unless a known key follows.
 			let j = i + 1;
 			while (j < lines.length && lines[j].trim() === '') j++;
-			if (j >= lines.length || !TITLE_KEY_RE.test(lines[j])) {
+			if (j >= lines.length || !isKnownTitleKey(lines[j])) {
 				i = j;
 				break;
 			}
@@ -614,7 +633,10 @@ export function scenePrefixOf(line: string): string | null {
 		if (!upper.startsWith(prefix)) continue;
 		const rest = upper.slice(prefix.length);
 		// "INTERIOR" must not match "INT" — the prefix has to end the word.
-		if (rest === '' || rest.startsWith(' ') || rest.startsWith('.')) return prefix;
+		if (rest !== '' && !rest.startsWith(' ') && !rest.startsWith('.')) continue;
+		// "Нат" is also a name, so without its dot this one counts in capitals only.
+		if (/^[А-Я]+$/.test(prefix) && !rest.startsWith('.') && !line.trim().startsWith(prefix)) continue;
+		return prefix;
 	}
 	return null;
 }
@@ -624,7 +646,8 @@ export function scenePrefixOf(line: string): string | null {
  *
  * The time of day is split on the LAST ` - `, because a location can legitimately
  * contain a hyphen (`INT. SAINT-GERMAIN CAFE - NIGHT`). Note the separator is a
- * hyphen: Fountain has no em-dash form.
+ * hyphen: Fountain has no em-dash form. A sublocation without a time of day
+ * ends in one more hyphen (`INT. HOUSE - CELLAR -`), or it would read as the time.
  */
 export function parseSceneHeading(rawLine: string): SceneHeadingParts {
 	let line = rawLine.trim();
@@ -654,9 +677,9 @@ export function parseSceneHeading(rawLine: string): SceneHeadingParts {
 		line = line.slice(prefix.length).replace(/^\.?\s*/, '').trim();
 	}
 
-	let location = line;
+	let location = line.replace(/ -$/, '');
 	let timeOfDay = '';
-	const dash = line.lastIndexOf(' - ');
+	const dash = location === line ? line.lastIndexOf(' - ') : -1;
 	if (dash > 0) {
 		location = line.slice(0, dash).trim();
 		timeOfDay = line.slice(dash + 3).trim();
@@ -664,13 +687,17 @@ export function parseSceneHeading(rawLine: string): SceneHeadingParts {
 	return { intExt, location, timeOfDay, sceneNumber, loomId };
 }
 
+/** A scene heading as it's shown and printed. */
+const headingText = (parts: SceneHeadingParts): string =>
+	renderSceneHeading({ ...parts, sceneNumber: '', loomId: null }).replace(/^\.| -$/g, '');
+
 /** Rebuilds a heading line from its parts (loom id appended last). */
 export function renderSceneHeading(parts: SceneHeadingParts): string {
 	const head =
 		parts.intExt === ''
 			? `.${parts.location}`
 			: `${FOUNTAIN_PREFIX_RE.test(parts.intExt) ? '' : '.'}${parts.intExt} ${parts.location}`;
-	let line = parts.timeOfDay === '' ? head : `${head} - ${parts.timeOfDay}`;
+	let line = parts.timeOfDay !== '' ? `${head} - ${parts.timeOfDay}` : parts.location.includes(' - ') ? `${head} -` : head;
 	if (parts.sceneNumber !== '') line += ` #${parts.sceneNumber}#`;
 	if (parts.loomId !== null) line += ` [[loom:${parts.loomId}]]`;
 	return line;
@@ -696,16 +723,13 @@ function looksLikeTransition(line: string): boolean {
 	return isCapitals(text) && /TO:$/.test(text);
 }
 
-/** Strips Fountain's own generic inline `[[note]]` syntax and boneyard
- *  comments from displayed action/character/dialogue text — but never our own
+/** Strips Fountain's own generic inline `[[note]]` syntax from displayed
+ *  action/character/dialogue text — but never our own
  *  `[[loom:…]]`/`[[loom-comment:…]]`/`[[loom-alt:…]]` markers: `element.text`
  *  keeps them so the Pages preview (`wrapAnnotationMarkersForDisplay`) can
  *  still find comment/alt-text spans. */
 function stripAnnotations(text: string): string {
-	return text
-		.replace(/\/\*[\s\S]*?\*\//g, '')
-		.replace(/\[\[(?!\/?loom[-:])[\s\S]*?\]\]/g, '')
-		.trim();
+	return text.replace(/\[\[(?!\/?loom[-:])[\s\S]*?\]\]/g, '').trim();
 }
 
 // --- Pagination ------------------------------------------------------------
@@ -816,6 +840,7 @@ export interface ParsedScript {
 	titlePage: TitlePage;
 	/** 0-based line the body starts on (after any title page). */
 	bodyStart: number;
+	lineCount: number;
 	elements: FountainElement[];
 	scenes: ParsedScene[];
 	sections: ParsedSection[];
@@ -838,11 +863,10 @@ export interface ParsedScript {
  * trailing condition is the only thing separating `SARAH` from `CUT TO:`.
  */
 export function parseFountain(text: string): ParsedScript {
-	const lines = text.split(/\r?\n/);
+	// What's inside `/* … */` counts as not there; the lines keep their numbers.
+	const lines = text.replace(/\/\*[\s\S]*?\*\//g, (cut) => cut.replace(/[^\n]/g, '')).split(/\r?\n/);
 	const { title, bodyStart } = splitTitlePage(lines);
 
-	// Boneyards can span lines, so track whether we're inside one.
-	let inBoneyard = false;
 	const elements: FountainElement[] = [];
 	const sections: ParsedSection[] = [];
 
@@ -872,16 +896,6 @@ export function parseFountain(text: string): ParsedScript {
 		// throw off the `startsWith` checks.
 		const clsKeepLoom = stripAnnotations(line);
 
-		if (inBoneyard) {
-			if (line.includes('*/')) inBoneyard = false;
-			i++;
-			continue;
-		}
-		if (line.includes('/*') && !line.includes('*/')) {
-			inBoneyard = true;
-			i++;
-			continue;
-		}
 		if (line === '') {
 			i++;
 			continue;
@@ -896,10 +910,12 @@ export function parseFountain(text: string): ParsedScript {
 			continue;
 		}
 		// Section — structural only, never exported. This is why an act that
-		// must appear in the PDF also needs a centered-bold title.
-		if (cls.startsWith('#')) {
-			const level = /^#+/.exec(cls)?.[0].length ?? 1;
-			const loomId = readLoomId(line);
+		// must appear in the PDF also needs a centered-bold title. Like every
+		// heading it needs a title or an id: a bare `#` is still being typed.
+		const level = /^#*/.exec(cls)?.[0].length ?? 0;
+		const loomId = readLoomId(line);
+		const sectionTitle = cls.slice(level).replace(LOOM_ID_RE_G, '').trim();
+		if (level > 0 && (sectionTitle !== '' || loomId !== null)) {
 			// A `= branch: <id>` tag directly beneath (no blank line) — consumed
 			// here rather than left to fall through to the generic synopsis
 			// handling below, so it doesn't also surface as a floating note.
@@ -914,7 +930,7 @@ export function parseFountain(text: string): ParsedScript {
 			}
 			const heading: ParsedSection = {
 				level,
-				text: cls.slice(level).replace(LOOM_ID_RE_G, '').trim(),
+				text: sectionTitle,
 				line: i,
 				loomId,
 				branchGroup,
@@ -951,17 +967,18 @@ export function parseFountain(text: string): ParsedScript {
 			continue;
 		}
 
-		// Scene heading: a prefix (or a forcing `.`) with a blank line before it.
-		const forced = cls.startsWith('.') && !cls.startsWith('..');
-		if ((forced || scenePrefixOf(cls) !== null) && isBlank(i - 1)) {
+		// Scene heading: a prefix, or a forcing `.` before a letter or digit (never an
+		// ellipsis), with a blank line before it, and a place or an id behind it.
+		const forced = loomId !== null ? /^\.(?!\.)/.test(cls) : /^\.[\p{L}\p{N}]/u.test(cls);
+		const parts = (forced || scenePrefixOf(cls) !== null) && isBlank(i - 1) ? parseSceneHeading(line) : null;
+		if (parts && (parts.location !== '' || loomId !== null)) {
 			// DISPLAY text: the hidden loom id and the forcing `.` are stripped,
 			// so nothing that renders this (preview, HTML export) can leak the
 			// id. The scene derivation below re-parses the RAW line instead, and
 			// that is where the id is read from.
-			const parts = parseSceneHeading(line);
 			elements.push({
 				type: 'scene-heading',
-				text: renderSceneHeading({ ...parts, sceneNumber: '', loomId: null }).replace(/^\./, ''),
+				text: headingText(parts),
 				line: i,
 				sceneNumber: parts.sceneNumber || undefined,
 			});
@@ -1074,12 +1091,8 @@ export function parseFountain(text: string): ParsedScript {
 			// Closes whichever branch frame is currently open — doesn't close the
 			// current SCENE (a gather resumes the same scene's main thread, it
 			// never starts a new one) and creates no element of its own. This is
-			// the whole fix: `nextSectionAtLevel` already bounds a branch
-			// section's own SPAN correctly; the actual gap was that content after
-			// a resolved choice point kept being attributed to the last branch
-			// via `branchLoomId`, below, with nothing to stop it short of a new
-			// scene heading (which already force-closes an open branch frame,
-			// same idea, just for the "a new scene started" trigger instead).
+			// what keeps the text after a choice from counting as part of its last
+			// branch (`branchLoomId`, below), as a new scene heading does.
 			closeBranchFrames();
 			continue;
 		}
@@ -1102,7 +1115,7 @@ export function parseFountain(text: string): ParsedScript {
 			const parts = parseSceneHeading(lines[element.line]);
 			current = {
 				...parts,
-				heading: renderSceneHeading({ ...parts, sceneNumber: '', loomId: null }).replace(/^\./, ''),
+				heading: headingText(parts),
 				line: element.line,
 				endLine: element.line + 1,
 				sectionPath: sectionStack.map((s) => s.text),
@@ -1149,6 +1162,7 @@ export function parseFountain(text: string): ParsedScript {
 	return {
 		titlePage: title,
 		bodyStart,
+		lineCount: lines.length,
 		elements,
 		scenes,
 		sections,
@@ -1212,49 +1226,49 @@ export function isNewLoomId(id: string): boolean {
 	return idsMadeHere.has(id);
 }
 
-export function ensureSceneIds(text: string): { text: string; changed: boolean } {
-	const parsed = parseFountain(text);
-	// Top-level sections are acts, and they need a stable identity for the
-	// same reason scenes do: a renamed-and-moved heading must not detach its
-	// note. Nested sections are ordinary structure inside an act EXCEPT a
-	// branch-tagged one (`= branch: <id>` right beneath it) — that's a Scene's
-	// own `loomSceneBranch` target, so it needs the same stable identity at
-	// whatever depth it sits. A page break only ever gets one once `parseFountain`
-	// has already recognized it as sitting BETWEEN acts (`pageBreaks`) — one
-	// typed inside a scene is plain content and is never touched here, which is
-	// what keeps it from vanishing out of that scene's own text into the Outline.
-	const missing: number[] = [
-		...parsed.scenes.filter((s) => s.loomId === null).map((s) => s.line),
-		...parsed.sections
-			.filter((s) => (s.level === 1 || s.branchGroup !== null) && s.loomId === null)
-			.map((s) => s.line),
-		...parsed.pageBreaks.filter((pb) => pb.loomId === null).map((pb) => pb.line),
+/** Everything in the script that carries an id of its own: scenes, acts, branches and
+ *  the page breaks between acts. An act needs one for the same reason a scene does (a
+ *  renamed and moved heading must keep its note), a branch because a scene's
+ *  `loomSceneBranch` points at it. A page break inside a scene is plain text. */
+function markable(parsed: ParsedScript): { line: number; loomId: string | null }[] {
+	return [
+		...parsed.scenes,
+		...parsed.sections.filter((s) => s.level === 1 || s.branchGroup !== null),
+		...parsed.pageBreaks,
 	];
-	if (missing.length === 0) return { text, changed: false };
+}
 
+/** Whether something in the script waits for its id (`ensureSceneIds`). */
+export function lacksIds(parsed: ParsedScript): boolean {
+	return markable(parsed).some((m) => m.loomId === null);
+}
+
+export function ensureSceneIds(text: string): { text: string; changed: boolean } {
+	return stampMissingIds(text, markable(parseFountain(text)));
+}
+
+/** Gives a new id to every one of the `marked` headings that has none of its own:
+ *  none at all, or that of a heading above it (one copied in another app). */
+export function stampMissingIds(
+	text: string,
+	marked: { line: number; loomId: string | null }[]
+): { text: string; changed: boolean } {
+	const seen = new Set<string>();
+	const missing: number[] = [];
+	for (const { line, loomId } of marked.sort((a, b) => a.line - b.line)) {
+		if (loomId === null || seen.has(loomId)) missing.push(line);
+		else seen.add(loomId);
+	}
+	if (missing.length === 0) return { text, changed: false };
 	const lines = text.split(/\r?\n/);
-	const seen = allLoomIds(parsed);
 	for (const line of missing) {
 		const id = freshLoomId(seen);
 		seen.add(id);
-		lines[line] = `${lines[line].trimEnd()} [[loom:${id}]]`;
+		lines[line] = `${stripLoomIds(lines[line]).trimEnd()} [[loom:${id}]]`;
 	}
 	return { text: lines.join('\n'), changed: true };
 }
 
-/**
- * Writes each act's display title into the script as a centered-bold line
- * under its section.
- *
- * Fountain sections never export, so an act title that has to appear in the
- * PDF must be emitted separately — `>**ACT ONE**<` is the convention. That
- * makes the note's `loomDisplayTitle` the source of truth for this one line,
- * and this function is what keeps the script matching it. Passing '' removes
- * the line again.
- *
- * Only ever touches the centered line directly beneath a section, so nothing
- * else in the script can be disturbed.
- */
 /** The first non-blank line after a section heading — after its `= branch:`
  *  tag line too, when `skipTag` — and whether it's a printed `>**…**<` label. */
 function labelAfter(lines: string[], sectionLine: number, skipTag: boolean): { at: number; isLabel: boolean } {
@@ -1271,6 +1285,34 @@ function removeLineAndBlankAbove(lines: string[], at: number, floor = 0): void {
 	lines.splice(from, at - from + 1);
 }
 
+/** What each act prints right under its heading (its centred line, without marks), by the
+ *  act's loom id: a script from elsewhere has its own, for the act's note to take over. */
+export function printedActTitles(text: string): Map<string, string> {
+	const lines = text.split(/\r?\n/);
+	const titles = new Map<string, string>();
+	for (const section of parseFountain(text).sections) {
+		if (section.level !== 1 || section.loomId === null) continue;
+		const { at, isLabel } = labelAfter(lines, section.line, false);
+		if (!isLabel) continue;
+		const title = lines[at].trim().slice(1, -1).replace(/\*+/g, '').replace(/^[_\s]+|[_\s]+$/g, '');
+		if (title !== '') titles.set(section.loomId, title);
+	}
+	return titles;
+}
+
+/**
+ * Writes each act's display title into the script as a centered-bold line
+ * under its section.
+ *
+ * Fountain sections never export, so an act title that has to appear in the
+ * PDF must be emitted separately — `>**ACT ONE**<` is the convention. That
+ * makes the note's `loomDisplayTitle` the source of truth for this one line,
+ * and this function is what keeps the script matching it. Passing '' removes
+ * the line again.
+ *
+ * Only ever touches the centered line directly beneath a section, so nothing
+ * else in the script can be disturbed.
+ */
 export function applyDisplayTitles(
 	text: string,
 	/** Display title per top-level section loom id; '' or absent removes it. */
@@ -1379,24 +1421,6 @@ export function liveActIds(parsed: ParsedScript): Set<string> {
 // --- Rendering -------------------------------------------------------------
 
 /**
- * Elements grouped into pages, for anything that displays the script the way it
- * will print. Sections and synopses are dropped — they're structural and never
- * reach the page, which is exactly why an act title that must appear in the
- * output has to be written separately as centered bold.
- */
-export function paginate(parsed: ParsedScript): FountainElement[][] {
-	const pages: FountainElement[][] = [];
-	for (const element of parsed.elements) {
-		if (element.type === 'section' || element.type === 'synopsis') continue;
-		if (element.type === 'page-break') continue;
-		const page = (element.page ?? 1) - 1;
-		while (pages.length <= page) pages.push([]);
-		pages[page].push(element);
-	}
-	return pages.length > 0 ? pages : [[]];
-}
-
-/**
  * An element's full display text. A character cue keeps its `(V.O.)`-style
  * extension, which the parser splits off into its own field — every renderer
  * has to put it back or the printed cue reads as a different character.
@@ -1450,7 +1474,7 @@ export function withEscapes(
 		escapedChars.push(ch);
 		return `\uE000${escapedChars.length - 1}\uE000`;
 	});
-	return transform(withPlaceholders).replace(/\uE000(\d+)\uE000/g, (_, i: string) => restore(escapedChars[Number(i)]));
+	return transform(withPlaceholders).replace(/\uE000(\d+)\uE000/g, (_, i: string) => restore(escapedChars[Number(i)] ?? ''));
 }
 
 // --- Orphan prevention -------------------------------------------------
@@ -1516,7 +1540,7 @@ export function findOrphanPairs(text: string): { from: number; to: number }[] {
 /**
  * Replaces the space after a short "glue" word with a non-breaking space, so
  * wrapping can never strand it alone at the end of a line. For generated
- * preview text ONLY (call before `renderInline`/`plainText`) \u2014 never written
+ * preview text ONLY (call before `renderInline`) \u2014 never written
  * back into the script itself.
  */
 export function preventOrphans(text: string): string {
@@ -1594,15 +1618,13 @@ export function reattachSceneIds(
 }
 
 /**
- * Re-attaches an incoming script's top-level sections (acts) to the ids
- * they had before — the same recovery heuristic as `reattachSceneIds`, and for
- * the same reason: an export → edit elsewhere → import round trip strips every
- * `[[loom:…]]` marker, sections included. Without this, every reimport created
- * brand-new Act notes and orphaned the old ones, which is what silently
- * dropped their display titles.
+ * Gives an incoming script's top-level sections (acts) the ids they had before: a
+ * script exported, edited elsewhere and imported again has lost every `[[loom:…]]`
+ * marker, and an act without its id would get a new note and leave the old one,
+ * display title and all, behind.
  *
- * Matching is conservative, same as scenes: an incoming section claims an old
- * id only on an exact case-insensitive title match, walking in script order.
+ * An incoming section takes an old id only on an exact title match (case aside),
+ * walking in script order.
  */
 export function reattachSectionIds(
 	incoming: string,
@@ -1640,49 +1662,41 @@ export function replaceSceneBody(text: string, sceneId: string, body: string): s
 	// is unconditional: `body` never carries it (`sceneBodyOf` skips leading
 	// blanks).
 	if (bodyLines[bodyLines.length - 1]?.trim() !== '') bodyLines.push('');
-	lines.splice(scene.line + 1, sceneEndLine(parsed, scene) - scene.line - 1, '', ...bodyLines);
+	lines.splice(scene.line + 1, pageEndLine(parsed, scene) - scene.line - 1, '', ...bodyLines);
 	return lines.join('\n');
 }
 
 /**
- * Replaces an act's body — everything after its `#` section line, scene
- * headings included — leaving the section line (and its hidden id) untouched.
- *
- * Mirrors `replaceSceneBody`, but for the Act page's own Script section:
- * an act's excerpt spans every scene under it, not one heading's worth, so
- * the whole span between this section and the next top-level one is the
- * editable body.
+ * Where the text on a scene's page ends. A heading, act or page break without an id was
+ * just typed into that text and stays part of it until the field is left and it gets
+ * one (`ensureSceneIds`). If it ended the text at once, every further key would write
+ * the whole text in front of what follows the heading again.
  */
-export function replaceActBody(text: string, actId: string, body: string): string | null {
-	const parsed = parseFountain(text);
-	const section = parsed.sections.find((sec) => sec.level === 1 && sec.loomId === actId);
-	if (!section) return null;
-	const lines = text.split(/\r?\n/);
-	const endLine = nextTopSectionLine(parsed, section.line) ?? lines.length;
-	const next = body.replace(/\s+$/, '').split('\n');
-	lines.splice(section.line + 1, endLine - section.line - 1, '', ...next, '');
-	return lines.join('\n');
+function pageEndLine(parsed: ParsedScript, scene: ParsedScene): number {
+	const ends = [...parsed.scenes, ...parsed.sections.filter((s) => s.level === 1), ...parsed.pageBreaks];
+	return nextLineOf(
+		scene.line,
+		parsed.lineCount,
+		ends.filter((e) => e.loomId !== null)
+	);
 }
 
-/** A scene's own body (heading-stripped, leading blanks skipped — the exact
- *  slice `sceneScriptText`+`sceneBodyOf` (script-view.tsx/entity-view.tsx)
- *  produce for the Scene page's own editable buffer), read from an
- *  ARBITRARY whole-script `text` rather than from disk — the piece
- *  `reconcileScriptText` (below) needs but that live pair can't provide
- *  directly, since they're script-view.tsx-resident and this has to stay in
- *  fountain.ts (dependency-free, node-testable). `null` when `sceneId`
- *  doesn't resolve in `text` — the caller's own signal that the region this
- *  buffer was tracking no longer exists in whatever text it's being
- *  compared against (e.g. the scene was deleted by an external change). */
-function sceneBodyFromWholeScript(text: string, sceneId: string): string | null {
-	const parsed = parseFountain(text);
+/** The lines of the script on one scene's page, heading included, by its loom id; null
+ *  when the script has no such scene. Trailing blank lines are kept: ones the user left
+ *  at the end of a scene are real landing lines for the cursor. */
+export function sceneScriptText(script: string | null, sceneId: string): string | null {
+	if (script === null || sceneId === '') return null;
+	const parsed = parseFountain(script);
 	const scene = parsed.scenes.find((sc) => sc.loomId === sceneId);
 	if (!scene) return null;
-	const excerpt = text
-		.split(/\r?\n/)
-		.slice(scene.line, sceneEndLine(parsed, scene))
-		.join('\n');
-	return excerpt.split('\n').slice(sceneBodyLineOffset(excerpt)).join('\n');
+	return script.split(/\r?\n/).slice(scene.line, pageEndLine(parsed, scene)).join('\n');
+}
+
+/** What the field on a scene's page holds: `sceneScriptText` without the heading and
+ *  the blank lines under it. */
+export function sceneBody(script: string, sceneId: string): string | null {
+	const excerpt = sceneScriptText(script, sceneId);
+	return excerpt === null ? null : excerpt.split('\n').slice(sceneBodyLineOffset(excerpt)).join('\n');
 }
 
 /** What `reconcileScriptText` (below) decided to do — `'echo'`/`'adopt'`
@@ -1696,35 +1710,20 @@ export type ScriptReconcileResult =
 	| { kind: 'local-wins'; text: string };
 
 /**
- * Decides how to fold a genuine EXTERNAL disk change (another device via
- * file sync — Dropbox, iCloud, Syncthing, Obsidian Sync, or a hand-edit
- * outside Obsidian — anything that isn't this session's own just-confirmed
- * write, regardless of which sync tool's `vault.on('modify')` event
- * triggered the check) into the in-memory script buffer
- * (`script-buffer.ts`), which may itself hold an unflushed local edit at
- * the same moment.
+ * Folds a change of the script made outside this session (a sync, another app)
+ * into the text in memory (`script-buffer.ts`), which may hold an edit that
+ * isn't on disk yet.
  *
- * `lastFlushed` is the text as of the last confirmed disk write — the echo
- * baseline (`external === lastFlushed` means this is our own write landing
- * back, never a real external change, no matter what wrote it) AND the
- * three-way-merge base.
+ * `lastFlushed` is the text as last written. A file that equals it is our own
+ * write landing back, whatever tool the event came from.
  *
- * Reuses the SAME region-scoped bias `replaceSceneBody` already proves
- * correct at write time (splice only the actively-edited scene's own body
- * into a fresh read, leave everything else in the file as-is) rather than
- * inventing a new merge strategy — generalized here to the reconciliation
- * direction instead of only the flush direction.
- *
- * **Scope boundary, stated explicitly rather than silently underbuilt**:
- * this only ever protects the ONE scene named by `activeRegion` — the
- * Scene page currently open, if any (`registerActiveRegion`,
- * script-buffer.ts). A second simultaneously-open split-pane Scene, or a
- * structural op that's still mid-flight when an external write lands (a
- * narrow window — only the Scene body's own typing is genuinely debounced
- * today; everything else already commits near-immediately), falls through
- * to `'local-wins'`: the in-memory buffer wins wholesale over the external
- * change, which then gets pushed back out on the next flush. Not a true
- * merge for that rarer case, by design.
+ * With nothing waiting, the file's text is taken as it is. Otherwise only the
+ * scene whose page is open is merged (`activeRegion`, `registerActiveRegion`):
+ * its body goes into the file's text, as `replaceSceneBody` does on the way
+ * out, and anything else that was waiting gives way. With no scene open the
+ * text in memory wins as a whole and goes out with the next flush. Both windows
+ * are short: only what's typed in a scene waits for a pause, every other edit is
+ * written at once.
  */
 export function reconcileScriptText(
 	local: string,
@@ -1735,7 +1734,7 @@ export function reconcileScriptText(
 	if (external === lastFlushed) return { kind: 'echo' };
 	if (local === lastFlushed) return { kind: 'adopt', text: external };
 	if (activeRegion) {
-		const localBody = sceneBodyFromWholeScript(local, activeRegion.sceneId);
+		const localBody = sceneBody(local, activeRegion.sceneId);
 		if (localBody !== null) {
 			const merged = replaceSceneBody(external, activeRegion.sceneId, localBody);
 			if (merged !== null) return { kind: 'merged', text: merged };
@@ -1756,8 +1755,8 @@ export function removeScene(text: string, sceneId: string): string | null {
 
 /** Removes an act — its `#` section line and everything beneath it (every
  *  scene it holds included) — from the script entirely. Mirrors `removeScene`
- *  one level up, bounded the same way `replaceActBody`/`nextTopSectionLine`
- *  are so it can never reach into the next act. */
+ *  one level up, bounded by `nextTopSectionLine`, so it can never reach into
+ *  the next act. */
 export function removeAct(text: string, actId: string): string | null {
 	const parsed = parseFountain(text);
 	const section = parsed.sections.find((sec) => sec.level === 1 && sec.loomId === actId);
@@ -1802,19 +1801,25 @@ export function nextTopSectionLine(parsed: ParsedScript, afterLine: number): num
 }
 
 /**
- * Where a section's own content ends, at ANY level: the next section whose
- * level is <= this one's (a sibling, or a shallower ancestor-level section),
- * or `null` when nothing like that follows (the caller substitutes EOF).
- * `nextTopSectionLine` is this same question hardcoded to level 1 (plus a
- * act-boundary page break, which only ever applies there); this is the
- * general form, for bounding a branch section's own block regardless of how
- * deep it's nested.
+ * Where a section inside a scene ends, a branch for one, however deep it's
+ * nested: at the next section as high as itself or higher, the next scene (its
+ * heading closes any open choice), a page break between acts, or the end of
+ * the script. The scenes after a choice without its `= gather` never count as
+ * part of its last branch.
  */
-export function nextSectionAtLevel(parsed: ParsedScript, afterLine: number, level: number): number | null {
-	const next = parsed.sections
-		.filter((sec) => sec.level <= level && sec.line > afterLine)
-		.sort((a, b) => a.line - b.line)[0];
-	return next ? next.line : null;
+export function branchEndLine(parsed: ParsedScript, section: ParsedSection): number {
+	return nextLineOf(
+		section.line,
+		parsed.lineCount,
+		parsed.sections.filter((sec) => sec.level <= section.level),
+		parsed.scenes,
+		parsed.pageBreaks
+	);
+}
+
+/** The first line after `line` that holds any of `groups`' items, else `end`. */
+export function nextLineOf(line: number, end: number, ...groups: { line: number }[][]): number {
+	return Math.min(end, ...groups.flat().map((i) => i.line).filter((l) => l > line));
 }
 
 /**
@@ -1842,6 +1847,13 @@ export function trimTrailingBlankLines(block: string[]): string[] {
 	return clean;
 }
 
+/** Takes `lines[from, to)` out and returns them. An empty line stays where two
+ *  texts would touch: a scene's heading isn't one without it. */
+function takeOut(lines: string[], from: number, to: number): string[] {
+	const touching = !!lines[from - 1]?.trim() && !!lines[to]?.trim();
+	return lines.splice(from, to - from, ...(touching ? [''] : []));
+}
+
 /** Lifts `lines[from, to)` out and re-inserts it at `insertAt` (an index
  *  measured before the removal), trailing blanks trimmed and one blank line
  *  either side; blank lines just above the insertion point are absorbed so
@@ -1859,7 +1871,8 @@ export function relocateBlock(lines: string[], from: number, to: number, insertA
 /** Replaces `lines[start, end)` with captured `blocks` in `requested` order
  *  (ids not requested follow in `natural` order), each trimmed of trailing
  *  blanks and passed through `pad`, then `tail`. Mutates `lines`; returns
- *  the joined text. */
+ *  the joined text. The blocks have to hold every line of the stretch, or
+ *  nothing moves: with one id on two of them, a text would go missing. */
 export function spliceInOrder(
 	lines: string[],
 	start: number,
@@ -1870,7 +1883,9 @@ export function spliceInOrder(
 	pad: (clean: string[]) => string[],
 	tail: string[] = []
 ): string {
-	const order = [...requested.filter((id) => blocks.has(id)), ...natural.filter((id) => !requested.includes(id))];
+	const held = [...blocks.values()].reduce((n, block) => n + block.length, 0);
+	if (natural.length !== blocks.size || held !== end - start) return lines.join('\n');
+	const order = [...new Set([...requested.filter((id) => blocks.has(id)), ...natural])];
 	const rebuilt = order.flatMap((id) => pad(trimTrailingBlankLines(blocks.get(id) as string[])));
 	lines.splice(start, end - start, ...rebuilt, ...tail);
 	return lines.join('\n');
@@ -1901,6 +1916,12 @@ export function moveSceneToSection(
 		sceneEndLine(parsed, scene),
 		before?.line ?? nextTopSectionLine(parsed, target.line) ?? lines.length
 	);
+}
+
+/** The first of these scenes or chapters whose text is there, to put another in front of it.
+ *  A list of notes also holds those whose text is gone. */
+export function firstInText(text: string, ids: readonly string[]): string | undefined {
+	return ids.find((id) => id !== '' && text.includes(`[[loom:${id}]]`));
 }
 
 /**
@@ -1994,41 +2015,21 @@ export function reorderScenesInSection(
 	);
 }
 
-/**
- * The NUMBERING scope for a decision point's shared `= branch:` value —
- * `IDENTIFIER-SUBIDENTIFIER`, stripping a trailing `-<number-or-override>`
- * segment when the value parses as exactly three non-empty dash-joined
- * segments (the modular branch editor's own composed shape). Falls back to
- * the WHOLE value, unchanged, for anything else.
- *
- * This is purely a NUMBERING concept, never a GROUPING one: `PROLOGUE-DP-01`
- * and `PROLOGUE-DP-02` are two entirely separate decision points that happen
- * to share the `PROLOGUE-DP` combo — only the trailing segment tells them
- * apart. Every branch WITHIN one decision point still shares one
- * byte-identical `= branch:` value (`reorderBranchGroup`/`branchGroupBounds`
- * below group by exact equality, unchanged from how this always worked),
- * copied verbatim to every sibling from branch 1's own fields, never
- * differing by number within a group. This function only answers "which
- * OTHER decision points does this one's number need to stay sequential
- * against."
- */
+/** The part of a choice's name that several choices can share, `DOOR-A` of `DOOR-A-01`:
+ *  the number behind it tells them apart. A name of any other shape counts whole. */
 export function branchComboKey(value: string): string {
 	const parts = decomposeBranchValue(value);
 	return parts ? `${parts.identifier}-${parts.subidentifier}` : value;
 }
 
-/** The trailing bare number of a three-segment `A-B-N` branch value, or
- *  null (a text override, or not that shape at all). */
+/** The number at the end of a choice's name, or null: a word there (`DOOR-A-KEY`)
+ *  or a name of another shape. */
 function branchNumber(value: string): number | null {
-	const parts = value.split('-');
-	return parts.length === 3 && /^\d+$/.test(parts[2]) ? Number(parts[2]) : null;
+	const number = decomposeBranchValue(value)?.number ?? '';
+	return /^\d+$/.test(number) ? Number(number) : null;
 }
 
-/** `IDENTIFIER-SUBIDENTIFIER-N` decomposed into its three parts, or `null`
- *  for anything else (a legacy hand-typed free-text value) — mirrors
- *  `branchComboKey`'s own 3-non-empty-segment check, kept as a separate
- *  function since this one needs all three pieces, not just the combo
- *  prefix. */
+/** The three parts of a choice's name (`DOOR-A-01`), or null when it hasn't three. */
 export function decomposeBranchValue(value: string): { identifier: string; subidentifier: string; number: string } | null {
 	const parts = value.split('-');
 	if (parts.length === 3 && parts.every((p) => p.trim() !== '')) {
@@ -2037,449 +2038,206 @@ export function decomposeBranchValue(value: string): { identifier: string; subid
 	return null;
 }
 
-/** Every sibling section in one decision point (exact `= branch:` value
- *  equality), plus where its block starts/ends and where its `= gather` line
- *  (if any) currently sits — found fresh from the parse, never stored. The
- *  one shared "what's in this decision point" read behind gather placement,
- *  branch removal, and cut/paste. */
-export interface BranchGroupBounds {
-	/** In document order. */
-	branches: (ParsedSection & { loomId: string })[];
+/** A choice in the story, read from the text and never stored. */
+export interface BranchGroup {
+	/** What each of its branches has behind `= branch:`. */
+	name: string;
+	/** In document order, each up to the next one or the choice's end (`end`, exclusive). */
+	branches: (ParsedSection & { end: number })[];
 	start: number;
-	/** Exclusive — `nextSectionAtLevel` off the last branch, or EOF. */
+	/** Exclusive: right behind the gather, else where the last branch ends. */
 	end: number;
 	gatherLine: number | null;
 }
 
-/** What a new branch is born with: a line to write on between two blank ones,
- *  which keep its first and last words apart from its rows. */
-const EMPTY_BRANCH_BODY = ['', '', ''];
+/**
+ * The script's choices in document order: neighbouring branches with the same name, up to
+ * their `= gather`. Without one, a choice ends at the next heading as high as its branches,
+ * scene, act or page break between acts. The same name further on is another choice. A scene
+ * or act without an id is still being typed and ends nothing (see `pageEndLine`).
+ */
+export function branchGroups(parsed: ParsedScript): BranchGroup[] {
+	const groups: BranchGroup[] = [];
+	/** Those that haven't ended yet, the innermost last. */
+	const open: BranchGroup[] = [];
+	const endFrom = (index: number, line: number, gather = false) => {
+		for (const group of index < 0 ? [] : open.splice(index)) {
+			group.branches[group.branches.length - 1].end = line;
+			group.end = gather ? line + 1 : line;
+			if (gather) group.gatherLine = line;
+		}
+	};
+	const marks: { line: number; section?: ParsedSection; gather?: boolean }[] = [
+		...[...parsed.scenes, ...parsed.pageBreaks].filter((m) => m.loomId !== null).map(({ line }) => ({ line })),
+		...parsed.sections
+			.filter((s) => s.level > 1 || s.branchGroup !== null || s.loomId !== null)
+			.map((section) => ({ line: section.line, section })),
+		...parsed.elements
+			.filter((el) => el.type === 'synopsis' && isGatherText(el.text))
+			.map(({ line }) => ({ line, gather: true })),
+	];
+	for (const { line, section, gather } of marks.sort((a, b) => a.line - b.line)) {
+		if (!section) {
+			endFrom(gather ? open.length - 1 : 0, line, gather);
+			continue;
+		}
+		const name = section.branchGroup;
+		const own = name === null ? -1 : open.map((g) => g.name).lastIndexOf(name);
+		if (own >= 0) {
+			endFrom(own + 1, line);
+			open[own].branches[open[own].branches.length - 1].end = line;
+			open[own].branches.push({ ...section, end: line });
+			continue;
+		}
+		endFrom(open.findIndex((g) => g.branches[0].level >= section.level), line);
+		if (name === null) continue;
+		const group: BranchGroup = { name, branches: [{ ...section, end: line }], start: line, end: line, gatherLine: null };
+		groups.push(group);
+		open.push(group);
+	}
+	endFrom(0, parsed.lineCount);
+	return groups;
+}
 
-export function branchGroupBounds(parsed: ParsedScript, groupId: string): BranchGroupBounds | null {
-	const branches = parsed.sections
-		.filter((sec): sec is ParsedSection & { loomId: string } => sec.branchGroup === groupId && sec.loomId !== null)
-		.sort((a, b) => a.line - b.line);
-	if (branches.length === 0) return null;
-	const last = branches[branches.length - 1];
-	const lastElement = parsed.elements[parsed.elements.length - 1];
-	// The STRUCTURAL bound is the next section at this depth, or EOF. Once a
-	// gather line exists inside that span, the group's real end is right
-	// AFTER it — content past a gather isn't part of the group.
-	// `+ 1`: an EXCLUSIVE upper bound, so a `= gather` that is the document's
-	// last element is still inside the search below.
-	const structuralEnd = nextSectionAtLevel(parsed, last.line, last.level) ?? (lastElement?.line ?? last.line) + 1;
-	const gather = parsed.elements.find(
-		(el): el is FountainElement & { type: 'synopsis' } =>
-			el.type === 'synopsis' && isGatherText(el.text) && el.line >= branches[0].line && el.line < structuralEnd
-	);
-	const end = gather ? gather.line + 1 : structuralEnd;
-	return { branches, start: branches[0].line, end, gatherLine: gather?.line ?? null };
+/** The choice a branch belongs to. */
+export function branchGroupOf(parsed: ParsedScript, branchId: string): BranchGroup | null {
+	return branchGroups(parsed).find((g) => g.branches.some((b) => b.loomId === branchId)) ?? null;
+}
+
+/** The choice that line `line` (0-based) is in, its gather included; the innermost one. */
+export function branchGroupAtLine(parsed: ParsedScript, line: number): BranchGroup | null {
+	return branchGroups(parsed).filter((g) => line >= g.start && line < g.end).pop() ?? null;
+}
+
+/** Writes a name on the line under a branch's heading. */
+function setBranchTag(lines: string[], branch: ParsedSection, name: string): void {
+	if (BRANCH_TAG_RE.test(lines[branch.line + 1]?.trim() ?? '')) lines[branch.line + 1] = `= branch: ${name}`;
 }
 
 /** A decision point's number as it's written: two digits, or as many as the
  *  one it replaces has. */
 const comboNumber = (n: number, like = '01'): string => String(n).padStart(like.length, '0');
 
-/**
- * The next available number for a NEW decision point using a given
- * identifier+subidentifier combo — one past the highest bare-number decision
- * point already using that combo anywhere in the document (01 if none yet).
- * A text-override decision point (`…-KEY`) doesn't count and never blocks a
- * number from being reused. Decision points are deduplicated by their own
- * exact `= branch:` value first — several sibling branches share ONE value
- * and must only count once.
- */
+/** The number for a new choice called `comboKey`: one more than the highest one so far. */
 export function nextComboNumber(parsed: ParsedScript, comboKey: string): string {
-	const seen = new Set<string>();
-	let max = 0;
-	for (const sec of parsed.sections) {
-		if (sec.branchGroup === null || branchComboKey(sec.branchGroup) !== comboKey) continue;
-		if (seen.has(sec.branchGroup)) continue;
-		seen.add(sec.branchGroup);
-		const n = branchNumber(sec.branchGroup);
-		if (n !== null) max = Math.max(max, n);
-	}
-	return comboNumber(max + 1);
+	const taken = parsed.sections.map(({ branchGroup: name }) =>
+		name !== null && branchComboKey(name) === comboKey ? (branchNumber(name) ?? 0) : 0
+	);
+	return comboNumber(Math.max(0, ...taken) + 1);
 }
 
 /**
- * Document-order cascading renumber for DECISION POINTS (not individual
- * branches — every branch within one decision point shares ONE value, and
- * this rewrites all of them together), direct sibling of `renumberScenes`: a
- * decision point whose value parses as `IDENTIFIER-SUBIDENTIFIER-<bare
- * number>` is kept sequential (1..N) among every OTHER decision point
- * sharing its combo, ordered by each one's own first branch's line; a
- * text-override decision point (`…-KEY`) is left untouched and does NOT
- * consume a counter slot, so `…-1, …-KEY, …-2` falls out naturally. A combo
- * with no numbered decision point at all (every hand-typed legacy branch
- * sharing one identical non-numeric value, e.g. `CAR-ITEMS-GLOVEBOX`) is
- * untouched — there's nothing for this to renumber. Idempotent and cheap
- * enough to run on every commit, same trigger `renumberScenes` already uses.
+ * Keeps the numbers of choices that share a name (`DOOR-A-01`, `DOOR-A-02`) in the order the
+ * choices stand in, so a number that's there twice puts itself right. A word in place of the
+ * number stays and takes none. A script written by hand can go on with a choice behind the
+ * next scene heading: without a gather in between, the same name keeps the same number.
  */
 export function renumberBranchGroups(text: string): string {
-	const parsed = parseFountain(text);
 	const lines = text.split(/\r?\n/);
-	// One decision point = one distinct `= branch:` value, however many
-	// sibling sections share it.
-	const pointsByValue = new Map<string, { firstLine: number; sectionLines: number[] }>();
-	for (const sec of parsed.sections) {
-		if (sec.branchGroup === null) continue;
-		const entry = pointsByValue.get(sec.branchGroup);
-		if (entry) {
-			entry.firstLine = Math.min(entry.firstLine, sec.line);
-			entry.sectionLines.push(sec.line);
-		} else {
-			pointsByValue.set(sec.branchGroup, { firstLine: sec.line, sectionLines: [sec.line] });
-		}
-	}
-	const byCombo = new Map<string, { value: string; firstLine: number; sectionLines: number[] }[]>();
-	for (const [value, entry] of pointsByValue) {
-		const key = branchComboKey(value);
-		if (!byCombo.has(key)) byCombo.set(key, []);
-		byCombo.get(key)!.push({ value, ...entry });
-	}
-	for (const [key, points] of byCombo) {
-		points.sort((a, b) => a.firstLine - b.firstLine);
-		let n = 0;
-		for (const point of points) {
-			const current = branchNumber(point.value);
-			if (current === null) continue;
-			n += 1;
-			// Compared as numbers, and a new one is as long as the one it
-			// replaces: "1" and "01" both stay the way they were written.
-			if (current === n) continue;
-			const wanted = `${key}-${comboNumber(n, point.value.split('-')[2])}`;
-			for (const secLine of point.sectionLines) {
-				const tagLine = secLine + 1;
-				if (BRANCH_TAG_RE.test(lines[tagLine]?.trim() ?? '')) {
-					lines[tagLine] = `= branch: ${wanted}`;
-				}
-			}
-		}
+	const last = new Map<string, number>();
+	/** Names that had no gather yet, with their number. */
+	const goesOn = new Map<string, number>();
+	for (const { name, branches, gatherLine } of branchGroups(parseFountain(text))) {
+		const number = branchNumber(name);
+		if (number === null) continue;
+		const key = branchComboKey(name);
+		const n = goesOn.get(name) ?? (last.get(key) ?? 0) + 1;
+		last.set(key, Math.max(n, last.get(key) ?? 0));
+		if (gatherLine === null) goesOn.set(name, n);
+		else goesOn.delete(name);
+		// Compared as numbers, and a new one is as long as the one it replaces: "1" and
+		// "01" both stay the way they were written.
+		if (n === number) continue;
+		for (const b of branches) setBranchTag(lines, b, `${key}-${comboNumber(n, name.split('-')[2])}`);
 	}
 	return lines.join('\n');
 }
 
 /**
- * Removes one branch from its decision point. Mirrors
- * `handleDeleteAltOption`'s "shrink below minimum → flatten, strip the
- * wrapper" contract exactly (script-view.tsx): a decision point with only
- * ONE section left is no longer a choice point, so the survivor's
- * `= branch:` tag, its printed `>**Title**<` label (nothing else will
- * regenerate it once untagged), and the decision point's own `= gather` line
- * are all removed, leaving an ordinary untagged section behind.
+ * Takes one branch out of its choice. Where only one stays there's nothing left to choose:
+ * it becomes an ordinary section, without the name, the printed title and the gather.
  */
-export function removeBranchFromGroup(text: string, sectionId: string): string | null {
-	const parsed = parseFountain(text);
-	const section = parsed.sections.find((sec) => sec.loomId === sectionId && sec.branchGroup !== null);
-	if (!section || section.branchGroup === null) return null;
-	const groupId = section.branchGroup;
-	const bounds = branchGroupBounds(parsed, groupId);
-	if (!bounds) return null;
-	const isLastBranch = bounds.branches[bounds.branches.length - 1].loomId === sectionId;
-
+export function removeBranchFromGroup(text: string, branchId: string): string | null {
+	const group = branchGroupOf(parseFountain(text), branchId);
+	if (!group) return null;
+	const { branches, gatherLine } = group;
 	const lines = text.split(/\r?\n/);
-	// Removing the group's own LAST branch has to stop its own span BEFORE
-	// an existing gather line, not the raw structural end — the gather
-	// belongs to the GROUP, not to whichever branch happened to carry it in
-	// its own trailing span, and must survive this removal (ending up,
-	// unmoved but shifted up by the removed span's length, correctly right
-	// after whichever branch is now last — nothing further to reposition).
-	// A non-last branch's own span is already correctly bounded by its next
-	// sibling's own heading regardless of gather.
-	const removeEnd =
-		isLastBranch && bounds.gatherLine !== null
-			? bounds.gatherLine
-			: (nextSectionAtLevel(parsed, section.line, section.level) ?? lines.length);
-	lines.splice(section.line, removeEnd - section.line);
-
-	const remaining = bounds.branches.filter((b) => b.loomId !== sectionId);
-	if (remaining.length >= 2) {
-		return lines.join('\n');
-	}
-
-	if (remaining.length === 0) {
-		// The group's last branch is gone, so `branchGroupBounds` can't locate
-		// the group any more. If it had a gather, `removeEnd` above stopped
-		// just before it, so the gather now sits exactly at `section.line` —
-		// strip it (and the blank line above it) like the cleanup below.
-		if (bounds.gatherLine !== null) removeLineAndBlankAbove(lines, section.line);
-		return lines.join('\n');
-	}
-
-	// Down to 1 sibling: the group is no longer a choice point. Strip the
-	// group's own gather line (and the blank line directly above it, if
-	// any) — its line number is still valid pre-splice math below since
-	// it's re-found against the ALREADY-spliced text.
-	let result = lines.join('\n');
-	const afterRemoval = parseFountain(result);
-	const stillBounds = branchGroupBounds(afterRemoval, groupId);
-	if (stillBounds?.gatherLine !== null && stillBounds?.gatherLine !== undefined) {
-		const l2 = result.split(/\r?\n/);
-		removeLineAndBlankAbove(l2, stillBounds.gatherLine);
-		result = l2.join('\n');
-	}
-	if (remaining.length === 1) {
-		const survivorId = remaining[0].loomId;
-		const reparsed = parseFountain(result);
-		const survivor = reparsed.sections.find((sec) => sec.loomId === survivorId);
-		if (survivor) {
-			const l3 = result.split(/\r?\n/);
-			const tagLine = survivor.line + 1;
-			if (BRANCH_TAG_RE.test(l3[tagLine]?.trim() ?? '')) l3.splice(tagLine, 1);
-			// The printed `>**Title**<` label, and any blank line directly
-			// above it, sit right beneath where the tag was.
-			const { at, isLabel } = labelAfter(l3, survivor.line, false);
-			if (isLabel) removeLineAndBlankAbove(l3, at, survivor.line + 1);
-			result = l3.join('\n');
+	const isChoice = branches.length > 2;
+	const lastGoes = branches[branches.length - 1].loomId === branchId;
+	// From the bottom up, so the lines above keep their numbers.
+	if (!isChoice && gatherLine !== null && !lastGoes) removeLineAndBlankAbove(lines, gatherLine);
+	for (const { line, end, loomId } of [...branches].reverse()) {
+		if (loomId === branchId) {
+			takeOut(lines, line, !isChoice && gatherLine === end ? end + 1 : end);
+		} else if (!isChoice) {
+			lines.splice(line + 1, 1);
+			const { at, isLabel } = labelAfter(lines, line, false);
+			if (isLabel) removeLineAndBlankAbove(lines, at, line + 1);
 		}
 	}
-	return result;
+	return lines.join('\n');
 }
 
-/**
- * Reorders every sibling section sharing ONE branch-point identifier
- * (`= branch: <id>`, byte-identical — this is one decision point's own
- * shared value, never shared with a DIFFERENT decision point even when both
- * use the same identifier+subidentifier combo, which only the trailing
- * number/text disambiguates) to match `orderedSectionIds` exactly — the
- * Scene page's own Outline uses this, scoped to a single decision point: a
- * branch from a DIFFERENT identifier is never touched, mirroring the nav
- * panel's own `branchPoint` grouping (script-view.tsx's `buildNavTree`) —
- * dragging a branch into a different choice point wouldn't have a coherent
- * meaning, so it's simply not offered.
- *
- * Mirrors `reorderScenesInSection` one level further in: each branch's
- * ENTIRE block (its heading through everything nested beneath it, bounded by
- * `nextSectionAtLevel` rather than a fixed level so it works regardless of
- * how deep the branch sits) travels as one unit, captured up front and
- * spliced back in the requested order. A `= gather` line is the GROUP's own
- * closing marker, not any one branch's content, and physically travels
- * along with whichever block currently holds it (the block belonging to
- * whichever branch was ORIGINALLY last) — so it's stripped out of wherever
- * it lands inside the captured blocks and re-appended exactly once, after
- * the whole rebuilt sequence, rather than trusting it to already sit after
- * the NEW last branch.
- */
-export function reorderBranchGroup(text: string, groupId: string, orderedSectionIds: string[]): string | null {
-	const parsed = parseFountain(text);
-	const bounds = branchGroupBounds(parsed, groupId);
-	if (!bounds) return null;
-	const branches = bounds.branches;
+/** Puts the branches of a choice in the order of `orderedIds`, each with everything in it.
+ *  The gather stays behind the last one. */
+export function reorderBranchGroup(text: string, orderedIds: string[]): string | null {
+	const group = branchGroupOf(parseFountain(text), orderedIds[0]);
+	if (!group) return null;
 	const lines = text.split(/\r?\n/);
-	const lastId = branches[branches.length - 1].loomId;
-	// Every branch but the last is already correctly bounded by its next
-	// sibling's own heading (untouched by gather); the last branch's own
-	// capture has to stop at the group's real end (`bounds.end`, gather-
-	// aware) or it would swallow trailing scene text through EOF — the exact
-	// bug `= gather` exists to fix.
-	const trueEnd = (sec: ParsedSection & { loomId: string }) =>
-		sec.loomId === lastId ? bounds.end : (nextSectionAtLevel(parsed, sec.line, sec.level) ?? lines.length);
-
-	const blocks = new Map<string, string[]>(branches.map((sec) => [sec.loomId, lines.slice(sec.line, trueEnd(sec))]));
-	return spliceInOrder(
-		lines,
-		branches[0].line,
-		bounds.end,
-		blocks,
-		branches.map((sec) => sec.loomId),
-		orderedSectionIds,
-		(clean) => {
-			const gatherIdx = clean.findIndex((l) => l.trim() === '= gather');
-			if (gatherIdx !== -1) removeLineAndBlankAbove(clean, gatherIdx);
-			return [...trimTrailingBlankLines(clean), ''];
-		},
-		bounds.gatherLine !== null ? ['= gather', ''] : []
-	);
+	const ids = group.branches.map((b) => b.loomId ?? '');
+	const blocks = new Map(group.branches.map((b) => [b.loomId ?? '', lines.slice(b.line, b.end)]));
+	return spliceInOrder(lines, group.start, group.gatherLine ?? group.end, blocks, ids, orderedIds, (clean) => [...clean, '']);
 }
 
-/**
- * The decision point (its exact `= branch:` value) whose span covers `line`
- * (0-indexed), or `null` if `line` isn't inside any branch group's overall
- * range — the reverse lookup `branchGroupBounds` doesn't provide on its own
- * (that one takes a known group id; this takes an arbitrary document
- * position). Checks the WHOLE group span (`branchGroupBounds`'s gather-
- * inclusive `start`/`end`), not each individual branch's own sub-range, so a
- * right-click landing on the blank line BETWEEN two sibling branches — the
- * group's own visual "joint" in the overlay — still resolves to the
- * enclosing decision point. The modular branch editor's own right-click
- * menu (fountain-field.tsx) uses this to decide whether "Cut branch group"
- * applies at the clicked position.
- */
-export function branchGroupAtLine(parsed: ParsedScript, line: number): string | null {
-	const seen = new Set<string>();
-	for (const sec of parsed.sections) {
-		if (sec.branchGroup === null || seen.has(sec.branchGroup)) continue;
-		seen.add(sec.branchGroup);
-		const bounds = branchGroupBounds(parsed, sec.branchGroup);
-		if (bounds && line >= bounds.start && line < bounds.end) return sec.branchGroup;
-	}
-	return null;
-}
-
-/**
- * Rewrites one decision point's `= branch:` value on EVERY sibling sharing
- * the old value, in one pass — the primitive behind the branch composer's
- * editable Identifier/Subidentifier/Number fields (fountain-field.tsx):
- * every branch within a decision point shares one byte-identical value
- * copied verbatim from branch 1, so an edit always has to move together,
- * mirroring the per-decision-point rewrite `renumberBranchGroups` already
- * does. Returns `null` if nothing in the document currently carries
- * `oldValue` (a stale read racing a concurrent edit).
- */
-export function setBranchTagValue(text: string, oldValue: string, newValue: string): string | null {
-	if (oldValue === newValue) return null;
-	const parsed = parseFountain(text);
+/** Gives a choice another name, written at each of its branches. */
+export function renameBranchGroup(text: string, branchId: string, name: string): string | null {
+	const group = branchGroupOf(parseFountain(text), branchId);
+	if (!group || group.name === name) return null;
 	const lines = text.split(/\r?\n/);
-	let changed = false;
-	for (const sec of parsed.sections) {
-		if (sec.branchGroup !== oldValue) continue;
-		const tagLine = sec.line + 1;
-		if (BRANCH_TAG_RE.test(lines[tagLine]?.trim() ?? '')) {
-			lines[tagLine] = `= branch: ${newValue}`;
-			changed = true;
-		}
-	}
-	return changed ? lines.join('\n') : null;
+	for (const b of group.branches) setBranchTag(lines, b, name);
+	return lines.join('\n');
 }
 
+/** The lines of a new branch: its rows, then one to write on between two empty ones, which
+ *  keep its first and last words apart from the rows. */
+const newBranchLines = (level: number, title: string, id: string, name: string): string[] => [
+	`${'#'.repeat(level)} ${title} [[loom:${id}]]`,
+	`= branch: ${name}`,
+	`>**${title}**<`,
+	'',
+	'',
+	'',
+];
+
 /**
- * Inserts a brand-new branch section — heading, `= branch:` tag, and its own
- * printed `>**Title**<` label — either as a fresh decision point of its own,
- * or as a new sibling joining an EXISTING one. The label is written directly
- * here rather than left for `applyBranchLabels` to backfill: a caller going
- * through `editScriptAndSync` never runs that pass (see that function's own
- * doc comment for why it was added there for a RENAME instead of relying on
- * this function).
- *
- * `anchor: { line }` (a brand-new decision point, a `new-group` draft):
- * inserts right AFTER `line` — the empty line the user right-clicked to
- * create it, itself left untouched so it keeps serving as the required
- * blank line before the new heading. Gets its own `= gather` immediately
- * (own doc comment on the `'line' in anchor` branch below has the full
- * reasoning — it terminates the new section's span so it can't swallow
- * whatever scene prose already followed the cursor) even though a single
- * branch isn't really a choice point yet; `removeBranchFromGroup` strips it
- * back out if the branch never gets a sibling. Heading level is fixed at 3
- * (`###`), matching every existing decision point in real use (branches
- * always sit nested inside a scene's own body, never at the act/section
- * level).
- *
- * `anchor: { afterGroupId }` (`new-branch`, joining an existing decision
- * point — `fields.branchValue` is expected to already equal `afterGroupId`
- * verbatim, copied by the caller from branch 1's own value, never composed
- * fresh here): if the group already has a `= gather` line, the new branch
- * lands right before it, becoming the new last branch; if this is the
- * group's SECOND branch (no gather exists yet), the new block lands right
- * after the first branch's own content and a fresh `= gather` is appended
- * immediately after it — the one moment a gather is created, mirroring
- * `= gather`'s own "no gather until 2 branches" rule on the insert side.
- * Matches the group's own existing heading level (`bounds.branches[0].level`),
- * never a fixed one, so joining a group nested at some other depth still
- * lines up with its siblings.
- *
- * Returns `null` when the anchor doesn't resolve — an unknown
- * `afterGroupId`, most likely a stale draft racing a concurrent edit.
+ * Writes a new branch. `{ line, name }` begins a choice under the empty line `line`;
+ * `{ beside }` adds one more to the choice of the branch with that id, behind the last one
+ * and as deep. A choice gets its gather with its first branch: without it, the text below
+ * would count as that branch's own. Null when the place isn't there any more.
  */
 export function insertBranch(
 	text: string,
-	anchor: { line: number } | { afterGroupId: string },
-	fields: {
-		title: string;
-		branchValue: string;
-	}
+	anchor: { line: number; name: string } | { beside: string },
+	title: string
 ): string | null {
 	const parsed = parseFountain(text);
-	const id = freshLoomId(allLoomIds(parsed));
-	const title = fields.title.trim();
-	const label = `>**${title}**<`;
-
-	if ('line' in anchor) {
-		const lines = text.split(/\r?\n/);
-		if (anchor.line < 0 || anchor.line > lines.length) return null;
-		// A `= gather` right away, even though a single branch isn't a choice
-		// point yet: without it the new `###` section's span runs to the next
-		// same-or-higher heading or EOF and swallows whatever scene prose sits
-		// below the cursor. `removeBranchFromGroup` strips the gather again
-		// once a group is down to 0 or 1 branch.
-		// No blank line between the tag and the label — they sit adjacent
-		// (`collapseBranchBlankLines` normalizes a script that has one).
-		const heading = `### ${title} [[loom:${id}]]`;
-		const block = [heading, `= branch: ${fields.branchValue}`, label, ...EMPTY_BRANCH_BODY, '= gather', ''];
-		const needsBlank = (lines[anchor.line] ?? '').trim() !== '';
-		lines.splice(anchor.line + 1, 0, ...(needsBlank ? [''] : []), ...block);
-		return lines.join('\n');
-	}
-
-	const bounds = branchGroupBounds(parsed, anchor.afterGroupId);
-	if (!bounds) return null;
-	const level = bounds.branches[0].level;
-	const heading = `${'#'.repeat(level)} ${title} [[loom:${id}]]`;
-	const tag = `= branch: ${fields.branchValue}`;
 	const lines = text.split(/\r?\n/);
-
-	if (bounds.gatherLine !== null) {
-		const insertAt = bounds.gatherLine;
-		const needsLeadingBlank = lines[insertAt - 1]?.trim() !== '';
-		lines.splice(insertAt, 0, ...(needsLeadingBlank ? [''] : []), heading, tag, label, ...EMPTY_BRANCH_BODY);
-		return lines.join('\n');
-	}
-
-	const insertAt = bounds.end;
-	const needsLeadingBlank = insertAt > 0 && lines[insertAt - 1]?.trim() !== '';
-	lines.splice(insertAt, 0, ...(needsLeadingBlank ? [''] : []), heading, tag, label, ...EMPTY_BRANCH_BODY, '= gather', '');
+	const group = 'beside' in anchor ? branchGroupOf(parsed, anchor.beside) : null;
+	const name = 'beside' in anchor ? group?.name : anchor.name;
+	const at = 'beside' in anchor ? (group?.gatherLine ?? group?.end ?? -1) : anchor.line + 1;
+	if (name === undefined || at < 1 || at > lines.length) return null;
+	const id = freshLoomId(allLoomIds(parsed));
+	const branch = newBranchLines(group?.branches[0].level ?? 3, title.trim(), id, name);
+	const gather = group && group.gatherLine !== null ? [] : ['= gather', ''];
+	lines.splice(at, 0, ...(lines[at - 1].trim() !== '' ? [''] : []), ...branch, ...gather);
 	return lines.join('\n');
 }
 
-/** Placeholder `= branch:` combo segments a typed-into-existence branch
- *  (`promoteTypedBranch`, below) is born with — genuinely meant to be
- *  overwritten immediately (the caller auto-focuses+selects the Identifier
- *  field the instant the group renders), never a "good" value on its own. */
-const TYPED_BRANCH_PLACEHOLDER_IDENTIFIER = 'ID';
-const TYPED_BRANCH_PLACEHOLDER_SUBIDENTIFIER = 'SUB';
-
 /**
- * Promotes a manually hand-typed, not-yet-tagged section heading directly
- * followed by a bare `= branch:` line (nothing after the colon yet) into a
- * real, fully-formed branch group — the write half of "just finished typing
- * `= branch:` under a heading" (fountain-field.tsx's own auto-detect
- * trigger, the one piece of evidence needed to know the user wants a
- * branch there). `headingLine0`/`level` are the heading's own 0-based line
- * and `#` depth; the very next line is assumed to be the bare tag (the
- * caller, watching the CM6 transaction that just landed the colon, already
- * confirmed this exact shape before calling — re-validated here too via the
- * `headingLine0 + 1 >= lines.length` bound, same defensive posture every
- * other id-issuing op in this file takes).
- *
- * REPLACES both raw lines in place with the same shape `insertBranch`'s own
- * "new group" template produces (own doc comment above) — id, immediate
- * `= gather`, everything — so the result is indistinguishable from the
- * right-click "Create new branch" flow's own output, just sourced from
- * already-typed text instead of a fresh insertion point. Not a
- * remove-then-delegate-to-`insertBranch` wrapper: that function's own
- * `{ line }` anchor only ever inserts AFTER a given line, which can't
- * express "replace these two lines" — including the `headingLine0 === 0`
- * case (a branch typed as literally the first line of a scene's body),
- * which has no "line before" to anchor after at all.
- *
- * The combo value is a placeholder (`TYPED_BRANCH_PLACEHOLDER_IDENTIFIER`/
- * `_SUBIDENTIFIER`), never left blank — `BRANCH_TAG_RE` requires a non-empty
- * value for the section to parse as tagged at all, and the embedded widget
- * only renders chrome for an already-tagged group, so SOME value has to
- * exist immediately. Its own NUMBER segment still goes through
- * `nextComboNumber` against that same placeholder prefix (not a fixed
- * `'01'`) specifically so several branches typed into existence in a row
- * without any of them being edited yet get DIFFERENT combo values —
- * a fixed placeholder would make them all share one literal `= branch:`
- * string, which is exactly what group MEMBERSHIP is keyed on (exact value
- * equality), silently merging unrelated decision points into one.
- *
- * Returns the new text AND the freshly assigned section id — the caller
- * needs the id synchronously (no disk round-trip here at all, unlike every
- * OTHER branch mutation in this codebase; see fountain-field.tsx's own doc
- * comment on why this one has to stay a same-tick CM6 transaction) to know
- * which group's own Identifier field to auto-focus once the embedded
- * decorations rebuild.
+ * Turns a heading and the `= branch:` just typed under it into the first branch of a choice,
+ * the same lines `insertBranch` writes, in their place. It gets a stand-in name, since a
+ * branch needs one to count as one; the caller puts the cursor in the field for it. `id` is
+ * the new branch's.
  */
 export function promoteTypedBranch(
 	text: string,
@@ -2490,17 +2248,9 @@ export function promoteTypedBranch(
 	const lines = text.split(/\r?\n/);
 	if (headingLine0 < 0 || headingLine0 + 1 >= lines.length) return null;
 	const parsed = parseFountain(text);
-	const seen = allLoomIds(parsed);
-	const id = freshLoomId(seen);
-	const trimmedTitle = title.trim();
-	const label = `>**${trimmedTitle}**<`;
-	const comboKey = branchComboKey(
-		`${TYPED_BRANCH_PLACEHOLDER_IDENTIFIER}-${TYPED_BRANCH_PLACEHOLDER_SUBIDENTIFIER}-1`
-	);
-	const branchValue = `${comboKey}-${nextComboNumber(parsed, comboKey)}`;
-	const heading = `${'#'.repeat(Math.max(1, level))} ${trimmedTitle} [[loom:${id}]]`;
-	const block = [heading, `= branch: ${branchValue}`, label, ...EMPTY_BRANCH_BODY, '= gather', ''];
-	lines.splice(headingLine0, 2, ...block);
+	const id = freshLoomId(allLoomIds(parsed));
+	const name = `ID-SUB-${nextComboNumber(parsed, 'ID-SUB')}`;
+	lines.splice(headingLine0, 2, ...newBranchLines(Math.max(1, level), title.trim(), id, name), '= gather', '');
 	return { text: lines.join('\n'), id };
 }
 
@@ -2528,105 +2278,38 @@ export function collapseBranchBlankLines(text: string): string {
 	return lines.join('\n');
 }
 
-/**
- * Captures a whole decision point — every sibling branch AND its own
- * `= gather` line if it has one (`branchGroupBounds`'s gather-inclusive
- * `end`) — as one block, and removes it from the document. The write half
- * of "Cut branch group": `cut` is what the caller stashes in its own
- * in-memory clipboard (deliberately never the OS clipboard — see the
- * feature's own plan doc for why), `text` is what gets written back. No
- * renumbering of what's left behind here — the next commit's own
- * `renumberBranchGroups` cascade closes whatever gap this leaves on its own.
- */
-export function cutBranchGroup(text: string, groupId: string): { text: string; cut: string } | null {
-	const parsed = parseFountain(text);
-	const bounds = branchGroupBounds(parsed, groupId);
-	if (!bounds) return null;
+/** Takes a whole choice out, its gather included: the text without it, and what was cut. */
+export function cutBranchGroup(text: string, branchId: string): { text: string; cut: string } | null {
+	const group = branchGroupOf(parseFountain(text), branchId);
+	if (!group) return null;
 	const lines = text.split(/\r?\n/);
-	const block = trimTrailingBlankLines(lines.slice(bounds.start, bounds.end));
-	lines.splice(bounds.start, bounds.end - bounds.start);
-	return { text: lines.join('\n'), cut: block.join('\n') };
+	const cut = trimTrailingBlankLines(takeOut(lines, group.start, group.end)).join('\n');
+	return { text: lines.join('\n'), cut };
 }
 
 /**
- * Reads a whole decision point's block exactly like `cutBranchGroup` does
- * (see its own doc comment for exactly what that span includes) WITHOUT
- * removing it from the document — the read half of "Copy branch group",
- * feeding the same in-memory branch clipboard `cutBranchGroup` already
- * writes into. Renumbering/re-idding a colliding paste happens entirely at
- * PASTE time (`pasteBranchGroup`, below) — this just hands back the source
- * text unchanged, identical to what a cut of the same group would have
- * produced.
+ * A pasted text made to fit between `before` and `after`. A choice in it gets an empty line
+ * on both sides, a gather if it has none, and an id for each branch. Null inside another
+ * choice, which it would cut in two; branches of that same choice may go in. Writing goes
+ * on behind the text that's returned.
  */
-export function copyBranchGroup(text: string, groupId: string): string | null {
-	const parsed = parseFountain(text);
-	const bounds = branchGroupBounds(parsed, groupId);
-	if (!bounds) return null;
-	const lines = text.split(/\r?\n/);
-	return trimTrailingBlankLines(lines.slice(bounds.start, bounds.end)).join('\n');
-}
+export function pasteIntoScript(before: string, pasted: string, after: string): string | null {
+	const parsed = parseFountain(pasted);
+	const groups = branchGroups(parsed);
+	if (groups.length === 0) return pasted;
+	const around = branchGroupAtLine(parseFountain(before + after), before.split('\n').length - 1);
+	const joins = groups.every((g) => g.name === around?.name && g.gatherLine === null);
+	if (around && !joins) return null;
 
-/**
- * Splices a previously cut-or-copied decision point block back in right
- * after `line`. Returns `null` when `line` no longer points at an empty
- * line by the time this runs (a concurrent edit landed between the
- * right-click and the paste) — the caller Notices this.
- *
- * **Collision handling (what makes "Copy" safe)**: a CUT already removed the
- * source, so its `= branch:` value and section ids are unique and travel
- * verbatim. A COPY leaves the source in place, and two stretches claiming
- * the same `= branch:` value would merge into one decision point
- * (`branchGroupBounds` groups by exact value) with duplicate loom ids. So
- * when the block's own value still exists in the document: a numbered value
- * (`IDENTIFIER-SUBIDENTIFIER-<N>`) is bumped to the next free number
- * (`nextComboNumber`); a hand-typed text value is left as is (there's no
- * "next" — `renumberBranchGroups` tolerates the same gap). Every branch
- * section gets a fresh `[[loom:<id>]]` either way.
- *
- * **Two trailing blank lines + `cursorLine`**: text needs an empty line between
- * it and the gather above, so the cursor goes on the farther one (0-based,
- * whole-document).
- */
-export function pasteBranchGroup(
-	text: string,
-	line: number,
-	block: string
-): { text: string; cursorLine: number } | null {
-	const lines = text.split(/\r?\n/);
-	if (line < 0 || line >= lines.length || lines[line].trim() !== '') return null;
-
-	const parsed = parseFountain(text);
-	const blockParsed = parseFountain(block);
-	const branches = blockParsed.sections.filter((s) => s.branchGroup !== null);
-	const value = branches[0]?.branchGroup ?? null;
-
-	let finalBlock = block;
-	if (value !== null && parsed.sections.some((s) => s.branchGroup === value)) {
-		const blockLines = block.split(/\r?\n/);
-		const comboKey = branchComboKey(value);
-		if (branchNumber(value) !== null) {
-			const newValue = `${comboKey}-${nextComboNumber(parsed, comboKey)}`;
-			for (const sec of branches) {
-				const tagLine = sec.line + 1;
-				if (BRANCH_TAG_RE.test(blockLines[tagLine]?.trim() ?? '')) {
-					blockLines[tagLine] = `= branch: ${newValue}`;
-				}
-			}
-		}
-		const seen = allLoomIds(parsed);
-		for (const sec of branches) {
-			if (sec.loomId === null) continue;
-			const fresh = freshLoomId(seen);
-			seen.add(fresh);
-			blockLines[sec.line] = blockLines[sec.line].replace(`[[loom:${sec.loomId}]]`, `[[loom:${fresh}]]`);
-		}
-		finalBlock = blockLines.join('\n');
+	let text = pasted;
+	if (/^\s*#/.test(pasted) && before.trim() !== '') {
+		const breaks = (/\s*$/.exec(before)?.[0].split('\n').length ?? 1) - 1;
+		text = '\n'.repeat(Math.max(0, 2 - breaks)) + pasted.trimStart();
 	}
-
-	const blockLinesFinal = finalBlock.split(/\r?\n/);
-	lines.splice(line + 1, 0, ...blockLinesFinal, '', '');
-	const cursorLine = line + 1 + blockLinesFinal.length + 1;
-	return { text: lines.join('\n'), cursorLine };
+	const endless = joins ? 0 : groups.filter((g) => g.gatherLine === null && g.end === parsed.lineCount).length;
+	if (endless > 0) text = text.trimEnd() + '\n\n= gather'.repeat(endless);
+	if (isGatherText(/\n=([^\n]*)$/.exec(text.trimEnd())?.[1] ?? '')) text = `${text.trimEnd()}\n\n`;
+	return stampMissingIds(text, parseFountain(text).sections.filter((s) => s.branchGroup !== null)).text;
 }
 
 /** The line after a branch's heading, `= branch:` tag and printed title
@@ -2649,17 +2332,16 @@ export function branchRowRuns(text: string): { first: number; last: number; whol
 		if (before?.whole === whole && before.last + 1 === first) before.last = last;
 		else runs.push({ first, last, whole });
 	};
-	for (const group of new Set(parsed.sections.map((s) => s.branchGroup))) {
-		const bounds = group === null ? null : branchGroupBounds(parsed, group);
-		if (!bounds) continue;
-		const whole: [number, number] = [bounds.start, bounds.end - 1];
-		bounds.branches.forEach(({ line }, i) => {
-			const next = bounds.branches[i + 1]?.line ?? bounds.gatherLine ?? bounds.end;
-			const label = Math.min(branchLabelEndLine(lines, line), next) - 1;
-			const labelled = label > line + 1 && /^>.*<$/.test(lines[label].trim());
-			add(line, labelled ? label : line + 1, whole);
-		});
-		if (bounds.gatherLine !== null) add(bounds.gatherLine, bounds.gatherLine, whole);
+	for (const { branches, start, end, gatherLine } of branchGroups(parsed)) {
+		const whole: [number, number] = [start, end - 1];
+		// One without an id has no rows yet: it was pasted or typed as text just now.
+		const drawn = branches.filter((b) => b.loomId !== null);
+		for (const branch of drawn) {
+			const label = Math.min(branchLabelEndLine(lines, branch.line), branch.end) - 1;
+			const labelled = label > branch.line + 1 && /^>.*<$/.test(lines[label].trim());
+			add(branch.line, labelled ? label : branch.line + 1, whole);
+		}
+		if (gatherLine !== null && drawn.length > 0) add(gatherLine, gatherLine, whole);
 	}
 	return runs;
 }
@@ -2725,7 +2407,7 @@ export function actOrderKeepingBreaks(entries: TopLevelEntry[], orderedActIds: s
  * Shared splice-rebuild behind `reorderTopSections`/`reorderTopLevelEntries`:
  * captures every top-level entry's block UP FRONT (an act through
  * `nextTopSectionLine` — scenes and nested structure included — a page break
- * just its own single line), removes the WHOLE span from the first entry
+ * with any note before its act), removes the WHOLE span from the first entry
  * through the last in ONE bounded splice, then reinserts every block in
  * `order`. Entries this parse found but `order` omits keep their original
  * relative position, appended after the ones that were placed.
@@ -2737,12 +2419,8 @@ function rebuildTopLevel(text: string, parsed: ParsedScript, order: string[]): s
 	const lineOf = new Map<string, number>();
 	for (const sec of parsed.sections) if (sec.level === 1 && sec.loomId) lineOf.set(sec.loomId, sec.line);
 	for (const pb of parsed.pageBreaks) if (pb.loomId) lineOf.set(pb.loomId, pb.line);
-	const kindOf = new Map(entries.map((e) => [e.id, e.kind]));
 
-	const blockEnd = (id: string): number => {
-		const line = lineOf.get(id) as number;
-		return kindOf.get(id) === 'act' ? (nextTopSectionLine(parsed, line) ?? lines.length) : line + 1;
-	};
+	const blockEnd = (id: string): number => nextTopSectionLine(parsed, lineOf.get(id) as number) ?? lines.length;
 
 	const sorted = entries.slice().sort((a, b) => (lineOf.get(a.id) as number) - (lineOf.get(b.id) as number));
 	const blocks = new Map<string, string[]>(
@@ -2811,7 +2489,7 @@ export function reorderTopSections(text: string, orderedSectionIds: string[]): s
  * one scene carries a number, every scene from the very start of the script
  * through the last currently-numbered scene is treated as part of that
  * scheme (including scenes that had no number yet, e.g. one just inserted
- * before today's `#1#`) and renumbered 1..N in document order. A scene AFTER
+ * before `#1#`) and renumbered 1..N in document order. A scene AFTER
  * the last numbered one is left alone — the numbered zone never grows past
  * where the writer has actually placed a number.
  */

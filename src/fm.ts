@@ -1,4 +1,5 @@
-import type { App, TFile } from 'obsidian';
+import { type App, Notice, type TFile } from 'obsidian';
+import { t } from './i18n';
 import { FM } from './types';
 
 /**
@@ -60,8 +61,8 @@ export function clearFmKeys(fm: Record<string, unknown>, ...names: string[]): vo
 	}
 }
 
-/** Edits a loom list key: reads it under any casing (a non-array reads as
- *  empty), hands a copy to `apply` — which may mutate it or return a
+/** Edits a loom list key: reads it under any casing (a value on its own
+ *  counts as a list of one), hands a copy to `apply` — which may mutate it or return a
  *  replacement — and writes the result back under the loom key. */
 export function editLoomList(
 	fm: Record<string, unknown>,
@@ -69,7 +70,7 @@ export function editLoomList(
 	apply: (arr: unknown[]) => unknown[] | void
 ): void {
 	const cur = fmValue(fm, key);
-	const arr = Array.isArray(cur) ? [...(cur as unknown[])] : [];
+	const arr: unknown[] = Array.isArray(cur) ? [...(cur as unknown[])] : cur === undefined || cur === null || cur === '' ? [] : [cur];
 	setLoomKey(fm, key, apply(arr) ?? arr);
 }
 
@@ -78,6 +79,15 @@ export function appendLoomList(fm: Record<string, unknown>, key: string, value: 
 	editLoomList(fm, key, (arr) => {
 		arr.push(value);
 	});
+}
+
+/** An entry of a list of session notes or objectives, as a copy to read or edit.
+ *  One written by hand as plain text counts as its `textKey`: every entry has
+ *  to be there, since they're edited by their place in the list. */
+export function entryObject(raw: unknown, textKey: 'text' | 'name'): Record<string, unknown> {
+	return typeof raw === 'object' && raw !== null
+		? { ...(raw as Record<string, unknown>) }
+		: { [textKey]: typeof raw === 'string' ? raw : '' };
 }
 
 /** A fresh session-note entry: empty text, stamped with the current time
@@ -98,27 +108,31 @@ export function involveInFirstNote(
 			arr.push(newNoteEntry('', { [key]: links }));
 			return;
 		}
-		const first = arr[0];
-		const note: Record<string, unknown> =
-			typeof first === 'object' && first !== null
-				? { ...(first as Record<string, unknown>) }
-				: { session: '', text: typeof first === 'string' ? first : '' };
+		const note = entryObject(arr[0], 'text');
 		note[key] = [...(Array.isArray(note[key]) ? (note[key] as unknown[]) : []), ...links];
 		arr[0] = note;
 	});
 }
 
-/** `processFrontMatter` on the note at `path`; resolves false when there is
- *  no such file. Rejects if the write itself fails. */
+/** `processFrontMatter` on the note at `path`. One that fails says so
+ *  (`failed`). Resolves false when nothing was written: it failed, or there is
+ *  no such file. */
 export async function writeFmAt(
 	app: App,
 	path: string,
-	apply: (fm: Record<string, unknown>) => void
+	apply: (fm: Record<string, unknown>) => void,
+	failed = t('view.entity.common.saveFailed')
 ): Promise<boolean> {
 	const file = app.vault.getFileByPath(path);
 	if (!file) return false;
-	await app.fileManager.processFrontMatter(file, apply);
-	return true;
+	try {
+		await app.fileManager.processFrontMatter(file, apply);
+		return true;
+	} catch (e) {
+		console.error('Loom Loom: could not save a note', e);
+		new Notice(failed);
+		return false;
+	}
 }
 
 /** Matches a note's leading frontmatter block with the blank lines after it
@@ -130,11 +144,14 @@ export function stripFrontmatter(text: string): string {
 	return text.replace(FRONTMATTER_RE, '');
 }
 
-/** Replaces a note's body, keeping its frontmatter block as-is. */
+/** Replaces a note's body, keeping its frontmatter block as-is. Empty lines on top count as
+ *  part of that block, as in `stripFrontmatter`. */
 export async function writeNoteBody(app: App, file: TFile, body: string): Promise<void> {
 	await app.vault.process(file, (data) => {
 		const m = FRONTMATTER_RE.exec(data);
-		return (m ? m[0] : '') + body;
+		if (!m) return body;
+		// The closing `---` may be the last thing in the file, with no line break behind it.
+		return m[0] + (m[0].endsWith('\n') ? '' : '\n') + body.replace(/^(?:[ \t]*\r?\n)+/, '');
 	});
 }
 

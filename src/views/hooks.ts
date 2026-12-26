@@ -1,6 +1,10 @@
-import { Dispatch, SetStateAction, useCallback, useEffect, useState, useSyncExternalStore } from 'react';
-import type { App } from 'obsidian';
+import { Dispatch, Fragment, type ReactNode, SetStateAction, createElement, useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { type App, Scope, type View } from 'obsidian';
+import { Transaction } from '@codemirror/state';
+import type { EditorView } from '@codemirror/view';
 import { LoomIndexer, ProjectDef } from '../indexer';
+import { readVaultFile } from '../write-queue';
+import { changeUnderFields, changesTo } from './annotation-cm6';
 
 /**
  * Subscribes a component to index changes; returns the index version so any
@@ -15,6 +19,31 @@ export function useIndexVersion(indexer: LoomIndexer): number {
 		[indexer]
 	);
 	return useSyncExternalStore(subscribe, () => indexer.version);
+}
+
+/** Remounts a page once its project turns up: a tab can open before the project
+ *  is there (still syncing), and effects that ran without it never run again. */
+export function PerProject({ indexer, root, children }: { indexer: LoomIndexer; root: string | null; children: ReactNode }) {
+	useIndexVersion(indexer);
+	return createElement(Fragment, { key: `${root ?? ''}:${resolveProject(indexer, root) !== null}` }, children);
+}
+
+/** Keys for a whole page, as Obsidian hands them out: only while the page is in
+ *  front, and not those a menu or a dialog takes; keys typed in a field are left
+ *  out here. A listener on the document would hear the keys of every other tab
+ *  too, since pages in the background stay mounted. */
+export function usePageKeys(view: View, onKey: (e: KeyboardEvent) => void): void {
+	const latest = useRef(onKey);
+	latest.current = onKey;
+	useEffect(() => {
+		const scope = (view.scope ??= new Scope(view.app.scope));
+		const handler = scope.register(null, null, (e) => {
+			const at = e.targetNode;
+			if (at?.instanceOf(HTMLElement) && (at.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(at.tagName))) return;
+			latest.current(e);
+		});
+		return () => scope.unregister(handler);
+	}, [view]);
 }
 
 /**
@@ -68,11 +97,74 @@ export function useRememberedScroll(key: string | null): (el: HTMLElement | null
 	);
 }
 
+/** Whether the cursor stands in the text of a scene or chapter, also while another app
+ *  is in front: what's written there may be half a name or half a heading. */
+export const isWriting = (): boolean => !!activeDocument.activeElement?.closest('.loom-scene-script .cm-editor');
+
+/** Calls `run` when `needed` and the user is here to see it: at once, or when they come
+ *  back to the window of `el`. What another app or a sync brings in is left alone until
+ *  then, so of two machines with the project open only one answers it. */
+export function useWhenBack(needed: boolean, el: HTMLElement, run: () => void): void {
+	const latest = useRef(run);
+	latest.current = run;
+	useEffect(() => {
+		if (!needed) return;
+		const { win } = el;
+		const check = () => {
+			if (win.document.hasFocus() && !isWriting()) latest.current();
+		};
+		check();
+		win.addEventListener('focus', check);
+		return () => win.removeEventListener('focus', check);
+	}, [needed, el]);
+}
+
+/**
+ * Keeps an editor in step with `value`. What's typed in it comes back as the file has it (a
+ * number put right, an empty line less), and that waits until the cursor has been gone for a
+ * moment. A change made anywhere else comes in at once, or the next key would write over it:
+ * `elsewhere` goes up with each of those. Without it nothing is typed here.
+ */
+export function useStoredText(viewRef: { current: EditorView | null }, value: string, elsewhere?: number): void {
+	const last = useRef({ value, elsewhere });
+	useEffect(() => {
+		const view = viewRef.current;
+		const typed = elsewhere !== undefined && (elsewhere === last.current.elsewhere || value === last.current.value);
+		last.current = { value, elsewhere };
+		if (!view) return;
+		const take = () => {
+			const current = view.state.doc.toString();
+			if (current === value) return;
+			changeUnderFields(view, {
+				changes: changesTo(current, value),
+				filter: false,
+				// Tells the field's own listener that this isn't typing.
+				userEvent: 'loom.externalSync',
+				// Tidying up what was typed is no step to undo.
+				annotations: typed ? Transaction.addToHistory.of(false) : [],
+			});
+		};
+		if (!typed) return take();
+		const { win } = view.dom;
+		let timer = 0;
+		const wait = () => {
+			win.clearTimeout(timer);
+			timer = win.setTimeout(() => !view.hasFocus && take(), 500);
+		};
+		wait();
+		view.contentDOM.addEventListener('blur', wait);
+		return () => {
+			win.clearTimeout(timer);
+			view.contentDOM.removeEventListener('blur', wait);
+		};
+	}, [value, elsewhere]);
+}
+
 /** The text of the vault file at `path`, re-read whenever that file is
  *  modified, created or deleted; null while it doesn't exist (or `path` is
  *  null). Reads with `vault.read`, never `cachedRead` — a 'modify' event for
  *  a write this session just made can fire before the read cache catches up. */
-export function useVaultFileText(app: App, path: string | null): string | null {
+export function useVaultFileText(app: App, path: string | null, onRead?: (text: string) => void): string | null {
 	const [text, setText] = useState<string | null>(null);
 	useEffect(() => {
 		if (path === null) {
@@ -86,7 +178,8 @@ export function useVaultFileText(app: App, path: string | null): string | null {
 				setText(null);
 				return;
 			}
-			void app.vault.read(file).then((raw) => {
+			void readVaultFile(app, file).then((raw) => {
+				onRead?.(raw);
 				if (!cancelled) setText(raw);
 			});
 		};

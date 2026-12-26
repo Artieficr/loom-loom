@@ -149,7 +149,9 @@ function pdfString(text: string): string {
 }
 
 const MARK = /\p{M}/u;
-const WIDE = /[\p{Script=Han}\p{Script=Hangul}\p{Script=Hiragana}\p{Script=Katakana}\u3000-\u303f\uff01-\uff60]/u;
+const WIDE_LETTERS =
+	'\\p{Script=Han}\\p{Script=Hangul}\\p{Script=Hiragana}\\p{Script=Katakana}\\u3000-\\u303f\\uff01-\\uff60';
+const WIDE = new RegExp(`[${WIDE_LETTERS}]`, 'u');
 
 /** How many Courier columns text takes up: a combining mark adds none, and an
  *  East Asian character is a full em wide.
@@ -225,7 +227,14 @@ interface PdfPage {
 	elements: FountainElement[];
 }
 
-function layoutElement(element: FountainElement, top: number): { lines: PdfLine[]; height: number } {
+/** An element's lines, counted down from the element's own top. */
+interface Laid {
+	element: FountainElement;
+	lines: PdfLine[];
+	height: number;
+}
+
+function layoutElement(element: FountainElement): Laid {
 	const spec = LAYOUT[element.type] ?? LAYOUT.action;
 	const text = styledText(elementText(element));
 	const upper = element.type === 'scene-heading' || element.type === 'character' || element.type === 'transition';
@@ -235,21 +244,42 @@ function layoutElement(element: FountainElement, top: number): { lines: PdfLine[
 		let x = MARGIN_LEFT + spec.indent;
 		if (spec.align === 'right') x = MARGIN_LEFT + TEXT_W - columns(line.text) * CHAR_W;
 		else if (spec.align === 'center') x = MARGIN_LEFT + (TEXT_W - columns(line.text) * CHAR_W) / 2;
-		lines.push({ x, y: top - i * LINE_H, ...line });
+		lines.push({ x, y: -i * LINE_H, ...line });
 	});
 	// Production scene number: right margin, same row as the heading — never
 	// part of the wrapped heading text itself. Shown as a plain number (the
 	// `#…#` in the source is Fountain markup, not print convention).
 	if (element.type === 'scene-heading' && element.sceneNumber) {
 		const label = element.sceneNumber;
-		lines.push({ x: MARGIN_LEFT + TEXT_W - label.length * CHAR_W, y: top, text: label });
+		lines.push({ x: MARGIN_LEFT + TEXT_W - label.length * CHAR_W, y: 0, text: label });
 	}
-	return { lines, height: wrapped.length * LINE_H };
+	return { element, lines, height: wrapped.length * LINE_H };
 }
 
 /** Elements that hug the one below them (a cue must not be orphaned from its dialogue). */
 function isTight(type: string): boolean {
 	return type === 'character' || type === 'parenthetical';
+}
+
+/** A mention counts as one word; writing without spaces is cut between letters. */
+const WORD = new RegExp(`(?:@\\[[^\\]]*\\]|[^\\s${WIDE_LETTERS}])+|[${WIDE_LETTERS}]`, 'gu');
+
+/** Cuts a passage after the last word that still fits into `height`.
+ *  ponytail: bold or italics running over the cut print their marks. */
+function cutElement(element: FountainElement, height: number): [FountainElement, FountainElement] | null {
+	const { text } = element;
+	const words = [...text.matchAll(WORD)].map((m) => m.index);
+	if (words.length < 2) return null;
+	const upTo = (word: number) => ({ ...element, text: text.slice(0, words[word]).trimEnd() });
+	let fits = 1;
+	let over = words.length;
+	while (over - fits > 1) {
+		const middle = (fits + over) >> 1;
+		if (layoutElement(upTo(middle)).height <= height) fits = middle;
+		else over = middle;
+	}
+	const line = element.line + text.slice(0, words[fits]).split('\n').length - 1;
+	return [upTo(fits), { ...element, text: text.slice(words[fits]), line }];
 }
 
 /**
@@ -259,45 +289,55 @@ function isTight(type: string): boolean {
  * estimate from a line budget, while this is the real typeset geometry, and the
  * two must not disagree inside the file the user actually sends out.
  *
- * Walks `parsed.elements` directly rather than `paginate()` (which drops
- * `page-break` entirely for the soft/estimated pagination) — a `===` line has
- * to force a real page break here, or the syntax would do nothing in the file
- * the user actually exports.
+ * A `===` line forces a real page break here (the parser's estimate skips it).
  */
 function layoutPages(parsed: ParsedScript): PdfPage[] {
 	const pages: PdfPage[] = [];
 	let current: PdfPage = { lines: [], elements: [] };
 	let y = PAGE_H - MARGIN_TOP;
-	const bottom = MARGIN_BOTTOM;
-
 	const newPage = () => {
 		pages.push(current);
 		current = { lines: [], elements: [] };
 		y = PAGE_H - MARGIN_TOP;
 	};
+	const room = () => y - MARGIN_BOTTOM;
+	const place = ({ element, lines, height }: Laid): void => {
+		const cut = height > room() ? cutElement(element, room()) : null;
+		if (cut) {
+			place(layoutElement(cut[0]));
+			newPage();
+			place(layoutElement(cut[1]));
+			return;
+		}
+		for (const line of lines) current.lines.push({ ...line, y: y + line.y });
+		current.elements.push(element);
+		y -= height + (isTight(element.type) ? 0 : LINE_H);
+	};
 
 	const flat = parsed.elements.filter((e) => e.type !== 'section' && e.type !== 'synopsis');
 	for (let i = 0; i < flat.length; i++) {
-		const element = flat[i];
-		if (element.type === 'page-break') {
+		if (flat[i].type === 'page-break') {
 			// Forces a break even mid-page; an empty resulting page is dropped
 			// by the filter below, same as a page with no content ever gets one.
 			if (current.lines.length > 0) newPage();
 			continue;
 		}
-		let { lines, height } = layoutElement(element, y);
-		// Keep a character cue with what follows it.
-		let need = height;
-		if (isTight(element.type) && i + 1 < flat.length && flat[i + 1].type !== 'page-break') {
-			need += layoutElement(flat[i + 1], y).height;
+		// A heading stays with what follows it, a cue and its aside with the speech.
+		const block = [layoutElement(flat[i])];
+		let last = block[0].height;
+		let need = last;
+		for (let next = flat[i + 1]; next && next.type !== 'page-break'; next = flat[i + block.length]) {
+			const before = block[block.length - 1].element.type;
+			if (before !== 'scene-heading' && !isTight(before)) break;
+			block.push(layoutElement(next));
+			last = block[block.length - 1].height;
+			need += last + (isTight(before) ? 0 : LINE_H);
 		}
-		if (y - need < bottom && current.lines.length > 0) {
-			newPage();
-			({ lines, height } = layoutElement(element, y));
-		}
-		current.lines.push(...lines);
-		current.elements.push(element);
-		y -= height + (isTight(element.type) ? 0 : LINE_H);
+		// What no page can hold starts right here, given room for its first lines.
+		if (need > PAGE_H - MARGIN_TOP - MARGIN_BOTTOM) need += Math.min(last, 3 * LINE_H) - last;
+		if (need > room() && current.lines.length > 0) newPage();
+		block.forEach(place);
+		i += block.length - 1;
 	}
 	pages.push(current);
 	return pages.filter((p, i) => p.lines.length > 0 || i === 0);
@@ -307,29 +347,26 @@ function layoutPages(parsed: ParsedScript): PdfPage[] {
  *  contact and draft date in the lower left, exactly as a script is submitted. */
 function titlePageLines(title: TitlePage): PdfLine[] {
 	const lines: PdfLine[] = [];
-	const centre = (s: Styled, y: number) => {
-		lines.push({ x: (PAGE_W - columns(s.text) * CHAR_W) / 2, y, ...s });
-	};
 	let y = PAGE_H - 3.5 * 72;
-	for (const line of title.title.split('\n')) {
-		centre(upperStyled(styledText(line)), y);
-		y -= LINE_H;
-	}
+	const centre = (s: Styled) => {
+		for (const line of wrap(s, TEXT_W)) {
+			lines.push({ x: (PAGE_W - columns(line.text) * CHAR_W) / 2, y, ...line });
+			y -= LINE_H;
+		}
+	};
+	centre(upperStyled(styledText(title.title)));
 	y -= LINE_H * 2;
 	for (const field of [title.credit, title.author, title.source]) {
 		if (field.trim() === '') continue;
-		for (const line of field.split('\n')) {
-			centre(styledText(line), y);
-			y -= LINE_H;
-		}
+		centre(styledText(field));
 		y -= LINE_H;
 	}
+	// Written from the bottom up.
 	let low = MARGIN_BOTTOM + LINE_H * 3;
 	for (const field of [title.copyright, title.contact, title.draftDate]) {
 		if (field.trim() === '') continue;
-		const parts = field.split('\n');
-		for (let i = parts.length - 1; i >= 0; i--) {
-			lines.push({ x: MARGIN_LEFT, y: low, ...styledText(parts[i]) });
+		for (const line of wrap(styledText(field), TEXT_W).reverse()) {
+			lines.push({ x: MARGIN_LEFT, y: low, ...line });
 			low += LINE_H;
 		}
 		low += LINE_H;

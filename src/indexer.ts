@@ -35,9 +35,9 @@ import {
 } from './types';
 import { ProjectConfig, parseLoomDate, parseProjectConfig } from './calendar';
 import { managedEntityFileName } from './naming';
-import { betweenLinkUpdates, fmValue, stripFrontmatter } from './fm';
+import { betweenLinkUpdates, entryObject, fmValue, stripFrontmatter } from './fm';
 import { t } from './i18n';
-import type LoomLoomPlugin from './main';
+import { projectRoleType } from './project-kind';
 
 /** A project = a folder containing a .loom home file. */
 export interface ProjectDef {
@@ -184,6 +184,10 @@ export function isSyncConflictPath(path: string): boolean {
  */
 const BULK_RENAME_LIMIT = 25;
 
+/** A record without its own text and time stamp, to tell whether anything else changed. */
+const shapeOf = (record: EntityRecord | undefined) =>
+	record && JSON.stringify({ ...record, notes: '', modified: 0 });
+
 /**
  * The index cache: entity records built from frontmatter across all projects
  * (any folder holding a .loom file).
@@ -196,7 +200,11 @@ const BULK_RENAME_LIMIT = 25;
  */
 export class LoomIndexer extends Component {
 	readonly events = new Events();
+	/** Goes up with every change. */
 	version = 0;
+	/** Goes up with every change but those of a note's own text or time stamp:
+	 *  what costs a lot and reads neither (the graph's layout) goes by this. */
+	shapeVersion = 0;
 
 	private projects = new Map<string, ProjectDef>();
 	private records = new Map<string, EntityRecord>();
@@ -227,7 +235,7 @@ export class LoomIndexer extends Component {
 	onProjectRenamed: ((file: TFile, oldPath: string) => Promise<void>) | null = null;
 	private moving: Promise<void> | undefined;
 
-	constructor(private app: App, private plugin: LoomLoomPlugin) {
+	constructor(private app: App) {
 		super();
 	}
 
@@ -239,8 +247,9 @@ export class LoomIndexer extends Component {
 				// carried a new one is what decides if it was a local content edit
 				// or an already-stamped write arriving from elsewhere.
 				const prevStamp = this.knownModified.get(file.path);
+				const before = shapeOf(this.records.get(file.path));
 				this.indexFile(file);
-				this.bump();
+				this.bump(shapeOf(this.records.get(file.path)) === before);
 				void this.stampModified(file, prevStamp);
 				// Obsidian updates a copy's links once its original or owner has been
 				// renamed, and maybe asked first: only now can its own name follow.
@@ -687,7 +696,7 @@ export class LoomIndexer extends Component {
 			path: file.path,
 			project: project.root,
 			name: typeof rawName === 'string' && rawName.trim() !== '' ? rawName : file.basename,
-			types: types.length > 0 ? types : ['session', 'event'],
+			types: types.length > 0 ? types : [projectRoleType(project.config, 'anchor'), projectRoleType(project.config, 'beat')],
 			tags: Array.isArray(rawTags) ? rawTags.filter((t): t is string => typeof t === 'string') : [],
 		};
 	}
@@ -696,6 +705,7 @@ export class LoomIndexer extends Component {
 		const rawType = fmValue(fm, FM.type);
 		const type = normalizeEntityType(rawType);
 		if (type === null) return null;
+		const cache = this.app.metadataCache.getFileCache(file);
 
 		const relationships: RelationshipDecl[] = [];
 		const rawRelationships = fmValue(fm, FM.relationships);
@@ -718,15 +728,7 @@ export class LoomIndexer extends Component {
 		const rawSessionNotes = fmValue(fm, FM.sessionNotes);
 		if (Array.isArray(rawSessionNotes)) {
 			for (const note of rawSessionNotes) {
-				if (typeof note !== 'object' || note === null) continue;
-				const { session, text, places, seq, involved, group } = note as {
-					session?: unknown;
-					text?: unknown;
-					places?: unknown;
-					seq?: unknown;
-					involved?: unknown;
-					group?: unknown;
-				};
+				const { session, text, places, seq, involved, group } = entryObject(note, 'text');
 				sessionNotes.push({
 					session: typeof session === 'string' ? extractLinkpath(session) : null,
 					text: typeof text === 'string' ? text : '',
@@ -742,8 +744,7 @@ export class LoomIndexer extends Component {
 		const rawObjectives = fmValue(fm, FM.objectives);
 		if (Array.isArray(rawObjectives)) {
 			for (const obj of rawObjectives) {
-				if (typeof obj !== 'object' || obj === null) continue;
-				const { name, finishedOn } = obj as { name?: unknown; finishedOn?: unknown };
+				const { name, finishedOn } = entryObject(obj, 'name');
 				objectives.push({
 					name: typeof name === 'string' ? name : '',
 					finishedSession: typeof finishedOn === 'string' ? extractLinkpath(finishedOn) : null,
@@ -762,8 +763,8 @@ export class LoomIndexer extends Component {
 					if (typeof c !== 'object' || c === null) return [];
 					const { type, target } = c as { type?: unknown; target?: unknown };
 					if (typeof type !== 'string' || !isSpecialConditionType(type)) return [];
-					const linkpath = typeof target === 'string' ? extractLinkpath(target) : null;
-					return linkpath !== null ? [{ type, target: linkpath }] : [];
+					// Without a target it's still being filled in.
+					return [{ type, target: typeof target === 'string' ? (extractLinkpath(target) ?? '') : '' }];
 				});
 				specialConditions.push({ conditions });
 			}
@@ -792,6 +793,10 @@ export class LoomIndexer extends Component {
 			// one meanwhile so previews don't flicker on every re-index.
 			notes: this.records.get(file.path)?.notes ?? '',
 			relationships,
+			links: [
+				...(cache?.links ?? []),
+				...(cache?.frontmatterLinks ?? []).filter((l) => !isHiddenLinkKey(l.key)),
+			].flatMap((l) => extractLinkpath(l.link) ?? []),
 			sessionNotes,
 			date: type === 'session' ? parseLoomDate(fmValue(fm, FM.date)) : null,
 			// A bare year typed by hand in the note reads as a number.
@@ -861,15 +866,36 @@ export class LoomIndexer extends Component {
 		};
 	}
 
-	private bump(): void {
+	/** `textOnly`: nothing but notes' own text or time stamps changed. */
+	private bump(textOnly = false): void {
 		this.version++;
+		if (!textOnly) this.shapeVersion++;
 		this.incoming = null;
-		this.events.trigger('changed');
+		this.announce();
 	}
+
+	/** Tells the views to draw themselves again. Whatever changes within 50 ms
+	 *  after that is told together: a sync, or a rename that updates links, can
+	 *  change hundreds of notes in a row. */
+	private announce(): void {
+		this.untold = this.telling;
+		if (this.telling) return;
+		this.telling = true;
+		this.events.trigger('changed');
+		// React draws in a microtask, so the wait starts once that's done.
+		queueMicrotask(() =>
+			window.setTimeout(() => {
+				this.telling = false;
+				if (this.untold) this.announce();
+			}, 50)
+		);
+	}
+	private telling = false;
+	private untold = false;
 
 	/** Fills a record's `notes` from its note's body. The metadata cache holds
 	 *  only the frontmatter, so this reads the file (`cachedRead`, usually from
-	 *  memory); a whole rebuild's worth of these lands as one bump. */
+	 *  memory). */
 	private async loadNotes(file: TFile, record: EntityRecord): Promise<void> {
 		let text: string;
 		try {
@@ -880,13 +906,8 @@ export class LoomIndexer extends Component {
 		// Re-indexed meanwhile: that pass reads it again.
 		if (this.records.get(file.path) !== record || record.notes === text) return;
 		record.notes = text;
-		if (this.notesBumpTimer !== null) return;
-		this.notesBumpTimer = window.setTimeout(() => {
-			this.notesBumpTimer = null;
-			this.bump();
-		}, 50);
+		this.bump(true);
 	}
-	private notesBumpTimer: number | null = null;
 
 	/**
 	 * Stamps `loomModified` on a loom entity note whenever its content changes.
@@ -932,6 +953,7 @@ export class LoomIndexer extends Component {
 		const record = this.records.get(path);
 		if (!record) return;
 		Object.assign(record, patch);
+		this.telling = false;
 		this.bump();
 	}
 
@@ -1146,12 +1168,8 @@ export class LoomIndexer extends Component {
 				}
 			}
 		}
-		const file = this.app.vault.getFileByPath(path);
-		const cache = file ? this.app.metadataCache.getFileCache(file) : null;
-		const fmLinks = (cache?.frontmatterLinks ?? []).filter((l) => !isHiddenLinkKey(l.key));
-		for (const link of [...(cache?.links ?? []), ...fmLinks]) {
-			const linkpath = extractLinkpath(link.link);
-			const target = linkpath ? this.resolve(linkpath, path) : null;
+		for (const linkpath of record.links) {
+			const target = this.resolve(linkpath, path);
 			if (target && target.path !== path && !linked.has(target.path)) {
 				out.push({ record: target, relType: 'link', direction: 'outgoing' });
 				linked.add(target.path);

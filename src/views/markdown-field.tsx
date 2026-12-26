@@ -1,3 +1,4 @@
+import { useStoredText } from './hooks';
 import { EditorState, Facet, Prec, StateEffect } from '@codemirror/state';
 import {
 	Decoration,
@@ -19,11 +20,10 @@ import {
 import { App, Menu, Notice, Scope } from 'obsidian';
 import { forwardRef, useEffect, useImperativeHandle, useRef } from 'react';
 import { t } from '../i18n';
-import { LOOM_ID_RE_G, findAnnotationSpans } from '../fountain';
+import { LOOM_ID_RE_G, findAnnotationSpans, stripMarks } from '../fountain';
 import type { AltTextEntry, CommentEntry } from './script-notes';
 import {
 	annotationSpanDecorations,
-	changesTo,
 	commentHandles,
 	hiddenMarks,
 	insertMarkerPair,
@@ -34,7 +34,10 @@ import {
 	scrollWithinEditor,
 	searchHit,
 	showHit,
+	watchLeaving,
+	watchUndoneAlts,
 } from './annotation-cm6';
+import { clipboardMarks } from './clipboard';
 import { LinkSuggestEntry, buildLinkSuggestExtension } from './link-suggest-cm6';
 
 /** One [[link]] completion: matched/shown by `label`, `insert` goes between
@@ -132,14 +135,8 @@ function overlapsClosedWikilink(line: string, from: number, to: number): boolean
 	return false;
 }
 
-/** Opt-in per-instance flag (`MarkdownField`'s `plainLinks` prop) — a
- *  wikilink renders as inert plain text, not a colored/clickable span, the
- *  same "just text" treatment Script's own Pages preview already gives its
- *  `@[...]` entity links (stripped to plain display text, never a click
- *  target there). Used by Book/Act/Chapter's read-only Preview fields only —
- *  every other `readOnly` consumer (the Group page's read-only note rows,
- *  an item's read-only "Original description" spoiler) keeps ordinary
- *  clickable/colored links, so this can't be folded into `readOnly` itself. */
+/** Shows links as plain text, without colour or click: the book's pages read as print,
+ *  like the script's. Apart from `readOnly`, whose other uses keep their links. */
 const plainLinksFacet = Facet.define<boolean, boolean>({ combine: (values) => values.some(Boolean) });
 
 /** Clean display names for wikilink TARGETS that resolve to a Loom entity
@@ -453,8 +450,7 @@ function buildDecorations(view: EditorView): DecorationSet {
 						continue;
 					}
 					if (!token.hasAlias) {
-						// Bare link, not touching — the actual gap this closes: show
-						// the clean name instead of the raw (ugly, managed) target.
+						// Not touching: show the note's name instead of its file name.
 						for (const h of token.hide) entries.push({ from: h.from, to: h.to, deco: Decoration.replace({}) });
 						entries.push({
 							from: token.content.from,
@@ -463,12 +459,9 @@ function buildDecorations(view: EditorView): DecorationSet {
 						});
 						continue;
 					}
-					// Aliased, not touching: falls through to the unchanged path
-					// below, deliberately — a hand-typed alias (e.g. a nickname) is
-					// real content the user chose; substituting it with the
-					// canonical name here would silently overwrite it on every
-					// render. Already renders clean today (the alias IS the shown
-					// content), nothing to fix.
+					// Aliased, not touching: handled below like any other link. A
+					// hand-typed alias (e.g. a nickname) is the user's own text and
+					// is what's shown; the main name never stands in for it.
 				}
 
 				if (touching) continue;
@@ -503,13 +496,13 @@ function buildDecorations(view: EditorView): DecorationSet {
 
 /**
  * The text as the rendered field shows it: wikilinks become their display
- * text, inline markers and heading/quote markers vanish, bullets read "• " and
- * checkboxes "☐ "/"☑ ".
+ * text (`labels` has the name for a target), hidden marks, inline markers and
+ * heading/quote markers vanish, bullets read "• " and checkboxes "☐ "/"☑ ".
  * Read-only fields put THIS on the clipboard (plain `copy` DOM event — no
  * clipboard APIs/permissions), so copying matches what's on screen.
  */
-function displayTextOf(text: string): string {
-	return text
+function displayTextOf(text: string, labels: Map<string, string>): string {
+	return stripMarks(text)
 		.split('\n')
 		.map((line) => {
 			let out = line
@@ -520,10 +513,9 @@ function displayTextOf(text: string): string {
 					(_m, indent: string, num: string | undefined, mark: string) =>
 						`${indent}${num ?? ''}${mark === ' ' ? '☐' : '☑'} `
 				)
-				.replace(/^(\s*)([-*+])\s/, '$1• ')
-				.replace(LOOM_ID_RE_G, '');
+				.replace(/^(\s*)([-*+])\s/, '$1• ');
 			out = out.replace(WIKILINK_RE, (_m, target: string, alias?: string) =>
-				alias !== undefined && alias !== '' ? alias : target
+				alias !== undefined && alias !== '' ? alias : (labels.get(target.trim()) ?? target)
 			);
 			out = out
 				.replace(/\*\*([^*\n]+)\*\*/g, '$1')
@@ -791,13 +783,7 @@ function linkCompletion(
 	};
 }
 
-/** Imperative handle for a caller that needs to move the view without going
- *  through DOM queries — currently just `scrollToPos`, used by Book's own
- *  comment/alt-text search-jump (`gotoMatch`, book-view.tsx) so a match in a
- *  large unified document that's scrolled out of CM6's `visibleRanges`
- *  actually scrolls into view first, rather than the DOM lookup silently
- *  finding nothing. Mirrors `FountainField`'s own handle, minus the several
- *  Fountain-specific methods this field has no equivalent need for. */
+/** What a page can do with the field directly. */
 export interface MarkdownFieldHandle {
 	scrollToPos: (pos: number) => void;
 	/** Marks what a search found and brings it in sight; `null` takes the mark away. */
@@ -812,13 +798,12 @@ export const MarkdownField = forwardRef<MarkdownFieldHandle, {
 	/** Needed to outrank Obsidian's global Ctrl+B/I hotkeys while focused. */
 	app: App;
 	value: string;
+	/** Counts the changes of `value` made anywhere but here (`useStoredText`, hooks.ts). */
+	elsewhere?: number;
 	onChange: (value: string) => void;
-	/** The field lost focus (blur, or teardown on unmount — CM6 fires the same
-	 *  DOM blur either way). Optional: a caller that commits every keystroke
-	 *  (every ordinary Notes/Description field) has no use for it; one that
-	 *  buffers locally and commits only here (a whole-document editor, e.g.
-	 *  Prose's unified Book/Act editor) does. */
-	onBlur?: () => void;
+	/** The cursor went from the field, or the field was taken away; see `watchLeaving`
+	 *  for `left`. For a caller that saves here instead of on every keystroke. */
+	onBlur?: (left: boolean) => void;
 	names: LinkOption[];
 	/** Clean display names for wikilink targets that resolve to a Loom
 	 *  entity — `buildLinkTargetLabels(plugin, project)` (common.tsx). Targets
@@ -837,11 +822,7 @@ export const MarkdownField = forwardRef<MarkdownFieldHandle, {
 	 *  clicking rendered links still works, and an existing comment's popover
 	 *  can still be opened read-only — only creating/cycling is disabled. */
 	readOnly?: boolean;
-	/** A wikilink renders as inert plain text — no color, no cursor, no click
-	 *  — the same "just text" treatment Script's own Pages preview already
-	 *  gives its `@[...]` entity links. Book/Act/Chapter's read-only Preview
-	 *  fields opt into this; every other `readOnly` consumer leaves it unset
-	 *  and keeps ordinary clickable/colored links. */
+	/** Links as plain text, without colour or click: for the book's pages. */
 	plainLinks?: boolean;
 	/** Opens a clicked rendered wikilink (raw target; `newTab` on middle-click). */
 	onOpenLink: (target: string, newTab?: boolean) => void;
@@ -856,6 +837,9 @@ export const MarkdownField = forwardRef<MarkdownFieldHandle, {
 	comments?: Record<string, CommentEntry[]>;
 	/** Alt-text entries keyed by marker id. */
 	altText?: Record<string, AltTextEntry>;
+	/** The whole book this text is a part of: a passage that's cut and pasted again only
+	 *  gets back the comments that are nowhere else in it. */
+	whole?: string | null;
 	/** A new comment marker pair was just inserted around the (former)
 	 *  selection — the caller persists the sidecar entry. */
 	onCreateComment?: (id: string, selectedText: string) => void;
@@ -881,9 +865,8 @@ export const MarkdownField = forwardRef<MarkdownFieldHandle, {
 	 *  (`AltTextModal`, project.ts). Also called in `readOnly` mode — the
 	 *  modal's own callbacks are what write the change, not this field. */
 	onOpenAltMenu?: (id: string) => void;
-	/** A marker id a search match currently points at — its span gets a
-	 *  highlight class without touching the document. */
-	highlightedAnnotationId?: string | null;
+	/** An undo or redo put another wording of a passage into the text. */
+	onAltUndone?: (id: string, text: string) => void;
 	/** Right-click anywhere in a `readOnly` field's own content — offers
 	 *  "Open this chapter". `offset` is the clicked character position in
 	 *  THIS field's own document — `ActChapterBlocks`
@@ -893,20 +876,15 @@ export const MarkdownField = forwardRef<MarkdownFieldHandle, {
 	 *  buffer). Never called in an editable field — right-clicking there
 	 *  opens the Comment/Alternative-text creation menu instead. */
 	onOpenChapter?: (offset: number) => void;
-	/** Renders a right-side CM6 gutter (mirrors `fountain-field.tsx`'s own
-	 *  `annotationGutter`) — one icon per comment/alt-text span that STARTS
-	 *  on a given line, click opens/cycles it, right-click opens an alt-text
-	 *  span's picker, same as the dashed-underlined CONTENT itself already
-	 *  does. Opt-in and off by default: most `MarkdownField` consumers are
-	 *  narrow Notes/Description boxes with no room for a gutter (the
-	 *  original reason this field never had one at all); Book/Act/Chapter's
-	 *  Prose editors are wide enough now and are the only callers that pass
-	 *  it. Works in `readOnly` mode too (Preview) — same reasoning as the
-	 *  content click already being read-only-safe for opening a comment. */
+	/** Shows an icon at the right edge of every line where a comment or alternative
+	 *  starts, like `fountain-field.tsx`. Off by default: most of these fields are too
+	 *  narrow. The book's pages and a chapter's Write field turn it on; it also works
+	 *  read-only. */
 	annotationGutter?: boolean;
 }>(function MarkdownField({
 	app,
 	value,
+	elsewhere,
 	onChange,
 	onBlur,
 	names,
@@ -920,12 +898,13 @@ export const MarkdownField = forwardRef<MarkdownFieldHandle, {
 	plainLinks,
 	comments,
 	altText,
+	whole,
 	onCreateComment,
 	onCreateAlt,
 	onOpenComment,
 	onCycleAlt,
 	onOpenAltMenu,
-	highlightedAnnotationId,
+	onAltUndone,
 	onOpenChapter,
 	annotationGutter: showAnnotationGutter,
 }, ref) {
@@ -949,6 +928,8 @@ export const MarkdownField = forwardRef<MarkdownFieldHandle, {
 	commentsRef.current = comments ?? {};
 	const altTextRef = useRef(altText ?? {});
 	altTextRef.current = altText ?? {};
+	const wholeRef = useRef(whole);
+	wholeRef.current = whole;
 	const onCreateCommentRef = useRef(onCreateComment);
 	onCreateCommentRef.current = onCreateComment;
 	const onCreateAltRef = useRef(onCreateAlt);
@@ -959,8 +940,8 @@ export const MarkdownField = forwardRef<MarkdownFieldHandle, {
 	onCycleAltRef.current = onCycleAlt;
 	const onOpenAltMenuRef = useRef(onOpenAltMenu);
 	onOpenAltMenuRef.current = onOpenAltMenu;
-	const highlightedAnnotationIdRef = useRef(highlightedAnnotationId ?? null);
-	highlightedAnnotationIdRef.current = highlightedAnnotationId ?? null;
+	const onAltUndoneRef = useRef(onAltUndone);
+	onAltUndoneRef.current = onAltUndone;
 	const onOpenChapterRef = useRef(onOpenChapter);
 	onOpenChapterRef.current = onOpenChapter;
 
@@ -969,7 +950,7 @@ export const MarkdownField = forwardRef<MarkdownFieldHandle, {
 	// mirrors `fountain-field.tsx`'s own `refreshAnnotations` dispatch.
 	useEffect(() => {
 		viewRef.current?.dispatch({ effects: refreshAnnotations.of(null) });
-	}, [comments, altText, highlightedAnnotationId]);
+	}, [comments, altText]);
 
 	const linkLabelsRef = useRef(linkLabels ?? NO_LABELS);
 	useEffect(() => {
@@ -1059,7 +1040,7 @@ export const MarkdownField = forwardRef<MarkdownFieldHandle, {
 		// opens a popover.
 		const openLinkOnMousedown = (event: MouseEvent, view: EditorView): boolean => {
 			if (event.button !== 0 && event.button !== 1) return false;
-			const target = event.target instanceof HTMLElement ? event.target : null;
+			const target = event.targetNode?.instanceOf(HTMLElement) ? event.targetNode : null;
 			const box = target?.closest('.loom-md-task');
 			if (box && event.button === 0) {
 				// Also keeps the cursor and focus where they are.
@@ -1069,7 +1050,7 @@ export const MarkdownField = forwardRef<MarkdownFieldHandle, {
 				return true;
 			}
 			const link = target?.closest('[data-loom-link]');
-			if (link instanceof HTMLElement && link.dataset.loomLink) {
+			if (link?.instanceOf(HTMLElement) && link.dataset.loomLink) {
 				event.preventDefault();
 				onOpenRef.current(link.dataset.loomLink, event.button === 1);
 				return true;
@@ -1094,7 +1075,7 @@ export const MarkdownField = forwardRef<MarkdownFieldHandle, {
 				onCreateCommentRef.current?.(id, selectedText);
 				window.requestAnimationFrame(() => {
 					const el = view.dom.querySelector(`[data-loom-annotation-content="${id}"], [data-loom-annotation-id="${id}"]`);
-					if (el instanceof HTMLElement) onOpenCommentRef.current?.(id, el.getBoundingClientRect());
+					if (el?.instanceOf(HTMLElement)) onOpenCommentRef.current?.(id, el.getBoundingClientRect());
 				});
 			} else {
 				onCreateAltRef.current?.(id, selectedText);
@@ -1143,21 +1124,16 @@ export const MarkdownField = forwardRef<MarkdownFieldHandle, {
 			menu.showAtMouseEvent(event);
 			return true;
 		};
-		/** Hides every `findAnnotationSpans` marker token and marks the wrapped
-		 *  content with a persistent dashed-underline (plus an unresolved tint
-		 *  for a comment with anything still unchecked, or a highlight when a
-		 *  search match currently points here) — mirrors the equivalent pass in
-		 *  `fountain-field.tsx`'s own `buildDecorations`, kept separate here so
-		 *  it can be its own ViewPlugin closing over this field's own refs
-		 *  (the shared, module-level `livePreview` plugin below has no way to
-		 *  read per-instance props). */
+		/** Hides the marks of comments and alternatives and underlines what they wrap
+		 *  (tinted while a comment is unresolved), like `buildDecorations` in
+		 *  `fountain-field.tsx`. A plugin of its own because it reads this field's
+		 *  refs, which the shared `livePreview` can't. */
 		function buildAnnotationDecorations(view: EditorView): DecorationSet {
 			const text = view.state.doc.toString();
 			const entries = annotationSpanDecorations(
 				text,
 				'loom-md',
 				commentsRef.current,
-				highlightedAnnotationIdRef.current,
 				true
 			);
 			entries.sort((a, b) => a.from - b.from);
@@ -1185,7 +1161,6 @@ export const MarkdownField = forwardRef<MarkdownFieldHandle, {
 		const annotationGutterExt = showAnnotationGutter
 			? makeAnnotationGutter('loom-md', {
 					comments: () => commentsRef.current,
-					highlightedId: () => highlightedAnnotationIdRef.current,
 					onOpenComment: (id, rect) => onOpenCommentRef.current?.(id, rect),
 					onAltClick: (view, id) => cycleAltInPlace(view, id),
 					onOpenAltMenu: (id) => onOpenAltMenuRef.current?.(id),
@@ -1261,7 +1236,7 @@ export const MarkdownField = forwardRef<MarkdownFieldHandle, {
 									if (range.empty || !event.clipboardData) return false;
 									event.clipboardData.setData(
 										'text/plain',
-										displayTextOf(v.state.sliceDoc(range.from, range.to))
+										displayTextOf(v.state.sliceDoc(range.from, range.to), linkLabelsRef.current)
 									);
 									event.preventDefault();
 									return true;
@@ -1295,7 +1270,12 @@ export const MarkdownField = forwardRef<MarkdownFieldHandle, {
 							annotationDecorations,
 							...(annotationGutterExt ? [annotationGutterExt] : []),
 							commentHandles(),
+							watchUndoneAlts(() => altTextRef.current, (id, text) => onAltUndoneRef.current?.(id, text)),
 							protectHidden(hiddenMarks),
+							clipboardMarks({
+								whole: () => wholeRef.current ?? null,
+								known: (id) => id in commentsRef.current || id in altTextRef.current,
+							}),
 							linkSuggestExt,
 							bracketPairing,
 							pairDeletion,
@@ -1320,10 +1300,7 @@ export const MarkdownField = forwardRef<MarkdownFieldHandle, {
 								}
 								if (update.focusChanged) {
 									if (update.view.hasFocus) pushScope();
-									else {
-										popScope();
-										onBlurRef.current?.();
-									}
+									else popScope();
 								}
 							}),
 							EditorView.domEventHandlers({
@@ -1344,12 +1321,15 @@ export const MarkdownField = forwardRef<MarkdownFieldHandle, {
 			}),
 		});
 		viewRef.current = view;
+		// The browser's own event: CM6's `focusChanged` comes 10 ms later, which can be
+		// after the click that took the focus.
+		watchLeaving(view, (left) => onBlurRef.current?.(left));
 		return () => {
 			popScope();
 			// Explicit, rather than relying on `destroy()`'s native blur: a caller
 			// that commits only on blur must still flush what it buffered on
 			// unmount. A no-op when nothing is pending.
-			if (view.hasFocus) onBlurRef.current?.();
+			if (view.dom.contains(view.dom.doc.activeElement)) onBlurRef.current?.(true);
 			view.destroy();
 			viewRef.current = null;
 		};
@@ -1357,24 +1337,7 @@ export const MarkdownField = forwardRef<MarkdownFieldHandle, {
 		// this deliberately has no dependencies.
 	}, []);
 
-	// External value changes (index updates, other writers) sync in unless the
-	// user is typing right here. Tagged `userEvent: 'loom.externalSync'` so
-	// the update listener's own `onChange` firing (below) can skip it — see
-	// that check's own doc comment (this file, and the identical fix in
-	// fountain-field.tsx) for the real bug this prevents: without it, this
-	// programmatic resync fires `onChange` exactly like real typing would,
-	// which for a caller holding its own buffered-until-blur draft state
-	// (Scene's `sceneBody`, the pattern this fix was found chasing) silently
-	// freezes that draft at one snapshot forever, invisible to every LATER
-	// external change.
-	useEffect(() => {
-		const view = viewRef.current;
-		if (!view || view.hasFocus) return;
-		const current = view.state.doc.toString();
-		if (current !== value) {
-			view.dispatch({ changes: changesTo(current, value), filter: false, userEvent: 'loom.externalSync' });
-		}
-	}, [value]);
+	useStoredText(viewRef, value, readOnly ? undefined : (elsewhere ?? 0));
 
 	useImperativeHandle(
 		ref,

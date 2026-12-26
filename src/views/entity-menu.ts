@@ -1,9 +1,9 @@
 import { Menu, MenuItem, Notice, normalizePath } from 'obsidian';
 import { isValidDateInput, todayRaw } from '../calendar';
 import { recordLabel } from '../display';
-import { appendLoomList, involveInFirstNote, newNoteEntry, setLoomKey, writeFmAt } from '../fm';
+import { appendLoomList, clearFmKeys, involveInFirstNote, newNoteEntry, setLoomKey, writeFmAt } from '../fm';
 import { reconcileSessionBeforeLink } from '../gm-decision-point';
-import { recomputeEventLocks, waitForMetadataSync } from '../gm-lock';
+import { recheckLocks } from '../gm-lock';
 import { type LocaleKey, article, t } from '../i18n';
 import { type ProjectDef, linkTargetOf } from '../indexer';
 import type LoomLoomPlugin from '../main';
@@ -19,6 +19,8 @@ import {
 	copyEntityRecord,
 	dailyNoteLink,
 	recordPickLabel,
+	renameManagedFile,
+	setLink,
 } from '../project';
 import { features, projectRoleType, roleOf } from '../project-kind';
 import {
@@ -35,6 +37,7 @@ import {
 	questOutcomeLabel,
 } from '../types';
 import { QUEST_TAG_ICONS } from './common';
+import { onAnyMap, removeFromMaps } from './map-view';
 import { deleteEntity, deleteEntityMessage, entityBacking, renameEntity } from './script-view';
 import { addStoryDateItem } from './story-date-field';
 
@@ -77,19 +80,9 @@ export function entityMenu(
 	const role = roleOf(r.type);
 
 	const write = (target: EntityRecord, apply: (fm: Record<string, unknown>) => void) =>
-		writeFmAt(plugin.app, target.path, apply).catch((e) => {
-			console.error('Loom Loom: failed to update a note', e);
-			new Notice(t('view.entity.common.saveFailed'));
-		});
+		writeFmAt(plugin.app, target.path, apply);
 	const append = (target: EntityRecord, key: string, value: unknown) =>
 		void write(target, (fm) => appendLoomList(fm, key, value));
-	/** A GM event can hang on what just changed. */
-	const thenRecheckLocks = async (path: string) => {
-		if (!features(project.config).eventPlanning) return;
-		const file = plugin.app.vault.getFileByPath(path);
-		if (file) await waitForMetadataSync(plugin.app, file);
-		await recomputeEventLocks(plugin.app, plugin.indexer, project.root);
-	};
 	/** Asks for one of the project's notes. */
 	const pick = (
 		type: EntityType,
@@ -108,10 +101,6 @@ export function entityMenu(
 		).open();
 	const linksTo = (from: EntityRecord, links: readonly string[], to: EntityRecord) =>
 		links.some((lp) => plugin.indexer.resolve(lp, from.path)?.path === to.path);
-	const toggleTag = (tag: string) =>
-		void write(r, (fm) =>
-			setLoomKey(fm, FM.tags, r.loomTags.includes(tag) ? r.loomTags.filter((x) => x !== tag) : [...r.loomTags, tag])
-		);
 
 	item(t('view.list.openInNewTab'), 'file-plus', () => plugin.openEntityFile(r.path));
 	// A session is its date, a copied item its original, a scene its heading.
@@ -126,7 +115,12 @@ export function entityMenu(
 		);
 	}
 	if (!isItemCopy && entityBacking(project, r) === null) {
-		item(t('view.list.copy'), 'copy', () => void copyEntityRecord(plugin, project, r));
+		item(t('view.list.copy'), 'copy', () =>
+			void copyEntityRecord(plugin, project, r).catch((e) => {
+				console.error('Loom Loom: could not copy a note', e);
+				new Notice(t('project.createEntity.createNoteFailed'));
+			})
+		);
 	}
 	if (role !== 'anchor' && r.type !== 'scene' && !isItemCopy) {
 		item(t('view.list.addAlias'), 'at-sign', () =>
@@ -170,7 +164,7 @@ export function entityMenu(
 				'item',
 				t('view.list.pickItem'),
 				(it) => it.itemOrigin === null && !linksTo(r, r.items, it),
-				(it) => append(r, FM.items, `[[${linkTargetOf(it)}]]`)
+				(it) => void setLink(plugin, r.path, FM.items, linkTargetOf(it), true)
 			)
 		);
 	const addSessionNoteItem = () =>
@@ -187,7 +181,7 @@ export function entityMenu(
 		);
 	const tagItems = (label: (tag: string) => string, icon: (tag: string) => string) => {
 		for (const tag of ENTITY_TAGS[r.type]) {
-			item(t('view.list.tagMenuItem', { tag: label(tag) }), icon(tag), () => toggleTag(tag), checked(r.loomTags.includes(tag)));
+			item(t('view.list.tagMenuItem', { tag: label(tag) }), icon(tag), () => void toggleTag(plugin, r, tag), checked(r.loomTags.includes(tag)));
 		}
 	};
 
@@ -247,7 +241,7 @@ export function entityMenu(
 						const conflict = await reconcileSessionBeforeLink(plugin.app, plugin.indexer, r, ev);
 						if (conflict && !(await new SessionConflictModal(plugin.app, conflict, plugin, project).openAndWait())) return;
 						await write(ev, (fm) => setLoomKey(fm, FM.decisionPoint, `[[${linkTargetOf(r)}]]`));
-						await thenRecheckLocks(ev.path);
+						await recheckLocks(plugin.app, plugin.indexer, ev.path);
 					})()
 			)
 		);
@@ -318,7 +312,7 @@ export function entityMenu(
 		menu.addSeparator();
 		const setKind = async (kind: EventKind) => {
 			await write(r, (fm) => setLoomKey(fm, FM.eventKind, kind));
-			await thenRecheckLocks(r.path);
+			await recheckLocks(plugin.app, plugin.indexer, r.path);
 		};
 		for (const kind of ['planned', 'happened', 'lore'] as const) {
 			item(
@@ -416,11 +410,63 @@ export function attendancePcs(plugin: LoomLoomPlugin, project: ProjectDef, sessi
 }
 
 export function toggleAttendance(plugin: LoomLoomPlugin, session: EntityRecord, pc: EntityRecord): void {
-	const isPc = (lp: string) => plugin.indexer.resolve(lp, session.path)?.path === pc.path;
-	const next = session.attendance.some(isPc)
-		? session.attendance.filter((lp) => !isPc(lp))
-		: [...session.attendance, linkTargetOf(pc)];
-	void writeFmAt(plugin.app, session.path, (fm) => setLoomKey(fm, FM.attendance, next.map((n) => `[[${n}]]`)));
+	const came = session.attendance.some((lp) => plugin.indexer.resolve(lp, session.path)?.path === pc.path);
+	void setLink(plugin, session.path, FM.attendance, linkTargetOf(pc), !came);
+}
+
+/** Puts one of its tags on a note, or takes it off. The PC tag is what makes a
+ *  character one of the party. */
+export async function toggleTag(plugin: LoomLoomPlugin, r: EntityRecord, tag: string): Promise<void> {
+	const tags = r.loomTags.includes(tag) ? r.loomTags.filter((x) => x !== tag) : [...r.loomTags, tag];
+	const saved = await writeFmAt(plugin.app, r.path, (fm) => setLoomKey(fm, FM.tags, tags));
+	if (saved && tag === PC_TAG) await recheckLocks(plugin.app, plugin.indexer, r.path);
+}
+
+/** Puts a place under another one (`parent`: what that's linked by), or makes it
+ *  one of its own again (null). The file's name says where it is. */
+export async function setParentLocation(
+	plugin: LoomLoomPlugin,
+	project: ProjectDef,
+	place: EntityRecord,
+	parent: string | null
+): Promise<void> {
+	const saved = await writeFmAt(
+		plugin.app,
+		place.path,
+		(fm) => {
+			if (parent === null) clearFmKeys(fm, 'loomparentlocation', 'parentlocation');
+			else {
+				setLoomKey(fm, FM.parentLocation, `[[${parent}]]`);
+				// It's in its parent's region now.
+				clearFmKeys(fm, 'loomregion', 'region');
+			}
+		},
+		parent === null ? t('view.entity.location.detachFailed') : undefined
+	);
+	const file = plugin.app.vault.getFileByPath(place.path);
+	if (!saved || !file) return;
+	const parentName = parent === null ? undefined : plugin.indexer.resolve(parent, place.path)?.name;
+	await renameManagedFile(plugin, project, file, 'location', place.name, parentName);
+}
+
+/** Puts a place under another one, asking first when it has a zone on a map:
+ *  only a main location can have one, so that goes. */
+export async function makeSublocation(
+	plugin: LoomLoomPlugin,
+	project: ProjectDef,
+	place: EntityRecord,
+	parent: string
+): Promise<void> {
+	const isIt = (link: string) => plugin.indexer.resolve(link, place.path)?.path === place.path;
+	const nest = () => setParentLocation(plugin, project, place, parent);
+	if (!(await onAnyMap(plugin.app, project, isIt))) return nest();
+	new ConfirmModal(
+		plugin.app,
+		t('view.entity.location.turnIntoSublocationTitle'),
+		t('view.entity.location.turnIntoSublocationDetail'),
+		() => void removeFromMaps(plugin.app, project, isIt).then(nest),
+		t('view.entity.location.turnIntoSublocationCta')
+	).open();
 }
 
 /** Saves the day a session was played, names its file after it and links that
@@ -436,10 +482,11 @@ export async function setSessionDate(
 		new Notice(t('common.invalidDate', { example: todayRaw() }));
 		return false;
 	}
-	await writeFmAt(plugin.app, session.path, (fm) => {
+	const saved = await writeFmAt(plugin.app, session.path, (fm) => {
 		setLoomKey(fm, FM.date, value);
 		setLoomKey(fm, FM.dailyNote, (value !== '' ? dailyNoteLink(plugin.app, value) : null) ?? '');
 	});
+	if (!saved) return false;
 	const file = plugin.app.vault.getFileByPath(session.path);
 	if (!file || !project || value === '') return true;
 	const base = managedSessionFileName(project.name, value);

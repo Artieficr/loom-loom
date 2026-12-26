@@ -63,7 +63,6 @@
 			"pickSession": "Pick a session…",
 			"reward": "Reward",
 			"date": "Date",
-			"anchorDescRequired": "Which {anchor} this {type} belongs to.",
 			"anchorDescOptional": "The session it happened in. Leave it empty for something from the past of your world.",
 			"pickAnchor": "Pick {article} {anchor}…",
 			"involvedEntities": "Involved",
@@ -98,6 +97,7 @@
 			"sceneWriteFailed": "Could not write the scene into the script.",
 			"sceneCreateFailed": "Could not create the scene.",
 			"untitledScene": "Untitled scene",
+			"untitledChapter": "Untitled chapter",
 			"newActTitle": "New act",
 			"titleLabel": "Title",
 			"displayTitle": {
@@ -500,7 +500,9 @@
 				"contents": "Contents",
 				"undecidedAlternatives": "Undecided alternatives",
 				"writeScene": "Write what happens in this scene. When someone speaks, put their name in CAPITALS on a line of its own and what they say on the next one.",
-				"writeChapter": "Write the chapter here. Type [[ to link a character or a place."
+				"writeChapter": "Write the chapter here. Type [[ to link a character or a place.",
+				"newPages_one": "{names} now has a page of its own.",
+				"newPages_other": "{names} now have pages of their own."
 			},
 			"relationships": {
 				"removeRelationship": "Remove connection",
@@ -553,8 +555,8 @@
 			"addAsQuestGiver": "Add as quest giver",
 			"addAsMember": "Add as member",
 			"addItem": "Add an item",
-			"setAsReceivedSession": "Set as received session",
-			"outcomeInSession": "{outcome} in this session",
+			"setAsReceivedSession": "Received in this {anchor}",
+			"outcomeInSession": "{outcome} in this {anchor}",
 			"addAsReward": "Add as reward",
 			"involveInEvent": "Involve in event",
 			"addAsPlace": "Add as place",
@@ -768,6 +770,7 @@
 			},
 			"undo": "Undo",
 			"redo": "Redo",
+			"unreadable": "The maps file can't be read: {path}. If it's still syncing, the map appears here by itself. If not, restore the file from a snapshot or a backup. Loom leaves the file alone until then.",
 			"emptyHint": "An empty map. Draw your first place with the tools below, or add an image to draw over."
 		},
 		"markdownField": {
@@ -853,7 +856,8 @@
 				"numberPlaceholder": "Number",
 				"createButton": "Create",
 				"addBranchAria": "Add a branch to this decision point",
-				"pasteRejected": "Can only paste a branch group onto an empty line.",
+				"untitled": "Untitled",
+				"pasteRejected": "A choice can't go inside another choice.",
 				"deleteBranchAria": "Delete this branch",
 				"deleteBranchConfirmTitle": "Delete this branch?",
 				"deleteBranchConfirmDetail": "Its title and text are removed from the script for good.",
@@ -910,7 +914,6 @@
 		}
 	},
 	"timeline": {
-		"saveChangeFailed": "Could not save the change.",
 		"sessionLinkedInNote": "\"{name}\" has its session written in its text. Edit the text to move it.",
 		"noDate": "No date",
 		"noDateEmpty": "Every {beat} has its {anchor}",
@@ -1202,13 +1205,11 @@
 			},
 			"customBg": "Custom background",
 			"customIcon": "Custom icon",
-			"questsHeading": "Quests",
 			"resolvedQuests": {
 				"name": "Finished quests on a session's page",
 				"desc": "How many quests that ended in earlier sessions are listed, newest first.",
 				"optAll": "All"
 			},
-			"locationsHeading": "Locations",
 			"fullAncestry": {
 				"name": "Say where a sublocation is",
 				"desc": "Its name is followed by every place it's inside of.",
@@ -1313,6 +1314,7 @@
 			"body": "Replace the files of {name} with the snapshot from {when}? Files created since then go to the trash.\n\nIf this vault is open on another device, close Loom Loom there first, or it may write its own copy back.",
 			"saveCurrent": "Save the current state as a snapshot first",
 			"done": "Snapshot restored.",
+			"unreadable": "This snapshot can't be read. Nothing was changed.",
 			"failed_one": "Snapshot restored, but 1 file could not be written.",
 			"failed_other": "Snapshot restored, but {count} files could not be written."
 		},

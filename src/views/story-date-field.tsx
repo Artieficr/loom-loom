@@ -1,8 +1,8 @@
-import { Menu, Modal, Notice, Setting, setTooltip } from 'obsidian';
+import { Menu, Modal, Setting, setTooltip } from 'obsidian';
 import { useEffect, useRef, useState } from 'react';
 import { Root, createRoot } from 'react-dom/client';
 import type LoomLoomPlugin from '../main';
-import { DATE_FORMATS, DateFormat, formatLoomDate, parseLoomDate, parseProjectConfig, serializeProjectConfig } from '../calendar';
+import { DATE_FORMATS, DateFormat, editProjectConfig, formatLoomDate, parseLoomDate } from '../calendar';
 import { placeOf, storyCalendar } from '../columns';
 import { clearFmKeys, setLoomKey, writeFmAt } from '../fm';
 import { recordLabel } from '../display';
@@ -11,7 +11,6 @@ import type { ProjectDef } from '../indexer';
 import { projectTypes } from '../project-kind';
 import { dateKey, dateSpot, hasCalendar, storeSpot, suggestDates } from '../story-date';
 import { EntityRecord, FM } from '../types';
-import { editVaultFile } from '../write-queue';
 import { AddButton, Icon, SuggestInput } from './common';
 
 /** The most suggestions listed while a date is typed. */
@@ -37,19 +36,13 @@ export async function writeStoryDate(
 	storyPos: number | null
 ): Promise<void> {
 	for (const r of records) plugin.indexer.patchRecord(r.path, { storyDate, storyPos });
-	try {
-		for (const r of records) {
-			await writeFmAt(plugin.app, r.path, (fm) => {
-				if (storyDate === '') clearFmKeys(fm, FM.storyDate);
-				else setLoomKey(fm, FM.storyDate, storyDate);
-				if (storyPos === null) clearFmKeys(fm, FM.storyPos);
-				else setLoomKey(fm, FM.storyPos, storyPos);
-			});
-		}
-	} catch (e) {
-		console.error('Loom Loom: could not save a date', e);
-		new Notice(t('storyDate.saveFailed'));
-	}
+	const write = (fm: Record<string, unknown>) => {
+		if (storyDate === '') clearFmKeys(fm, FM.storyDate);
+		else setLoomKey(fm, FM.storyDate, storyDate);
+		if (storyPos === null) clearFmKeys(fm, FM.storyPos);
+		else setLoomKey(fm, FM.storyPos, storyPos);
+	};
+	for (const r of records) await writeFmAt(plugin.app, r.path, write, t('storyDate.saveFailed'));
 }
 
 /**
@@ -364,13 +357,7 @@ export class CalendarModal extends Modal {
 				.onClick(() => {
 					this.close();
 					const calendar = { present, months: lines(months), eras: lines(eras) };
-					void editVaultFile(
-						this.app,
-						project.loomPath,
-						(text) => serializeProjectConfig({ ...parseProjectConfig(text), calendar, dateFormat }),
-						'project calendar',
-						() => new Notice(t('calendar.saveFailed'))
-					);
+					void editProjectConfig(this.app, project, () => ({ calendar, dateFormat }), t('calendar.saveFailed'));
 				})
 		);
 	}

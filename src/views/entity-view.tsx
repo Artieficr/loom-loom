@@ -1,4 +1,4 @@
-import { Menu, Notice, TFile, ViewStateResult, debounce, normalizePath } from 'obsidian';
+import { Menu, Notice, TFile, ViewStateResult } from 'obsidian';
 import {
 	CSSProperties,
 	ReactElement,
@@ -53,8 +53,8 @@ import {
 	linkText,
 	rewriteLinks,
 	renameEntityRecord,
+	setLink,
 } from '../project';
-import { managedEntityFileName } from '../naming';
 import { groupNameOf } from '../calendar';
 import { LoomFileReactView } from './react-view';
 import {
@@ -74,8 +74,6 @@ import {
 	openEntityLink,
 	scrollIntoContainer,
 	SectionHeader,
-	SearchNav,
-	MatchStat,
 	PageNav,
 	StartCue,
 	TutorialSpotlight,
@@ -100,19 +98,19 @@ import { StoryDateChip } from './story-date-field';
 import { MarkdownField, type MarkdownFieldHandle } from './markdown-field';
 import { FountainField, FountainFieldHandle } from './fountain-field';
 import { extractLinkpath, linkTargetOf, memberEntryLinkpath, parseLinkList, type ProjectDef } from '../indexer';
-import { evaluateEvent, recomputeEventLocks, resolveFresh, waitForMetadataSync } from '../gm-lock';
+import { evaluateEvent, recheckLocks, resolveFresh, waitForMetadataSync } from '../gm-lock';
 import { cascadeDecisionPointSession, decisionPointEventsOf, reconcileSessionBeforeLink } from '../gm-decision-point';
 import {
 	appendLoomList,
 	clearFmKeys,
 	editLoomList,
+	entryObject,
 	involveInFirstNote,
 	newNoteEntry,
 	setLoomKey,
 	writeFmAt,
 } from '../fm';
 import { MiniGraph } from './mini-graph';
-import { findMapsFile } from './map-view';
 import { useIndexVersion, usePersistedChoice } from './hooks';
 import {
 	PagesPreviewBody,
@@ -122,15 +120,16 @@ import {
 	renderNavTreeItem,
 	liveAltTextInScript,
 	replaceAltContentInScript,
-	sceneScriptText,
+	sceneName,
+	settleScript,
 	stripAnnotationMarkerInScript,
 	type NavItem,
 	type NavNode,
 	openSceneAtLine,
-	scriptSearchMatches,
 	renameEntity,
 } from './script-view';
 import {
+	changedElsewhere,
 	mutateScriptBuffer,
 	mutateScriptBufferAndFlush,
 	registerActiveRegion,
@@ -143,11 +142,14 @@ import {
 	openThisChapter,
 	useBookAnnotations,
 	BookPanel,
+	bookChangedElsewhere,
 	useBookText,
 } from './book-view';
+import { FindBox, openWhenDrawn, printedHits, printedNote, showPrinted, textHits, useChapterFind } from './find';
 import {
 	chapterBookText,
 	moveBookChapterToAct,
+	parseBook,
 	replaceBookChapterBody,
 	reorderBookChaptersInAct,
 } from '../prose';
@@ -160,6 +162,7 @@ import { CommentPopover } from './annotation-popover';
 import { OutlineLine } from './outline';
 import { WriterPanel, WriterPanelKind, WriterPanelToggles } from './writer-panel';
 import {
+	firstInText,
 	moveSceneToSection,
 	reorderScenesInSection,
 	replaceSceneBody,
@@ -167,30 +170,33 @@ import {
 	setSceneHeadingParts,
 	headingPrefixes,
 	headingPrefixForKey,
-	findAnnotationSpans,
 	type AnnotationSpan,
-	nextSectionAtLevel,
+	branchEndLine,
 	nextTopSectionLine,
 	parseFountain,
 	reorderBranchGroup,
 	sceneBodyLineOffset as computeSceneBodyLineOffset,
 	sceneEndLine,
+	sceneScriptText,
 	type ParsedScript,
-	branchGroupBounds,
-	copyBranchGroup,
-	cutBranchGroup,
-	pasteBranchGroup,
-	removeBranchFromGroup,
 } from '../fountain';
-import { getBranchClipboard, setBranchClipboard } from './branch-clipboard';
 import { pageOfLine, pageRange, pdfPages } from '../pdf';
-import { features, projectRoleType, projectTypes, roleOf, isInvolvableType } from '../project-kind';
+import { features, projectRoleType, projectTypes, questAnchorType, roleOf, isInvolvableType } from '../project-kind';
 import { TutorialPage, TutorialStep, advanceTutorial, currentTutorialStep, tutorialPageOf } from '../tutorial';
 import type LoomLoomPlugin from '../main';
 import { LocaleKey, article, t, tn } from '../i18n';
 import { entityLabel, entityPlural } from '../types';
-import { Connections, type Linking, NoteText } from './connections';
-import { EVENT_KIND_ICONS, attendancePcs, entityMenu, setSessionDate, toggleAttendance } from './entity-menu';
+import { Connections, type Linking, NoteText, SavedText } from './connections';
+import {
+	EVENT_KIND_ICONS,
+	attendancePcs,
+	entityMenu,
+	makeSublocation,
+	setParentLocation,
+	setSessionDate,
+	toggleAttendance,
+	toggleTag,
+} from './entity-menu';
 
 /**
  * Entity page: a structured form over an entity's .md file, opened by every
@@ -265,82 +271,9 @@ function sceneOwnTree(parsed: ParsedScript, headingLine: number, endLine: number
 	return first && first.kind === 'scene' ? { ...tree, items: first.items } : tree;
 }
 
-function useFrontmatterWriter(plugin: LoomLoomPlugin, file: TFile | null) {
-	return useMemo(
-		() => (apply: (fm: Record<string, unknown>) => void) => {
-			if (!file) return;
-			plugin.app.fileManager.processFrontMatter(file, apply).catch((e) => {
-				console.error('Loom Loom: failed to update frontmatter', e);
-				new Notice(t('view.entity.common.saveFailed'));
-			});
-		},
-		[plugin, file]
-	);
-}
-
-/** A debounced (600ms idle) writer for one frontmatter key — the Description
- *  and Reward fields commit this exact way (no blur-style moment reliably
- *  fires before navigation), differing only in which key to write and what to
- *  log on failure. */
-function useDebouncedFrontmatterField(plugin: LoomLoomPlugin, file: TFile | null, key: string, label: string) {
-	return useMemo(
-		() =>
-			debounce(
-				(value: string) => {
-					if (!file) return;
-					plugin.app.fileManager
-						.processFrontMatter(file, (fm: Record<string, unknown>) => {
-							setLoomKey(fm, key, value);
-						})
-						.catch((e) => {
-							console.error(`Loom Loom: failed to save ${label}`, e);
-						});
-				},
-				600,
-				true
-			),
-		[plugin, file, key, label]
-	);
-}
-
-interface ObjectiveDraft {
-	name: string;
-	/** Linkpath of the session it was finished in; '' while still active. */
-	finishedOn: string;
-}
-
-interface SessionNoteDraft {
-	/** Session linkpath; '' while no session is picked yet. */
-	session: string;
-	text: string;
-	/** Locations only: linkpaths of places this note is about. */
-	places: string[];
-	/** Linkpaths of involved entities (the note is their home). */
-	involved: string[];
-	/** Virtual-Group snapshot (PCs at pick time) — one "Group" chip, individual
-	 *  connections. */
-	group: string[];
-	/** Creation/reorder stamp — carried through commits so ordering survives. */
-	seq: number | null;
-	/** Index of the stored frontmatter entry this draft was seeded from, or
-	 *  null for a not-yet-saved new note. Commits merge into that entry so
-	 *  fields this editor doesn't know about survive the round-trip. */
-	idx: number | null;
-}
-
 /** Session-graph sections left open, by file path — survives page re-opens
  *  within the session (not persisted to disk). */
 const openSessionGraphs = new Set<string>();
-
-
-/** The browser's own search over what's on the page. */
-const findOnPage = (query: string, backwards = false) => {
-	if (query.trim() === '') return;
-	const win = activeWindow as unknown as {
-		find?: (text: string, matchCase: boolean, backwards: boolean, wrap: boolean) => boolean;
-	};
-	win.find?.(query, false, backwards, true);
-};
 
 /** What a scene, a chapter and an act can be looked at as. */
 type BeatTab = 'write' | 'pages';
@@ -349,41 +282,6 @@ type ActTab = 'pages' | 'outline';
 const BEAT_TABS: readonly BeatTab[] = ['write', 'pages'];
 const SCENE_TABS: readonly SceneTab[] = ['write', 'pages', 'outline'];
 const ACT_TABS: readonly ActTab[] = ['pages', 'outline'];
-
-/** A text of some other note's, typed over in place: keeps its own value and
- *  saves 600ms after typing stops. */
-function HubNoteText({
-	linking,
-	exclude,
-	initial,
-	placeholder,
-	onCommit,
-}: {
-	linking: Linking;
-	/** The page's own note, which is never suggested as a link. */
-	exclude?: string;
-	initial: string;
-	placeholder?: string;
-	onCommit: (value: string) => void;
-}) {
-	const [value, setValue] = useState(initial);
-	const onCommitRef = useRef(onCommit);
-	onCommitRef.current = onCommit;
-	const commit = useMemo(() => debounce((v: string) => onCommitRef.current(v), 600, true), []);
-	useEffect(() => setValue(initial), [initial]);
-	return (
-		<MarkdownField
-			{...linking}
-			value={value}
-			placeholder={placeholder}
-			ambientExcludeTarget={exclude}
-			onChange={(v) => {
-				setValue(v);
-				commit(v);
-			}}
-		/>
-	);
-}
 
 /** Owner path of the session page's not-yet-saved event row. */
 const DRAFT_EVENT_PATH = 'loom:draft-event';
@@ -448,19 +346,15 @@ function EntityPage({ view }: { view: EntityView }) {
 		registerActiveRegion(plugin, project, { sceneId: record.sceneId });
 		return () => registerActiveRegion(plugin, project, null);
 	}, [plugin, project, record?.type, record?.sceneId]);
-	/** The project's Book, for a Chapter/Act page's Editor section — same
-	 *  role `scriptText` plays for Script mode, unused by every other
-	 *  entity type. */
+	/** The project's book, for a Chapter or Act page. Null for every other type. */
 	const bookText = useBookText(plugin, project);
 	/** Comments/alternative-text for the Book — shared by the Chapter and Act
 	 *  (Prose) sections below via `useBookAnnotations` (book-view.tsx), same
 	 *  hook `BookView` itself uses, so an id resolves identically wherever
 	 *  it's opened from. */
 	const bookAnnotations = useBookAnnotations(plugin, project);
-	/** Guards `commitName`/`commitActTitle` against firing twice concurrently
-	 *  (Enter then blur). Declared up here, before the early return below
-	 *  (`!file || !record`): a hook past it would be called on some renders
-	 *  and not others once a cold index delivers `record` late (React #310). */
+	/** Keeps a name from being saved twice at once (Enter, then the blur it causes). Up
+	 *  here, above the early return: a hook below it would only run on some draws. */
 	const commitNameInFlightRef = useRef(false);
 	/** Session page's own event hub: the bottom "+ Add" button (mirrors the
 	 *  top one, added so a long play session doesn't need scrolling back up
@@ -486,10 +380,9 @@ function EntityPage({ view }: { view: EntityView }) {
 	useEffect(() => setDraftNote(null), [record?.path]);
 	const [chapterEditorMode, setChapterEditorMode] = useState<BeatTab>('write');
 	const [chapterSearchQuery, setChapterSearchQuery] = useState('');
-	const [chapterMatchIndex, setChapterMatchIndex] = useState(0);
-	/** Scrolls the tabs row into view on every click — mirrors Script-mode's
-	 *  own `clickActTab`/`scrollTabsIntoView`, even a re-click of the pane
-	 *  already active. */
+	/** Search and the panels' jumps on a chapter's page and on a book act's. */
+	const chapterFind = useChapterFind(view.contentEl, bookAnnotations.handleOpenComment);
+	/** Switches the tab and scrolls the row of tabs into view. */
 	const chapterTabsRef = useRef<HTMLDivElement | null>(null);
 	const clickChapterTab = (next: BeatTab) => {
 		setChapterEditorMode(next);
@@ -498,13 +391,9 @@ function EntityPage({ view }: { view: EntityView }) {
 		});
 	};
 	const chapterEditorRef = useRef<MarkdownFieldHandle | null>(null);
-	/** A character offset to land on once the chapter's own Editor field is
-	 *  back — same "stash it, apply once mounted" pattern as the Scene
-	 *  section's `pendingSceneScrollLineRef`. Seeded from
-	 *  `loom-chapter-script-line:<path>`, written by the "Open this chapter"
-	 *  right-click action (`ActChapterBlocks`/`Book`'s own `openThisChapter`)
-	 *  before navigating here — an offset, not a line, since `MarkdownField`
-	 *  exposes only `scrollToPos`. */
+	/** The character offset to land on once the chapter's Write field is mounted.
+	 *  Seeded from `loom-chapter-script-line:<path>`, which `openThisChapter` (book-
+	 *  view.tsx) writes before coming here. */
 	const pendingChapterScrollLineRef = useRef<number | null>(
 		(() => {
 			if (!record) return null;
@@ -513,17 +402,9 @@ function EntityPage({ view }: { view: EntityView }) {
 			return Number.isFinite(n) && n >= 0 ? n : null;
 		})()
 	);
-	/** Scopes the browse panel's "jump to this text" DOM lookup to just
-	 *  Chapter's own rendered Preview — mirrors `sceneScriptEditorWrapRef`'s
-	 *  own reasoning (never accidentally match a DIFFERENT field mounted
-	 *  elsewhere in the same window). */
-	const chapterPreviewWrapRef = useRef<HTMLDivElement | null>(null);
-	/** Act (Prose) page's own Preview/Outline pill + search — sibling of the
-	 *  Chapter section's own state just above, kept separate from
-	 *  `actScriptMode`/`actScriptQuery` (Script-mode Act, a different feature
-	 *  entirely) even though the two never render at once (a writer project
-	 *  has either a script or a book). No Editor mode —
-	 *  Act lost its own editable field, so only Preview/Outline remain. */
+	/** Which tab the prose Act page shows, Pages or Outline. Apart from
+	 *  `actScriptMode`, the same for a script's act: a writer project has either a
+	 *  script or a book. */
 	const [actBookMode, setActBookMode] = useState<ActTab>('pages');
 	const [actBookQuery, setActBookQuery] = useState('');
 	const actBookTabsRef = useRef<HTMLDivElement | null>(null);
@@ -554,6 +435,7 @@ function EntityPage({ view }: { view: EntityView }) {
 		openComment,
 		setOpenComment,
 		handleOpenComment,
+		handleCommentMarked,
 		handleCloseComment,
 		handleSaveCommentEntry,
 		handleToggleCommentResolved,
@@ -561,15 +443,13 @@ function EntityPage({ view }: { view: EntityView }) {
 		handleAddCommentReply,
 		handleCreateAlt,
 		handleCycleAlt,
+		handleAltUndone,
 		handleOpenAltMenu,
 	} = useAnnotationHandlers(plugin, project, {
 		liveAltText: (id) => (project ? liveAltTextInScript(project, id) : null),
 		replaceAlt: (id, text) => applyAltContentChange(id, text),
 		stripMarkers: (id) => applyRemoveMarkers(id),
 	});
-	/** A marker id the current Act/Scene search match points at — same
-	 *  role as the main Script view's own `highlightedAnnotationId`. */
-	const [highlightedAnnotationId, setHighlightedAnnotationId] = useState<string | null>(null);
 	/** Comment/alt-text handlers — identical logic to the main Script view's
 	 *  own (script-view.tsx's `Script` component), just guarded on `project`
 	 *  being resolved here rather than gated behind an early return. Shared
@@ -588,41 +468,32 @@ function EntityPage({ view }: { view: EntityView }) {
 	const handleCreateComment = (
 		wrapRef: { current: HTMLDivElement | null },
 		pagesRefArg: { current: HTMLDivElement | null },
-		id: string,
-		_selectedText: string
+		id: string
 	) => {
+		handleCommentMarked(id);
 		window.requestAnimationFrame(() => {
 			const icon =
 				wrapRef.current?.querySelector(`[data-loom-annotation-id="${id}"]`) ??
 				pagesRefArg.current?.querySelector(`[data-loom-annotation-id="${id}"]`);
-			if (icon instanceof HTMLElement) handleOpenComment(id, icon.getBoundingClientRect());
+			if (icon?.instanceOf(HTMLElement)) handleOpenComment(id, icon.getBoundingClientRect());
 		});
 	};
-	/** Persists whatever the Scene section's own live CM6 instance currently
-	 *  holds — same reasoning as script-view.tsx's own (now-deleted, raw-text
-	 *  based) `commitFieldEdit`: alt-text cycling/drafting/accepting/deleting,
-	 *  all reachable from a gutter/margin icon or `AltTextModal`, apply their
-	 *  edit straight through the ref without ever putting real EDITOR FOCUS
-	 *  on it, so the normal write-on-blur path never fires and the change
-	 *  would otherwise sit in the live document only, lost on reload. Reads
-	 *  the fresh EXCERPT text off the ref (`getValue`), then writes it back
-	 *  into the full script via `replaceSceneBody`. Act has no live ref any
-	 *  more (its own Script section lost its editable field) — its own
-	 *  mutations go through `applyAltContentChange`/`applyRemoveMarkers`
-	 *  below instead, which call this only for Scene. */
+	/** Saves what the scene's live field holds. Changing alternatives works through the
+	 *  field's ref without ever giving it the focus, so nothing would save on blur and
+	 *  the change would be gone after a reload. Only for a scene: an act has no field,
+	 *  and its changes are written to the script's text directly
+	 *  (`applyAltContentChange`, `applyRemoveMarkers`). */
 	const commitFieldEdit = (fieldRef: { current: FountainFieldHandle | null }) => {
 		if (!project || !record || record.type !== 'scene') return;
 		const fresh = fieldRef.current?.getValue();
 		if (fresh === undefined) return;
-		mutateScriptBuffer(plugin, project, (raw) => replaceSceneBody(raw, record.sceneId, fresh));
+		mutateScriptBuffer(plugin, project, (raw) => replaceSceneBody(raw, record.sceneId, fresh), true);
 		scheduleFlush(plugin, project);
 	};
-	/** The single write path every alt-text mutation below goes through:
-	 *  Scene's live field when it's mounted (`sceneScriptEditorRef.current` —
-	 *  Scene's Script mode), else the raw-text `replaceAltContentInScript`
-	 *  (script-view.tsx) — for Act, and for Scene's own Pages/Outline modes,
-	 *  where the field isn't mounted. Same raw-text approach as book-view.tsx's
-	 *  `replaceAltContentInBook`. */
+	/** How every alternative is changed: through the scene's live field while it's
+	 *  mounted (`sceneScriptEditorRef`, its Write tab), else in the script's text
+	 *  (`replaceAltContentInScript`, script-view.tsx) for an act's page and a scene's
+	 *  Pages and Outline. */
 	const applyAltContentChange = (id: string, text: string) => {
 		if (sceneScriptEditorRef.current) {
 			sceneScriptEditorRef.current.replaceAltContent(id, text);
@@ -675,148 +546,28 @@ function EntityPage({ view }: { view: EntityView }) {
 	 *  `FountainField`'s `onChange` doc: a later action reading pre-undo text
 	 *  back from disk would revive what was undone). */
 	const writeSceneScript = (sceneId: string, proj: ProjectDef, value: string, urgent: boolean) => {
-		mutateScriptBuffer(plugin, proj, (raw) => replaceSceneBody(raw, sceneId, value));
+		mutateScriptBuffer(plugin, proj, (raw) => replaceSceneBody(raw, sceneId, value), true);
 		scheduleFlush(plugin, proj, urgent ? undefined : { debounceMs: 600 });
 	};
-	/** Scene page's Script section: same Script/Pages preview + search pattern
-	 *  as the main Script view, scoped to just this scene's own excerpt.
-	 *  Remembered per-note in `localStorage` — same "which pane was open last
-	 *  time" preference the main Script view keeps under `loom-script-mode:`,
-	 *  just keyed separately since a Scene note's own excerpt view is a
-	 *  distinct surface from the whole-script one. */
+	/** Which tab the scene page shows: Write, Pages or Outline. Remembered per note in
+	 *  `localStorage`, apart from the Script's own choice. */
 	const [sceneScriptMode, setSceneScriptMode] = usePersistedChoice(
 		record ? `loom-scene-script-mode:${record.path}` : null,
 		SCENE_TABS,
 		'write'
 	);
 	const [sceneScriptQuery, setSceneScriptQuery] = useState('');
-	const [sceneScriptMatchIndex, setSceneScriptMatchIndex] = useState(0);
 	const sceneScriptEditorRef = useRef<FountainFieldHandle | null>(null);
-	/** The Script-mode wrapper div (`.loom-scene-script`) — scoped lookups for
-	 *  a comment's rendered gutter icon (search-driven auto-open) read from
-	 *  here rather than the whole document, in case more than one script
-	 *  editor happens to be mounted at once across different open panes. */
+	/** The Write tab's box (`.loom-scene-script`). A comment's icon is looked up in
+	 *  here, since other tabs of Obsidian can have editors open too. */
 	const sceneScriptEditorWrapRef = useRef<HTMLDivElement | null>(null);
 	const sceneScriptPagesRef = useRef<HTMLDivElement | null>(null);
-	/** Cuts a whole decision point, then hands the field's new body straight to
-	 *  `replaceBody` (fountain-field.tsx) once the write lands, like
-	 *  `handlePasteBranchGroupInScene` below: it's triggered from a right-click
-	 *  menu item, which never blurs the field, so the focus-gated external
-	 *  sync wouldn't run until some later blur. The cursor lands roughly where
-	 *  the removed group started (`bounds.start` from the pre-cut parse, in the
-	 *  scene's body-relative lines); `replaceBody` clamps it. */
-	const handleCutBranchGroupInScene = (groupId: string) => {
-		if (!project) return;
-		let newBody: string | null = null;
-		let cursorLine: number | null = null;
-		void mutateScriptBufferAndFlush(plugin, project, (raw) => {
-			const parsed = parseFountain(raw);
-			const bounds = branchGroupBounds(parsed, groupId);
-			const oldScene = parsed.scenes.find((s) => s.loomId === record?.sceneId);
-			const result = cutBranchGroup(raw, groupId);
-			if (!result) return null;
-			setBranchClipboard(result.cut);
-			if (bounds && oldScene) {
-				const oldExcerptUntrimmed = raw.split('\n').slice(oldScene.line, sceneEndLine(parsed, oldScene)).join('\n');
-				const bodyOffset = oldScene.line + computeSceneBodyLineOffset(oldExcerptUntrimmed);
-				cursorLine = Math.max(0, bounds.start - bodyOffset);
-			}
-			const newParsed = parseFountain(result.text);
-			const newScene = newParsed.scenes.find((s) => s.loomId === record?.sceneId);
-			if (newScene) {
-				const newExcerptUntrimmed = result.text
-					.split('\n')
-					.slice(newScene.line, sceneEndLine(newParsed, newScene))
-					.join('\n');
-				newBody = sceneBodyOf(newExcerptUntrimmed);
-			}
-			return result.text;
-		}).then((ok) => {
-			if (ok && newBody !== null && cursorLine !== null) {
-				sceneScriptEditorRef.current?.replaceBody(newBody, cursorLine);
-			}
-		});
-	};
-	/** The read-only sibling of the above — leaves the group in the document.
-	 *  Never wrote anything, so it never needed `editScriptAndSync`'s own
-	 *  disk round trip to begin with — reads straight off the live buffer
-	 *  (`scriptText`, already kept current via `useScriptBuffer` above) now
-	 *  that one's available. A later paste of what this stashes renumbers/
-	 *  re-ids itself automatically if the source is still around by then
-	 *  (`pasteBranchGroup`, fountain.ts) — nothing extra to do here. */
-	const handleCopyBranchGroupInScene = (groupId: string) => {
-		if (!project || scriptText === null) return;
-		const block = copyBranchGroup(scriptText, groupId);
-		if (block) setBranchClipboard(block);
-	};
-	/** The trash icon on a branch card's own `###` row — deletes just THIS
-	 *  branch, unlike "Cut branch group" (which keeps the whole group
-	 *  recoverable via paste): real prose is genuinely lost, so this confirms
-	 *  first (`confirmDialog`, defined further down this component but
-	 *  already safe to reference here — it's only actually read once this
-	 *  handler is CALLED, by which point the whole component body, including
-	 *  that declaration, has already run). */
-	const handleDeleteBranchInScene = (sectionId: string) => {
-		if (!project) return;
-		void confirmDialog(
-			t('view.script.branch.deleteBranchConfirmTitle'),
-			t('view.script.branch.deleteBranchConfirmDetail'),
-			t('view.script.branch.deleteBranchConfirmButton')
-		).then((confirmed) => {
-			if (!confirmed) return;
-			void mutateScriptBufferAndFlush(plugin, project, (raw) => removeBranchFromGroup(raw, sectionId)).then((ok) => {
-				if (!ok) new Notice(t('view.script.editWriteFailed'));
-			});
-		});
-	};
-	/** Pastes a cut-or-copied decision point, then pushes the field's new body
-	 *  (computed from `result.text` inside `apply`) straight into `replaceBody`
-	 *  — the menu item never blurs the field, so the focus-gated external sync
-	 *  wouldn't show the pasted group until some later blur. */
-	const handlePasteBranchGroupInScene = (line: number) => {
-		if (!project) return;
-		const block = getBranchClipboard();
-		if (!block) return;
-		let pastedBody: string | null = null;
-		let pastedCursorLine: number | null = null;
-		void mutateScriptBufferAndFlush(plugin, project, (raw) => {
-			const parsed = parseFountain(raw);
-			const scene = parsed.scenes.find((s) => s.loomId === record?.sceneId);
-			if (!scene) return null;
-			const bodyOffset = scene.line + computeSceneBodyLineOffset(sceneExcerpt ?? '');
-			const result = pasteBranchGroup(raw, bodyOffset + line, block);
-			if (result === null) {
-				new Notice(t('view.script.branch.pasteRejected'));
-				return null;
-			}
-			const newParsed = parseFountain(result.text);
-			const newScene = newParsed.scenes.find((s) => s.loomId === record?.sceneId);
-			if (newScene) {
-				const newExcerptUntrimmed = result.text
-					.split('\n')
-					.slice(newScene.line, sceneEndLine(newParsed, newScene))
-					.join('\n');
-				pastedBody = sceneBodyOf(newExcerptUntrimmed);
-				pastedCursorLine = result.cursorLine - newScene.line - computeSceneBodyLineOffset(newExcerptUntrimmed);
-			}
-			return result.text;
-		}).then((ok) => {
-			if (ok && pastedBody !== null && pastedCursorLine !== null) {
-				sceneScriptEditorRef.current?.replaceBody(pastedBody, pastedCursorLine);
-			}
-		});
-	};
-	/** Scrolled into view on every tab click (mirrors the main Script view's
-	 *  `tabsRef`/`scrollTabsIntoView`) so switching Script/Pages always lands
-	 *  the section in a convenient spot to work in, not wherever the page
-	 *  happened to be scrolled. */
+	/** Scrolled into view on every tab click, so a switch always lands the section
+	 *  where it can be worked in. */
 	const sceneScriptTabsRef = useRef<HTMLDivElement | null>(null);
-	/** A body line to land on once the scene's Script pane is back — same
-	 *  "stash it, apply once FountainField remounts" pattern as the main
-	 *  Script view's `pendingScrollLineRef`. Also doubles as the initial-open
-	 *  restore, seeded from `loom-scene-script-line:<path>` in `localStorage`
-	 *  (persisted on the field's own `onBlur` below) — same reasoning as the
-	 *  main Script view's identical seeding of its own `pendingScrollLineRef`. */
+	/** The line to land on once the scene's Write field is mounted. Seeded from `loom-
+	 *  scene-script-line:<path>`, written when the field loses the focus and by "Open
+	 *  this scene". */
 	const pendingSceneScrollLineRef = useRef<number | null>(
 		(() => {
 			if (!record) return null;
@@ -825,18 +576,16 @@ function EntityPage({ view }: { view: EntityView }) {
 			return Number.isFinite(n) && n >= 0 ? n : null;
 		})()
 	);
-	/** Same per-note pane memory as `sceneScriptMode` above, own key since a
-	 *  Act note's excerpt is its own separate surface too. No Script mode —
-	 *  Act lost its own editable field, so only Pages/Outline remain. */
+	/** Which tab a script's act page shows, Pages or Outline, remembered per note like
+	 *  `sceneScriptMode`. */
 	const [actScriptMode, setActScriptMode] = usePersistedChoice(
 		record ? `loom-act-script-mode:${record.path}` : null,
 		ACT_TABS,
 		'pages'
 	);
 	const [actScriptQuery, setActScriptQuery] = useState('');
-	const [actScriptMatchIndex, setActScriptMatchIndex] = useState(0);
 	const actScriptPagesRef = useRef<HTMLDivElement | null>(null);
-	/** The Act preview's current page — its own pages, counted from 1. */
+	/** The page the act's Pages are on, counted from 1. */
 	const [actPage, setActPage] = useState(1);
 	/** Same as `sceneScriptTabsRef`, for the Act page's own Script section. */
 	const actScriptTabsRef = useRef<HTMLDivElement | null>(null);
@@ -861,15 +610,12 @@ function EntityPage({ view }: { view: EntityView }) {
 					break;
 				}
 			}
-			if (!(icon instanceof HTMLElement)) {
+			if (!icon?.instanceOf(HTMLElement)) {
 				setOpenComment(null);
 				return;
 			}
-			// The icon can still be IN THE DOM (passing the check above) while
-			// scrolled fully outside its own container's visible viewport — see
-			// script-view.tsx's own copy of this effect for why that matters:
-			// repositioning the popover to that clamped spot overlapped the tabs/
-			// search bar above the editor instead of tracking the actual text.
+			// An icon can be scrolled out of its box and still be in the DOM: a
+			// popover following it there would cover the tabs.
 			const rect = icon.getBoundingClientRect();
 			if (container) {
 				const containerRect = container.getBoundingClientRect();
@@ -888,7 +634,6 @@ function EntityPage({ view }: { view: EntityView }) {
 	/** The panel over the left edge of the page's script or book section: a
 	 *  page only ever has one. */
 	const [panel, setPanel] = useState<WriterPanelKind | null>(null);
-	const writeFm = useFrontmatterWriter(plugin, file);
 
 	// `scriptText` is in the dependency list for the same reason the main
 	// Script view's identical effect needs `text`: on the initial-open restore
@@ -907,10 +652,8 @@ function EntityPage({ view }: { view: EntityView }) {
 		field.scrollToLine(line);
 	}, [sceneScriptMode, scriptText]);
 
-	// Same reasoning as the scene effect just above, `bookText` in place of
-	// `scriptText` — the "Open this chapter" right-click action (Book/Act's
-	// own Preview) navigates here having already seeded
-	// `pendingChapterScrollLineRef` from `localStorage`.
+	// Like the scene effect above, for the place "Open this chapter" has left in
+	// `pendingChapterScrollLineRef`.
 	useEffect(() => {
 		if (chapterEditorMode !== 'write') return;
 		const offset = pendingChapterScrollLineRef.current;
@@ -937,13 +680,16 @@ function EntityPage({ view }: { view: EntityView }) {
 	}, [sceneScriptMode]);
 
 
-	// Drafts are seeded once per file (component is keyed by path) so index
-	// updates triggered by our own saves never clobber what's being typed.
+	// What's typed in a one-line field, saved when it's left. It follows the
+	// note, which can be indexed a moment after its page opens and can change
+	// somewhere else.
 	const [name, setName] = useState(record?.name ?? '');
-	const [reward, setReward] = useState(record?.reward ?? '');
+	useEffect(() => setName(record?.name ?? ''), [record?.name]);
 	const [date, setDate] = useState(record?.date?.raw ?? '');
+	useEffect(() => setDate(record?.date?.raw ?? ''), [record?.date?.raw]);
 	/** Acts: the title emitted into the exported script. */
 	const [displayTitle, setDisplayTitle] = useState(record?.displayTitle ?? '');
+	useEffect(() => setDisplayTitle(record?.displayTitle ?? ''), [record?.displayTitle]);
 	/** Scenes: step 2 of "move to another act" — the act picked in step
 	 *  1, whose scene list is then shown for drag placement. Null = step 1
 	 *  (just the act picker). */
@@ -985,17 +731,6 @@ function EntityPage({ view }: { view: EntityView }) {
 		setSceneSub(sceneSubName);
 		setSceneTime(record.sceneTime);
 	}, [record?.path, record?.type, record?.sceneIntExt, record?.sceneTime, sceneMainName, sceneSubName]);
-	const [sessionNotes, setSessionNotes] = useState<SessionNoteDraft[]>(
-		record?.sessionNotes.map((n, idx) => ({ session: n.session ?? '', text: n.text, places: n.places, involved: n.involved, group: n.group, seq: n.seq, idx })) ?? []
-	);
-	const [objectives, setObjectives] = useState<ObjectiveDraft[]>(
-		record?.objectives.map((o) => ({ name: o.name, finishedOn: o.finishedSession ?? '' })) ?? []
-	);
-	/** Events (GM projects): the "+ Add a condition" builder — OR'd groups of
-	 *  AND'd conditions, each a `{ type, target }` linkpath pick. */
-	const [specialConditions, setSpecialConditions] = useState<SpecialConditionGroup[]>(
-		record?.specialConditions ?? []
-	);
 	/** Pending alias text (committed via + / Enter into native `aliases`). */
 	const [aliasDraft, setAliasDraft] = useState('');
 	/** Session graph section, collapsed by default; remembered per file. */
@@ -1018,21 +753,6 @@ function EntityPage({ view }: { view: EntityView }) {
 	});
 	/** Per-hub-row entity-type filter for the Involve picker. */
 	const [hubFilter, setHubFilter] = useState<Record<string, EntityType | null>>({});
-	// A freshly created note opens before metadataCache has indexed it, so the
-	// record can arrive one tick after mount — seed the drafts then.
-	const seeded = useRef(record !== undefined);
-	useEffect(() => {
-		if (!record || seeded.current) return;
-		seeded.current = true;
-		setName(record.name);
-		setReward(record.reward);
-		setDate(record.date?.raw ?? '');
-		setDisplayTitle(record.displayTitle);
-		setSessionNotes(record.sessionNotes.map((n, idx) => ({ session: n.session ?? '', text: n.text, places: n.places, involved: n.involved, group: n.group, seq: n.seq, idx })));
-		setObjectives(record.objectives.map((o) => ({ name: o.name, finishedOn: o.finishedSession ?? '' })));
-		setSpecialConditions(record.specialConditions);
-	}, [record]);
-
 	// Link completions offer only this project's entities, searched by their
 	// short (user-entered) name — sessions by their date. Inserted as
 	// `target|short name` so the raw link resolves AND reads well.
@@ -1045,11 +765,6 @@ function EntityPage({ view }: { view: EntityView }) {
 		[plugin, project, version]
 	);
 
-	// Reward supports markdown (links, multiple lines); commits on idle (the
-	// markdown field has no blur-style moment that reliably fires before
-	// navigation).
-	const saveReward = useDebouncedFrontmatterField(plugin, file, FM.reward, 'reward');
-
 	/** Opens a wikilink target from the markdown fields: loom entities get
 	 *  their entity page, anything else Obsidian's normal link opening. */
 	const openLinkTarget = (target: string, newTab = false) => {
@@ -1057,8 +772,7 @@ function EntityPage({ view }: { view: EntityView }) {
 		openEntityLink(plugin, view, record.path, target, newTab);
 	};
 
-	/** Act's own Preview's right-click "Open this chapter" (`ActChapterBlocks`'s
-	 *  `onOpenChapter`) — book-view.tsx's `openThisChapter`. */
+	/** "Open this chapter" on the act's Pages. */
 	const openThisChapterFromAct = (chapterId: string, offset: number) =>
 		openThisChapter(plugin, project, view, chapterId, offset);
 
@@ -1131,7 +845,7 @@ function EntityPage({ view }: { view: EntityView }) {
 		) : null;
 	/** Writer, either sub-mode — both resolve quests against their beat type
 	 *  (Scene/Chapter) rather than directly against the anchor (Act), unlike
-	 *  Player/GM (Session). See `questAnchorRole` below. */
+	 *  Player/GM (Session). See `questMoment` below. */
 	const isWriterProject = kindFeatures.script || kindFeatures.book;
 	/** True for BOTH Writer sub-modes (Script's Acts and Prose's Chapters are
 	 *  both manually ordered, `loomSeq`, not dated) — distinct from
@@ -1156,27 +870,15 @@ function EntityPage({ view }: { view: EntityView }) {
 		record.type === 'chapter' && bookText !== null && record.chapterId !== ''
 			? chapterBookText(bookText, record.chapterId)
 			: null;
-	/** Chapter's own browse-all panel row data — same shared
-	 *  `unresolvedCommentRows`/`undecidedAltRows` (script-notes.ts) Book uses,
-	 *  scoped to just `chapterExcerpt` (see `chapterSidePanel`'s own doc
-	 *  comment for why that scope, not the whole book). */
+	/** Rows of the chapter's Comments and Alternatives panel, from this chapter's text
+	 *  only. */
 	const chapterUnresolvedCommentRowsList =
 		chapterExcerpt !== null ? unresolvedCommentRows(chapterExcerpt, bookAnnotations.comments) : [];
 	const chapterUndecidedAltRowsList =
 		chapterExcerpt !== null ? undecidedAltRows(chapterExcerpt, bookAnnotations.altText) : [];
-	/** Always lands in Preview before scrolling — mirrors `Book`'s own
-	 *  `jumpToAnnotation` exactly (force the reading surface, not
-	 *  `MarkdownFieldHandle`'s narrower `scrollToPos`-only API, which has no
-	 *  selection/range concept the way Scene's live `FountainField` does). */
 	const jumpToChapterAnnotation = (span: AnnotationSpan) => {
 		setPanel(null);
-		setChapterEditorMode('pages');
-		window.requestAnimationFrame(() => {
-			const el = chapterPreviewWrapRef.current?.querySelector(`[data-loom-annotation-content="${span.id}"]`);
-			if (!(el instanceof HTMLElement)) return;
-			el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-			if (span.kind === 'comment') bookAnnotations.handleOpenComment(span.id, el.getBoundingClientRect());
-		});
+		chapterFind.jump(bookText, [record.chapterId], span.id);
 	};
 	/** Script-recognized cast — `loomSceneCast`, derived from the script's own
 	 *  character cues by `syncScenes`, shown read-only (editing a scene's cast
@@ -1197,10 +899,8 @@ function EntityPage({ view }: { view: EntityView }) {
 	const chapterItemRecords = plugin.indexer.resolveAll(record.chapterItems, record.path);
 	const chapterMentionedLocationRecords = plugin.indexer.resolveAll(record.chapterMentionedLocations, record.path);
 	const sceneExcerpt = sceneScriptText(scriptText, record.sceneId);
-	/** This scene's own mini nav panel: whatever `##`+ (branch or ordinary)
-	 *  sections exist inside its own line span, using the exact same
-	 *  algorithm as the main Script view's nav tree (`buildNavTree`), just
-	 *  bounded to this one scene instead of the whole document. */
+	/** This scene's Contents: the sections and branches inside it, from the same
+	 *  `buildNavTree` as the Script's, bounded to its lines. */
 	const sceneNavScene = scriptParsed?.scenes.find((s) => s.loomId === record.sceneId) ?? null;
 	// Built FROM the scene's own heading line (`sceneOwnTree` unwraps that
 	// single 'scene' item back out) rather than excluding it — a branch
@@ -1221,17 +921,10 @@ function EntityPage({ view }: { view: EntityView }) {
 	// own trailing `= gather` blank line included.
 	const sceneBodyOf = (excerpt: string) => excerpt.split('\n').slice(computeSceneBodyLineOffset(excerpt)).join('\n');
 	const sceneDraft = sceneExcerpt === null ? '' : sceneBodyOf(sceneExcerpt);
-	/** Same Script/Pages scroll sync as the main Script view, scoped to this
-	 *  scene's own pagination (`pdfPages` run on just the excerpt, not the
-	 *  whole document — a scene's own "page 1" isn't its real position in the
-	 *  script). The editor edits `sceneDraft` (body only, heading stripped),
-	 *  but `sceneBodyPages` is paginated against the full `sceneExcerpt`
-	 *  (heading included, since that's what's actually rendered) — the two
-	 *  don't share a line-numbering origin, so `sceneBodyLineOffset` is
-	 *  computed once to translate between them. `sceneBodyOf`'s `.trim()`
-	 *  means that offset isn't a fixed constant (it eats however many blank
-	 *  lines separate the heading from the body), hence computing it instead
-	 *  of assuming "heading line + 1". */
+	/** Keeps the place when switching between Write and Pages. Write holds the scene
+	 *  without its heading (`sceneDraft`), Pages the whole excerpt, and the blank lines
+	 *  between heading and text vary, so the difference in lines is worked out from the
+	 *  text. */
 	const sceneBodyPages = sceneExcerpt !== null ? pdfPages(parseFountain(sceneExcerpt)) : [];
 	const sceneBodyLineOffset = sceneExcerpt !== null ? computeSceneBodyLineOffset(sceneExcerpt) : 0;
 	/** A fresh, EXCERPT-relative parse — `sceneNavTree` above uses `scriptParsed`
@@ -1247,14 +940,12 @@ function EntityPage({ view }: { view: EntityView }) {
 	// item first to group under its decision-point identifier.
 	const sceneOutlineTree = sceneExcerptParsed ? sceneOwnTree(sceneExcerptParsed, 0, Infinity) : null;
 	/** A branch/section's own page range, same idea as `actScenePageRange`
-	 *  — its block is `[section.line, nextSectionAtLevel)`, at whatever level
-	 *  it's nested to, since a branch can sit at any depth. */
+	 *  — its block is `[section.line, branchEndLine)`. */
 	const sceneOutlinePageRange = (node: NavNode): string => {
 		if (!sceneExcerptParsed) return '—';
 		const section = sceneExcerptParsed.sections.find((s) => s.line === node.line);
 		if (!section) return '—';
-		const end = nextSectionAtLevel(sceneExcerptParsed, section.line, section.level) ?? Infinity;
-		return pageRange(sceneBodyPages, section.line, end);
+		return pageRange(sceneBodyPages, section.line, branchEndLine(sceneExcerptParsed, section));
 	};
 	/** `bodyLine` is 0-based against `sceneDraft` (what `FountainField.getTopLine`
 	 *  returns); translated to the excerpt's own line numbering before matching
@@ -1333,17 +1024,10 @@ function EntityPage({ view }: { view: EntityView }) {
 	const actUndecidedAltRowsList = actChapterExcerpts.flatMap((excerpt) =>
 		undecidedAltRows(excerpt, bookAnnotations.altText)
 	);
-	/** Always lands in Preview before scrolling — mirrors `Book`'s own
-	 *  `jumpToAnnotation`/Chapter's own `jumpToChapterAnnotation` exactly. */
+	const actChapterIds = actChapters.map((ch) => ch.chapterId);
 	const jumpToActBookAnnotation = (span: AnnotationSpan) => {
 		setPanel(null);
-		setActBookMode('pages');
-		window.requestAnimationFrame(() => {
-			const el = actBookPreviewWrapRef.current?.querySelector(`[data-loom-annotation-content="${span.id}"]`);
-			if (!(el instanceof HTMLElement)) return;
-			el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-			if (span.kind === 'comment') bookAnnotations.handleOpenComment(span.id, el.getBoundingClientRect());
-		});
+		chapterFind.jump(bookText, actChapterIds, span.id);
 	};
 	const isSession = roleOf(record.type) === 'anchor';
 	const isBeat = roleOf(record.type) === 'beat';
@@ -1366,23 +1050,29 @@ function EntityPage({ view }: { view: EntityView }) {
 				.findIndex((s) => s.path === record.path) + 1
 		: 0;
 
-	/**
-	 * THE write path for a loom frontmatter list on any file: reads the raw
-	 * array (legacy spellings included), hands it to `apply`, writes the loom
-	 * key back. `apply` may mutate in place or return a replacement. All
-	 * cross-file edits (members, other notes' session notes/relationships) go
-	 * through here so unknown fields survive and legacy keys get cleaned up.
-	 */
-	const editFmList = (
+	const writeFm = (apply: (fm: Record<string, unknown>) => void) => void writeFmAt(plugin.app, record.path, apply);
+	/** Edits a list in the frontmatter of any note, as it's stored: what this
+	 *  page doesn't show of it stays. */
+	const editFmList = (path: string, key: string, apply: (arr: unknown[]) => unknown[] | void) =>
+		void writeFmAt(plugin.app, path, (fm) => editLoomList(fm, key, apply));
+	/** Edits one entry of a list of session notes or objectives. */
+	const editEntry = (
 		path: string,
 		key: string,
-		apply: (arr: unknown[]) => unknown[] | void
-	) => {
-		writeFmAt(plugin.app, path, (fm) => editLoomList(fm, key, apply)).catch((e) => {
-			console.error(`Loom Loom: failed to update ${key}`, e);
-			new Notice(t('view.entity.common.saveFailed'));
+		textKey: 'text' | 'name',
+		idx: number,
+		apply: (entry: Record<string, unknown>) => void
+	) =>
+		editFmList(path, key, (arr) => {
+			if (idx >= arr.length) return;
+			const entry = entryObject(arr[idx], textKey);
+			apply(entry);
+			arr[idx] = entry;
 		});
-	};
+	const removeEntry = (path: string, key: string, idx: number) =>
+		editFmList(path, key, (arr) => {
+			arr.splice(idx, 1);
+		});
 
 	/** The title, typed over: renames the note, or the heading it stands for in
 	 *  the script or the book. Enter and leaving the field both get here, and two
@@ -1502,22 +1192,16 @@ function EntityPage({ view }: { view: EntityView }) {
 		});
 
 	/**
-	 * Scene page: commits the Location + Sublocation fields together (they're
-	 * interdependent — changing one can mean reparenting the other).
+	 * Scene page: commits Location and Sublocation together, since changing one can
+	 * mean moving the other under a new parent.
 	 *
-	 * Location/Sublocation ARE the linked entity's Name field, same as
-	 * everywhere else in the app: if a location/sublocation is already linked
-	 * to this scene, editing the text renames THAT entity rather than
-	 * creating a differently-named duplicate and silently detaching the old
-	 * one. Only when nothing is linked yet does it fall back to matching an
-	 * existing location by name, or creating a new one.
+	 * They work like the linked place's Name field: editing the text renames that
+	 * place. With nothing linked yet, a known name links that place and an unknown one
+	 * makes a new one.
 	 *
-	 * A rename that would land on an ALREADY-linked entity's own name asks
-	 * first (`resolveOrRename`'s confirm step, below) — that entity may be
-	 * referenced by other scenes too, so silently renaming it everywhere off
-	 * one scene's heading edit was a trap. Cancelling reverts the field(s)
-	 * that would have been renamed and aborts the whole commit rather than
-	 * leaving Location and Sublocation half-applied against each other.
+	 * A rename asks first (`resolveOrRename`), because other scenes may use the same
+	 * place. Cancelling puts the fields back and drops the whole commit, so the two
+	 * never end up half applied.
 	 */
 	/** Takes the values explicitly where the caller just set them — the
 	 *  state here is still the previous render's. */
@@ -1645,7 +1329,7 @@ function EntityPage({ view }: { view: EntityView }) {
 							return;
 						}
 					}
-					await reparentLocation(currentSub, mainRecord);
+					await setParentLocation(plugin, project, currentSub, linkTargetOf(mainRecord));
 					target = { ...currentSub, name: subName, parentLocation: linkTargetOf(mainRecord) };
 					if (currentSub.name.trim().toLowerCase() !== subKey) {
 						await renameEntityRecord(plugin, project, target, subName);
@@ -1705,59 +1389,6 @@ function EntityPage({ view }: { view: EntityView }) {
 		void commitSceneLocation();
 	};
 
-	const commitSessionNotes = (next: SessionNoteDraft[]) => {
-		setSessionNotes(next);
-		const asLink = (v: string) => (v.startsWith('[[') ? v : `[[${v}]]`);
-		editFmList(record.path, FM.sessionNotes, (arr) =>
-			next
-				.filter(
-					(n) =>
-						n.session.trim() !== '' ||
-						n.text.trim() !== '' ||
-						n.involved.length > 0 ||
-						n.group.length > 0 ||
-						n.places.length > 0
-				)
-				.map((n) => {
-					// Merge over the stored entry (matched by seeded index) so
-					// fields this editor doesn't know about survive; every field
-					// it does know is written — dropping one silently erases it.
-					const prev =
-						n.idx !== null && typeof arr[n.idx] === 'object' && arr[n.idx] !== null
-							? { ...(arr[n.idx] as Record<string, unknown>) }
-							: {};
-					const out: Record<string, unknown> = {
-						...prev,
-						session: n.session.trim() === '' ? '' : `[[${n.session.trim()}]]`,
-						text: n.text,
-					};
-					if (n.places.length > 0) out.places = n.places.map(asLink);
-					else delete out.places;
-					if (n.involved.length > 0) out.involved = n.involved.map(asLink);
-					else delete out.involved;
-					if (n.group.length > 0) out.group = n.group.map(asLink);
-					else delete out.group;
-					if (n.seq !== null) out.seq = n.seq;
-					return out;
-				})
-		);
-	};
-
-	// Quest objectives: written to `loomObjectives` as `{ name, finishedOn? }`.
-	// Empty rows (no name, no session) are dropped on commit.
-	const commitObjectives = (next: ObjectiveDraft[]) => {
-		setObjectives(next);
-		editFmList(record.path, FM.objectives, () =>
-			next
-				.filter((o) => o.name.trim() !== '' || o.finishedOn !== '')
-				.map((o) => {
-					const out: Record<string, unknown> = { name: o.name };
-					if (o.finishedOn !== '') out.finishedOn = `[[${o.finishedOn}]]`;
-					return out;
-				})
-		);
-	};
-
 	const pcs = isSession && project ? attendancePcs(plugin, project, record) : [];
 	const attendingPaths = new Set(
 		record.attendance
@@ -1773,11 +1404,6 @@ function EntityPage({ view }: { view: EntityView }) {
 				.filter((r): r is EntityRecord => r !== null && r !== undefined)
 		: [];
 	const characters = isQuest && project ? plugin.indexer.getAll('character', project.root) : [];
-	const writeQuestGivers = (targets: string[]) => {
-		writeFm((fm) => {
-			setLoomKey(fm, FM.questGiver, targets.map((n) => `[[${n}]]`));
-		});
-	};
 	const questReceived =
 		isQuest && record.questReceived !== null
 			? plugin.indexer.resolve(record.questReceived, record.path)
@@ -1798,15 +1424,9 @@ function EntityPage({ view }: { view: EntityView }) {
 		});
 	};
 	const sessionsNewestFirst = [...sessions].sort((a, b) => (b.date?.sortKey ?? 0) - (a.date?.sortKey ?? 0));
-	// A quest resolves against whatever unit play/writing actually happens
-	// in: Sessions in a Player/GM project (acts/chapters have no date or
-	// single sitting of their own) — but a Scene in Writer/Script or a
-	// Chapter in Writer/Prose, both of which resolve against their beat
-	// type rather than the anchor, unlike Player/GM. `questAnchorRole` is
-	// what a resolved link must be to count as valid.
-	const questAnchorType = isWriterProject ? beatType : anchorType;
-	const questAnchorRole = isWriterProject ? 'beat' : 'anchor';
-	const questAnchorsSorted = (project ? plugin.indexer.getAll(questAnchorType, project.root) : [])
+	/** What a quest is received and ends in; a link to anything else doesn't count. */
+	const questMoment = questAnchorType(project?.config);
+	const questAnchorsSorted = (project ? plugin.indexer.getAll(questMoment, project.root) : [])
 		.slice()
 		.sort((a, b) =>
 			seqOrdered ? (seqKey(a)) - (seqKey(b)) : (b.date?.sortKey ?? 0) - (a.date?.sortKey ?? 0)
@@ -1910,23 +1530,9 @@ function EntityPage({ view }: { view: EntityView }) {
 			setLoomKey(fm, FM.sublocationOrder, ordered.map((s) => `[[${linkTargetOf(s)}]]`));
 		});
 	};
-	/** Makes a sublocation a main location of its own — the ✕ on its parent's
-	 *  Sublocations list or on its own "Sublocation of" chip. */
+	/** The ✕ on its parent's Sublocations list or on its own "Sublocation of" chip. */
 	const releaseSublocation = (s: EntityRecord) => {
-		const childFile = plugin.app.vault.getFileByPath(s.path);
-		if (!childFile) return;
-		void (async () => {
-			try {
-				await plugin.app.fileManager.processFrontMatter(childFile, (fm: Record<string, unknown>) => {
-					clearFmKeys(fm, 'loomparentlocation', 'parentlocation');
-				});
-				// Back to the top-level name (no parent).
-				await renameLocationFile(s, undefined);
-			} catch (e) {
-				console.error('Loom Loom: failed to detach sublocation', e);
-				new Notice(t('view.entity.location.detachFailed'));
-			}
-		})();
+		if (project) void setParentLocation(plugin, project, s, null);
 	};
 	const detachSublocation = (s: EntityRecord) => {
 		releaseSublocation(s);
@@ -2022,38 +1628,14 @@ function EntityPage({ view }: { view: EntityView }) {
 		isEvent && kindFeatures.eventPlanning && project ? plugin.indexer.getAll('decisionPoint', project.root) : [];
 	const currentDecisionPoint =
 		record.decisionPoint !== null ? plugin.indexer.resolve(record.decisionPoint, record.path) : null;
-	/** Runs the lock evaluator over the whole project. `justWritten`, when
-	 *  given, is awaited via `waitForMetadataSync` first — the ONE record at
-	 *  risk of being stale is whichever file a caller just wrote, so
-	 *  targeting that file specifically is both correct AND cheap (no
-	 *  project-wide rescan the way `rebuildNow` would be, which doesn't even
-	 *  fix the staleness — it just re-reads metadataCache exactly as it
-	 *  currently stands, same race). Called after any edit that can affect
-	 *  an event's lock state; a no-op outside GM projects. */
-	const triggerEventLockRecompute = (justWritten?: TFile | null) => {
-		if (!project || !kindFeatures.eventPlanning) return;
-		void (async () => {
-			if (justWritten) await waitForMetadataSync(plugin.app, justWritten);
-			await recomputeEventLocks(plugin.app, plugin.indexer, project.root);
-		})();
-	};
-	/** Awaitable sibling of `writeFm` — same target file, same error handling,
-	 *  just exposes the write's completion so a lock recompute can be chained
-	 *  after it lands rather than firing on a stale index. */
-	const writeFmAwait = async (apply: (fm: Record<string, unknown>) => void) => {
-		if (!file) return;
-		try {
-			await plugin.app.fileManager.processFrontMatter(file, apply);
-		} catch (e) {
-			console.error('Loom Loom: failed to update frontmatter', e);
-			new Notice(t('view.entity.common.saveFailed'));
-		}
-	};
+	const recheck = (path: string) => void recheckLocks(plugin.app, plugin.indexer, path);
+	/** `writeFm` for what a lock can depend on. */
+	const writeFmAndRecheck = (apply: (fm: Record<string, unknown>) => void) =>
+		void writeFmAt(plugin.app, record.path, apply).then((saved) => saved && recheck(record.path));
 	const setEventDecisionPoint = (target: string | null) => {
 		void (async () => {
 			if (target === null) {
-				await writeFmAwait((fm) => clearFmKeys(fm, 'loomdecisionpoint', 'decisionpoint'));
-				triggerEventLockRecompute(file);
+				writeFmAndRecheck((fm) => clearFmKeys(fm, 'loomdecisionpoint', 'decisionpoint'));
 				return;
 			}
 			// Same fast-path-then-wait resolve as `addDecisionPointEvent` — a
@@ -2072,8 +1654,7 @@ function EntityPage({ view }: { view: EntityView }) {
 					if (!linked) return;
 				}
 			}
-			await writeFmAwait((fm) => setLoomKey(fm, FM.decisionPoint, `[[${target}]]`));
-			triggerEventLockRecompute(file);
+			writeFmAndRecheck((fm) => setLoomKey(fm, FM.decisionPoint, `[[${target}]]`));
 		})();
 	};
 	// Decision Point page: its own session — a direct link, not a full
@@ -2081,12 +1662,8 @@ function EntityPage({ view }: { view: EntityView }) {
 	// Changing it cascades onto every member event's own session.
 	const currentDpSession =
 		record.decisionPointSession !== null ? plugin.indexer.resolve(record.decisionPointSession, record.path) : null;
-	const setDecisionPointSession = (target: string | null) => {
-		void (async () => {
-			const ok = await cascadeDecisionPointSession(plugin.app, plugin.indexer, record, target);
-			if (!ok) new Notice(t('view.entity.common.saveFailed'));
-		})();
-	};
+	const setDecisionPointSession = (target: string | null) =>
+		void cascadeDecisionPointSession(plugin.app, plugin.indexer, record, target);
 	// Decision Point page: its member events, ordered by `decisionPointOrder`.
 	const decisionPointEvents = (() => {
 		if (!isDecisionPoint || !project) return [];
@@ -2123,31 +1700,18 @@ function EntityPage({ view }: { view: EntityView }) {
 					if (!linked) return;
 				}
 			}
-			const f = plugin.app.vault.getFileByPath(rec.path);
-			if (!f) return;
-			try {
-				await plugin.app.fileManager.processFrontMatter(f, (fm: Record<string, unknown>) =>
-					setLoomKey(fm, FM.decisionPoint, `[[${linkTargetOf(record)}]]`)
-				);
-			} catch (e) {
-				console.error('Loom Loom: failed to update frontmatter', e);
-				new Notice(t('view.entity.common.saveFailed'));
-				return;
-			}
+			const link = `[[${linkTargetOf(record)}]]`;
+			if (!(await writeFmAt(plugin.app, rec.path, (fm) => setLoomKey(fm, FM.decisionPoint, link)))) return;
 			writeDecisionPointOrder([...decisionPointEvents, rec]);
-			triggerEventLockRecompute(f);
+			recheck(rec.path);
 		})();
 	};
 	/** Removes an event from this decision point (clears its `decisionPoint`). */
 	const removeDecisionPointEvent = (e: EntityRecord) => {
-		const f = plugin.app.vault.getFileByPath(e.path);
-		if (!f) return;
 		void (async () => {
-			await plugin.app.fileManager.processFrontMatter(f, (fm: Record<string, unknown>) => {
-				clearFmKeys(fm, 'loomdecisionpoint', 'decisionpoint');
-			});
+			if (!(await writeFmAt(plugin.app, e.path, (fm) => clearFmKeys(fm, 'loomdecisionpoint', 'decisionpoint')))) return;
 			writeDecisionPointOrder(decisionPointEvents.filter((o) => o.path !== e.path));
-			triggerEventLockRecompute(f);
+			recheck(e.path);
 		})();
 	};
 
@@ -2155,55 +1719,34 @@ function EntityPage({ view }: { view: EntityView }) {
 	// writes `planned`/`happened`/`lore` directly — `locked` is written solely
 	// by the lock-recompute pass (`recomputeEventLocks`, gm-lock.ts), never
 	// picked here.
-	const setEventStatus = (kind: EventKind) => {
-		void (async () => {
-			await writeFmAwait((fm) => setLoomKey(fm, FM.eventKind, kind));
-			triggerEventLockRecompute(file);
-		})();
-	};
+	const setEventStatus = (kind: EventKind) => writeFmAndRecheck((fm) => setLoomKey(fm, FM.eventKind, kind));
 	const setImprovised = (v: boolean) => {
 		writeFm((fm) => setLoomKey(fm, FM.improvised, v));
 	};
 	const commitSpecialConditions = (next: SpecialConditionGroup[]) => {
-		setSpecialConditions(next);
-		void (async () => {
-			// Compute the new lock state synchronously against the EDITED
-			// conditions and write it in the same transaction as the edit, so
-			// deleting a condition unlocks the event immediately rather than
-			// after `triggerEventLockRecompute` catches up. A frozen
-			// (`happened`/`lore`) event is never touched, matching
-			// `recomputeEventLocks`.
-			const stillFrozen = record.eventKind === 'happened' || record.eventKind === 'lore';
-			const result =
-				!stillFrozen && project && kindFeatures.eventPlanning
-					? evaluateEvent({ ...record, specialConditions: next }, plugin.indexer, project.root)
-					: null;
-			await writeFmAwait((fm) => {
-				setLoomKey(
-					fm,
-					FM.specialConditions,
-					next.map((g) => ({
-						conditions: g.conditions.map((c) => ({
-							type: c.type,
-							target: c.target === '' ? '' : `[[${c.target}]]`,
-						})),
-					}))
-				);
-				if (result) {
-					setLoomKey(fm, FM.eventKind, result.eventKind);
-					setLoomKey(fm, FM.eventLockReasons, result.reasons);
-				}
-			});
-			// Backstop only now — the write above already applied this event's
-			// own new lock state, so this pass has nothing left to do for IT,
-			// but still catches any knock-on effect on OTHER events (e.g. this
-			// event just became the last one needed to unblock a sibling's own
-			// `eventHappened` condition — never true here since editing
-			// conditions can't change THIS event's own `happened` status, but
-			// kept for the same defense-in-depth every other lock-affecting
-			// write in this file already has).
-			triggerEventLockRecompute(file);
-		})();
+		plugin.indexer.patchRecord(record.path, { specialConditions: next });
+		// The event's own new lock state is written along with the edit, so that
+		// taking a condition out unlocks it at once. The recheck is for the events
+		// that depend on this one. A `happened` or `lore` event is never touched,
+		// as in `recomputeEventLocks`.
+		const settled = record.eventKind === 'happened' || record.eventKind === 'lore';
+		const result =
+			!settled && project && kindFeatures.eventPlanning
+				? evaluateEvent({ ...record, specialConditions: next }, plugin.indexer, project.root)
+				: null;
+		writeFmAndRecheck((fm) => {
+			setLoomKey(
+				fm,
+				FM.specialConditions,
+				next.map((g) => ({
+					conditions: g.conditions.map((c) => ({ type: c.type, target: c.target === '' ? '' : `[[${c.target}]]` })),
+				}))
+			);
+			if (result) {
+				setLoomKey(fm, FM.eventKind, result.eventKind);
+				setLoomKey(fm, FM.eventLockReasons, result.reasons);
+			}
+		});
 	};
 	/** Which entity type a condition's target search picks from. */
 	const conditionTargetType = (type: SpecialConditionType): EntityType =>
@@ -2255,111 +1798,6 @@ function EntityPage({ view }: { view: EntityView }) {
 		return `${t('view.entity.event.lockedReasonConditionPrefix')} ${conditionTypeLabel(cond.type)} — ${targetRec?.name ?? cond.target}`;
 	};
 
-	/** Renames a location's file to its managed name for `parentName` (undefined
-	 *  = top-level). Obsidian updates the links. */
-	const renameLocationFile = async (rec: EntityRecord, parentName: string | undefined) => {
-		if (!project) return;
-		const f = plugin.app.vault.getFileByPath(rec.path);
-		if (!f) return;
-		const base = managedEntityFileName(project.name, 'location', rec.name, parentName);
-		if (f.basename === base) return;
-		const dir = f.parent?.path ?? '';
-		const newPath = normalizePath(dir === '' ? `${base}.md` : `${dir}/${base}.md`);
-		// A same-named sublocation already sits under that parent: keep this
-		// file's name rather than numbering it.
-		if (plugin.app.vault.getAbstractFileByPath(newPath) !== null) {
-			new Notice(t('project.common.nameExists'));
-			return;
-		}
-		try {
-			await plugin.app.fileManager.renameFile(f, newPath);
-		} catch (e) {
-			console.error('Loom Loom: location rename failed', e);
-		}
-	};
-	const setParentLocation = (target: string) => {
-		const f = plugin.app.vault.getFileByPath(record.path);
-		if (!f) return;
-		void (async () => {
-			await plugin.app.fileManager.processFrontMatter(f, (fm: Record<string, unknown>) => {
-				setLoomKey(fm, FM.parentLocation, `[[${target}]]`);
-			});
-			const parent = plugin.indexer.resolve(target, record.path);
-			await renameLocationFile(record, parent?.type === 'location' ? parent.name : undefined);
-		})();
-	};
-	/** Reparents an ARBITRARY location entity onto a new parent (unlike
-	 *  `setParentLocation`, which always acts on this page's own `record`) —
-	 *  used by the Scene page's modular location editor when a scene's main
-	 *  location changes while a sublocation stays linked, so that same
-	 *  sublocation note follows rather than a second one being created. */
-	const reparentLocation = async (rec: EntityRecord, parent: EntityRecord) => {
-		const f = plugin.app.vault.getFileByPath(rec.path);
-		if (!f) return;
-		await plugin.app.fileManager.processFrontMatter(f, (fm: Record<string, unknown>) => {
-			setLoomKey(fm, FM.parentLocation, `[[${linkTargetOf(parent)}]]`);
-		});
-		await renameLocationFile(rec, parent.name);
-	};
-	/** The project's Maps store (`Entities/Maps/<Project> Maps.json`), or null. */
-	const mapFileFor = (): TFile | null => (project ? findMapsFile(plugin.app, project) : null);
-	const zoneIsThisLocation = (z: unknown): boolean => {
-		const loc = (z as { location?: unknown })?.location;
-		if (typeof loc !== 'string' || loc === '') return false;
-		return plugin.indexer.resolve(loc, record.path)?.path === record.path;
-	};
-	const zonesOf = (m: unknown): unknown[] => {
-		const zs = (m as { zones?: unknown })?.zones;
-		return Array.isArray(zs) ? zs : [];
-	};
-	const readMapData = async (): Promise<{ file: TFile; data: { maps?: unknown[]; zones?: unknown[] } } | null> => {
-		const file = mapFileFor();
-		if (!file) return null;
-		try {
-			const data = JSON.parse(await plugin.app.vault.read(file)) as { maps?: unknown[]; zones?: unknown[] };
-			return { file, data };
-		} catch {
-			return null;
-		}
-	};
-	/** Whether this location has a zone on any of the project's maps. */
-	const locationHasZone = async (): Promise<boolean> => {
-		const r = await readMapData();
-		if (!r) return false;
-		const all = Array.isArray(r.data.maps)
-			? r.data.maps.flatMap(zonesOf)
-			: Array.isArray(r.data.zones)
-				? r.data.zones
-				: [];
-		return all.some(zoneIsThisLocation);
-	};
-	/** Removes this location's zones from every map, returning whether any existed.
-	 *  A location becoming a sublocation can't own a map zone (zones associate a
-	 *  main location only). */
-	const dropMapZonesForThisLocation = async (): Promise<boolean> => {
-		const r = await readMapData();
-		if (!r) return false;
-		const { file, data } = r;
-		if (Array.isArray(data.maps)) {
-			let changed = false;
-			const maps = data.maps.map((m) => {
-				const zs = zonesOf(m);
-				const kept = zs.filter((z) => !zoneIsThisLocation(z));
-				if (kept.length !== zs.length) changed = true;
-				return { ...(m as Record<string, unknown>), zones: kept };
-			});
-			if (!changed) return false;
-			await plugin.app.vault.modify(file, JSON.stringify({ ...data, maps }, null, '\t'));
-			return true;
-		}
-		if (Array.isArray(data.zones)) {
-			const kept = data.zones.filter((z) => !zoneIsThisLocation(z));
-			if (kept.length === data.zones.length) return false;
-			await plugin.app.vault.modify(file, JSON.stringify({ ...data, zones: kept }, null, '\t'));
-			return true;
-		}
-		return false;
-	};
 	/** "Sublocation of" candidates: every other location (sublocations
 	 *  included — the whole child hierarchy moves along), minus this location's
 	 *  own descendants so a cycle can't be built. */
@@ -2368,29 +1806,6 @@ function EntityPage({ view }: { view: EntityView }) {
 				.filter((l) => l.path !== record.path && !descendsFromThis(l))
 				.sort((a, b) => a.name.localeCompare(b.name))
 		: [];
-	/** Nests this location under `target` — warning first when it has a zone on
-	 *  the map, since a sublocation can't own one and the zone is deleted. */
-	const makeSublocationOf = (target: string) => {
-		void (async () => {
-			if (!(await locationHasZone())) {
-				setParentLocation(target);
-				return;
-			}
-			new ConfirmModal(
-				plugin.app,
-				t('view.entity.location.turnIntoSublocationTitle'),
-				t('view.entity.location.turnIntoSublocationDetail'),
-				() => {
-					void (async () => {
-						await dropMapZonesForThisLocation();
-						setParentLocation(target);
-					})();
-				},
-				t('view.entity.location.turnIntoSublocationCta')
-			).open();
-		})();
-	};
-
 	// Faction members: dedicated character list, not relationships. The faction's
 	// `members` frontmatter is the membership's only home — the character page's
 	// "Member of" section edits the same entries, so both pages always agree.
@@ -2592,21 +2007,8 @@ function EntityPage({ view }: { view: EntityView }) {
 					.filter((g) => g.scenes.length > 0)
 					.sort((a, b) => recordLabel(a.holder, project).localeCompare(recordLabel(b.holder, project)))
 			: [];
-		const currentItemLinks = () => itemRecords.map((r) => `[[${linkTargetOf(r)}]]`);
-		// A GM "Group carries an item" condition reads a PC's own `loomItems`,
-		// so any change here can flip which events are locked.
-		const setItemLinks = (links: string[]) => {
-			void (async () => {
-				await writeFmAwait((fm) => setLoomKey(fm, FM.items, links));
-				triggerEventLockRecompute(file);
-			})();
-		};
-		const addItemLink = (linkTarget: string) => {
-			if (currentItemLinks().includes(`[[${linkTarget}]]`)) return;
-			setItemLinks([...currentItemLinks(), `[[${linkTarget}]]`]);
-		};
-		const removeItem = (item: EntityRecord) =>
-			setItemLinks(itemRecords.filter((r) => r.path !== item.path).map((r) => `[[${linkTargetOf(r)}]]`));
+		const setItem = (holder: string, item: string, on: boolean) => void setLink(plugin, holder, FM.items, item, on);
+		const addItemLink = (item: string) => setItem(record.path, item, true);
 		/** Gives `owner` a copy of `item` of their own, in its place among what
 		 *  they carry, and opens it. A copy of a copy is of the original. */
 		const makeItemCopy = async (item: EntityRecord, owner: EntityRecord) => {
@@ -2615,15 +2017,19 @@ function EntityPage({ view }: { view: EntityView }) {
 			try {
 				const copy = await createItemCopy(plugin, project, original, owner);
 				const link = `[[${copy.basename}]]`;
-				await writeFmAt(plugin.app, owner.path, (fm) =>
-					editLoomList(fm, FM.items, (arr) => {
-						const isItem = (x: unknown) =>
-							typeof x === 'string' && plugin.indexer.resolve(extractLinkpath(x) ?? '', owner.path)?.path === item.path;
-						return arr.some(isItem) ? arr.map((x) => (isItem(x) ? link : x)) : [...arr, link];
-					})
+				const saved = await writeFmAt(
+					plugin.app,
+					owner.path,
+					(fm) =>
+						editLoomList(fm, FM.items, (arr) => {
+							const isItem = (x: unknown) =>
+								typeof x === 'string' && plugin.indexer.resolve(extractLinkpath(x) ?? '', owner.path)?.path === item.path;
+							return arr.some(isItem) ? arr.map((x) => (isItem(x) ? link : x)) : [...arr, link];
+						}),
+					t('view.entity.items.copyCreateFailed')
 				);
-				const ownerFile = plugin.app.vault.getFileByPath(owner.path);
-				if (ownerFile) triggerEventLockRecompute(ownerFile);
+				if (!saved) return;
+				recheck(owner.path);
 				view.openEntity(copy.path);
 			} catch (e) {
 				console.error('Loom Loom: failed to create character-specific item', e);
@@ -2646,43 +2052,6 @@ function EntityPage({ view }: { view: EntityView }) {
 						.getAll('location', project.root)
 						.filter((l) => l.items.some((lp) => plugin.indexer.resolve(lp, l.path)?.path === record.path))
 				: [];
-		const addItemToHolder = (holder: EntityRecord) => {
-			const f = plugin.app.vault.getFileByPath(holder.path);
-			if (!f) return;
-			void (async () => {
-				await plugin.app.fileManager.processFrontMatter(f, (fm: Record<string, unknown>) =>
-					editLoomList(fm, FM.items, (arr) => {
-						const present = arr.some(
-							(x) =>
-								typeof x === 'string' &&
-								plugin.indexer.resolve(extractLinkpath(x) ?? '', holder.path)?.path === record.path
-						);
-						if (!present) arr.push(`[[${linkTargetOf(record)}]]`);
-					})
-				);
-				// A GM "Group carries an item" condition reads a PC's own
-				// `loomItems`, so a new holder can flip which events are locked.
-				triggerEventLockRecompute(f);
-			})();
-		};
-		const removeItemFromHolder = (holder: EntityRecord) => {
-			const f = plugin.app.vault.getFileByPath(holder.path);
-			if (!f) return;
-			void (async () => {
-				await plugin.app.fileManager.processFrontMatter(f, (fm: Record<string, unknown>) =>
-					editLoomList(fm, FM.items, (arr) =>
-						arr.filter(
-							(x) =>
-								!(
-									typeof x === 'string' &&
-									plugin.indexer.resolve(extractLinkpath(x) ?? '', holder.path)?.path === record.path
-								)
-						)
-					)
-				);
-				triggerEventLockRecompute(f);
-			})();
-		};
 		// A character-specific item copy: original + owning-character links.
 		const isItemCopy =
 			record.type === 'item' && record.itemOrigin !== null && record.itemOwner !== null;
@@ -2695,11 +2064,11 @@ function EntityPage({ view }: { view: EntityView }) {
 		// creating a session-less note if the event has none yet.
 		const addExistingEventToPage = (event: EntityRecord) => {
 			const key = isLocation ? 'places' : 'involved';
-			writeFmAt(plugin.app, event.path, (fm) => involveInFirstNote(fm, key, `[[${linkTargetOf(record)}]]`)).catch(
-				(e) => {
-					console.error('Loom Loom: failed to add event to page', e);
-					new Notice(t('view.entity.events.addFailed'));
-				}
+			void writeFmAt(
+				plugin.app,
+				event.path,
+				(fm) => involveInFirstNote(fm, key, `[[${linkTargetOf(record)}]]`),
+				t('view.entity.events.addFailed')
 			);
 		};
 	/** Rewrites `member`'s entry in `faction`'s members list (role/location). */
@@ -2736,30 +2105,25 @@ function EntityPage({ view }: { view: EntityView }) {
 			})
 		);
 	};
-	const writeOwnerNotes = (owner: EntityRecord, apply: (arr: unknown[]) => void) => {
-		if (owner.path === DRAFT_EVENT_PATH) {
-			setDraftNote((n) => {
-				if (!n) return n;
-				const arr = [structuredClone(n)];
-				apply(arr);
-				return arr[0];
-			});
+	/** Edits one note of an event, or the event being named on a session's page. */
+	const editNote = (en: LocNoteEntry, apply: (note: Record<string, unknown>) => void) => {
+		if (en.owner.path !== DRAFT_EVENT_PATH) {
+			editEntry(en.owner.path, FM.sessionNotes, 'text', en.idx, apply);
 			return;
 		}
-		editFmList(owner.path, FM.sessionNotes, (arr) => {
-			apply(arr);
+		setDraftNote((n) => {
+			if (!n) return n;
+			const note = structuredClone(n);
+			apply(note);
+			return note;
 		});
 	};
-
 
 	// --- loomSeq drag-reorder (session-page events + quests) ------------------
 	// Order lives in each entity's `loomSeq`, shared with the timeline.
 	const writeRecordSeq = (path: string, seq: number) => {
 		plugin.indexer.patchRecord(path, { seq });
-		writeFmAt(plugin.app, path, (fm) => setLoomKey(fm, FM.seq, seq)).catch((e) => {
-			console.error('Loom Loom: failed to save order', e);
-			new Notice(t('view.entity.common.orderSaveFailed'));
-		});
+		void writeFmAt(plugin.app, path, (fm) => setLoomKey(fm, FM.seq, seq), t('view.entity.common.orderSaveFailed'));
 	};
 	const writeOrder = (next: EntityRecord[]) => {
 		if (!next.some((r) => r.path === DRAFT_EVENT_PATH)) {
@@ -2802,13 +2166,13 @@ function EntityPage({ view }: { view: EntityView }) {
 			<Grip
 				onMove={(from, to) => {
 					const ids = moveItem(branches, from, to).flatMap((node) => node.loomId ?? []);
-					if (project) void mutateScriptBufferAndFlush(plugin, project, (raw) => reorderBranchGroup(raw, item.id, ids));
+					if (project) void mutateScriptBufferAndFlush(plugin, project, (raw) => reorderBranchGroup(raw, ids));
 				}}
 			/>
 		);
 		return (
-			<div key={`choice-${item.id}`}>
-				<OutlineLine icon="git-branch" name={item.id} end={tn('view.entity.script.branchCount', branches.length)} />
+			<div key={`choice-${item.line}`}>
+				<OutlineLine icon="git-branch" name={item.name} end={tn('view.entity.script.branchCount', branches.length)} />
 				<div className="loom-writer-outline-children">{branches.map((node, i) => part(node, grip, i + 1))}</div>
 			</div>
 		);
@@ -2865,17 +2229,13 @@ function EntityPage({ view }: { view: EntityView }) {
 		key: 'involved' | 'group' | 'places',
 		apply: (list: unknown[]) => unknown[],
 		dropIfEmpty = false
-	) => {
-		writeOwnerNotes(en.owner, (arr) => {
-			const item = arr[en.idx];
-			if (typeof item !== 'object' || item === null) return;
-			const obj = item as Record<string, unknown>;
-			const cur = obj[key];
+	) =>
+		editNote(en, (note) => {
+			const cur = note[key];
 			const next = apply(Array.isArray(cur) ? cur : []);
-			if (dropIfEmpty && next.length === 0) delete obj[key];
-			else obj[key] = next;
+			if (dropIfEmpty && next.length === 0) delete note[key];
+			else note[key] = next;
 		});
-	};
 	const writeEntryInvolved = (en: LocNoteEntry, apply: (list: unknown[]) => unknown[]) =>
 		writeEntryField(en, 'involved', apply);
 	const writeEntryGroup = (en: LocNoteEntry, apply: (list: unknown[]) => unknown[]) =>
@@ -2939,8 +2299,11 @@ function EntityPage({ view }: { view: EntityView }) {
 					new Notice(t('project.createEntity.alreadyInSession', { name }));
 					return;
 				}
-				await writeFmAt(plugin.app, file.path, (fm) =>
-					appendLoomList(fm, FM.sessionNotes, newNoteEntry(`[[${linkTargetOf(record)}]]`, note))
+				await writeFmAt(
+					plugin.app,
+					file.path,
+					(fm) => appendLoomList(fm, FM.sessionNotes, newNoteEntry(`[[${linkTargetOf(record)}]]`, note)),
+					t('view.entity.events.addFailed')
 				);
 			}
 			if (typeof note.seq === 'number') writeRecordSeq(file.path, note.seq);
@@ -3016,48 +2379,19 @@ function EntityPage({ view }: { view: EntityView }) {
 	const deathSession =
 		record.deathSession !== null ? plugin.indexer.resolve(record.deathSession, record.path) : null;
 	const clearDeathKey = (fm: Record<string, unknown>) => clearFmKeys(fm, 'loomdeathsession', 'deathsession');
-	const setAlive = (alive: boolean) => {
-		void (async () => {
-			await writeFmAwait((fm) => {
-				setLoomKey(fm, FM.alive, alive);
-				if (alive) clearDeathKey(fm);
-			});
-			// A GM Special Condition can name any character's fate — a death (or
-			// an undone one) can flip which events are locked.
-			triggerEventLockRecompute(file);
-		})();
-	};
-	const setDeathSession = (target: string | null) => {
-		void (async () => {
-			await writeFmAwait((fm) => {
-				if (target === null) clearDeathKey(fm);
-				else setLoomKey(fm, FM.deathSession, `[[${target}]]`);
-			});
-			// Mirrors `setAlive` above — a Special Condition naming this
-			// character could depend on it, and whichever session they died in
-			// is part of that fate even though `characterAlive` itself only
-			// reads the flat `alive` flag today; keeping this in sync now
-			// avoids a silent gap if that condition ever grows session-aware.
-			triggerEventLockRecompute(file);
-		})();
-	};
+	const setAlive = (alive: boolean) =>
+		writeFmAndRecheck((fm) => {
+			setLoomKey(fm, FM.alive, alive);
+			if (alive) clearDeathKey(fm);
+		});
+	const setDeathSession = (target: string | null) =>
+		writeFmAndRecheck((fm) => {
+			if (target === null) clearDeathKey(fm);
+			else setLoomKey(fm, FM.deathSession, `[[${target}]]`);
+		});
 	/** Away from the party: inactive PCs are skipped by new virtual-Group picks
 	 *  (existing group snapshots keep them — history stays as it was). */
-	const setActive = (active: boolean) => {
-		writeFm((fm) => {
-			setLoomKey(fm, FM.active, active);
-		});
-	};
-
-	const toggleTag = (tag: string) => {
-		const next = record.loomTags.includes(tag)
-			? record.loomTags.filter((t) => t !== tag)
-			: [...record.loomTags, tag];
-		writeFm((fm) => {
-			// Also migrates notes still carrying the key's pre-rename spelling.
-			setLoomKey(fm, FM.tags, next);
-		});
-	};
+	const setActive = (active: boolean) => writeFmAndRecheck((fm) => setLoomKey(fm, FM.active, active));
 
 	// --- The page's head: where it belongs, its name and its other names --------
 	const asPlainNote = (menu: Menu) =>
@@ -3300,7 +2634,9 @@ function EntityPage({ view }: { view: EntityView }) {
 		<Field label={t('project.createEntity.sublocationOf')}>
 			{anchorPicker(
 				parentLocation,
-				makeSublocationOf,
+				(target) => {
+					if (project) void makeSublocation(plugin, project, record, target);
+				},
 				() => releaseSublocation(record),
 				t('view.entity.location.pickParentPlaceholder'),
 				parentCandidates,
@@ -3401,7 +2737,7 @@ function EntityPage({ view }: { view: EntityView }) {
 								onPick={(path) => {
 									const c = plugin.indexer.get(path);
 									if (!c) return;
-									void writeFmAt(plugin.app, path, (fm) => setLoomKey(fm, FM.tags, [...c.loomTags, PC_TAG]));
+									void toggleTag(plugin, c, PC_TAG);
 									toggleAttendance(plugin, record, c);
 								}}
 								action={createAction(plugin, 'character', project, { tag: PC_TAG, onCreated: () => undefined })}
@@ -3431,7 +2767,7 @@ function EntityPage({ view }: { view: EntityView }) {
 			<Field label={t('view.entity.common.tags')}>
 				<div className="loom-chips">
 					{allTags.map((tag) => (
-						<Toggle key={tag} label={tagLabel(tag)} on={record.loomTags.includes(tag)} onClick={() => toggleTag(tag)} />
+						<Toggle key={tag} label={tagLabel(tag)} on={record.loomTags.includes(tag)} onClick={() => void toggleTag(plugin, record, tag)} />
 					))}
 				</div>
 			</Field>
@@ -3462,7 +2798,7 @@ function EntityPage({ view }: { view: EntityView }) {
 				title={entityPlural('quest')}
 				action={
 					// Only what a quest is received in can hand it over: an act can't.
-					roleOf(record.type) === questAnchorRole ? (
+					record.type === questMoment ? (
 						<AddButton
 							label={newEntityTitle('quest')}
 							onClick={() =>
@@ -3520,17 +2856,17 @@ function EntityPage({ view }: { view: EntityView }) {
 		) : null;
 
 	// --- A quest's own fields ---------------------------------------------------
-	const questAnchorLabel = (questAnchorRole === 'beat' ? beatLabel : anchorLabel).toLowerCase();
+	const questAnchorLabel = entityLabel(questMoment).toLowerCase();
 	const questSessionPicker = (current: EntityRecord | null, key: 'questReceived' | 'questOutcomeSession') =>
 		anchorPicker(
-			current && roleOf(current.type) === questAnchorRole ? current : null,
+			current?.type === questMoment ? current : null,
 			(name) => setQuestSession(key, name),
 			() => setQuestSession(key, null),
 			t('project.createEntity.pickAnchor', { article: article(questAnchorLabel), anchor: questAnchorLabel }),
 			questAnchorsSorted,
-			questAnchorType
+			questMoment
 		);
-	const questGiverNames = questGiverRecords.map((g) => linkTargetOf(g));
+	const setQuestGiver = (target: string, on: boolean) => void setLink(plugin, record.path, FM.questGiver, target, on);
 	const questFields =
 		isQuest && project ? (
 			<>
@@ -3560,7 +2896,7 @@ function EntityPage({ view }: { view: EntityView }) {
 				</Field>
 				<Field label={t('view.entity.quests.questGiversLabel')}>
 					{chipRow(questGiverRecords, {
-						onRemove: (c) => writeQuestGivers(questGiverNames.filter((n) => n !== linkTargetOf(c))),
+						onRemove: (c) => setQuestGiver(linkTargetOf(c), false),
 						removeLabel: t('view.entity.quests.removeQuestGiver'),
 						add: (
 							<SearchableSelect
@@ -3569,24 +2905,21 @@ function EntityPage({ view }: { view: EntityView }) {
 								options={byName(characters)
 									.filter((c) => !questGiverRecords.some((g) => g.path === c.path))
 									.map((c) => ({ value: linkTargetOf(c), label: c.name }))}
-								onPick={(target) => writeQuestGivers([...questGiverNames, target])}
+								onPick={(target) => setQuestGiver(target, true)}
 								action={createAction(plugin, 'character', project, {
-									onCreated: (created) => writeQuestGivers([...questGiverNames, created.basename]),
+									onCreated: (created) => setQuestGiver(created.basename, true),
 								})}
 							/>
 						),
 					})}
 				</Field>
 				<Field label={t('project.createEntity.reward')} className="loom-quiet-text">
-					<MarkdownField
-						{...linking}
-						value={reward}
-						ambientExcludeTarget={selfTarget}
+					<SavedText
+						linking={linking}
+						exclude={selfTarget}
 						placeholder={t('view.entity.quests.rewardPlaceholder')}
-						onChange={(v) => {
-							setReward(v);
-							saveReward(v);
-						}}
+						stored={record.reward}
+						onSave={(v) => writeFm((fm) => setLoomKey(fm, FM.reward, v))}
 					/>
 				</Field>
 			</>
@@ -3638,7 +2971,7 @@ function EntityPage({ view }: { view: EntityView }) {
 					window.setTimeout(() => {
 						const el = graphSectionRef.current;
 						const scroller = el?.closest('.loom-entity');
-						if (el && scroller instanceof HTMLElement) scrollIntoContainer(scroller, el, 'smooth');
+						if (el && scroller?.instanceOf(HTMLElement)) scrollIntoContainer(scroller, el, 'smooth');
 					});
 				}}
 			>
@@ -3656,50 +2989,50 @@ function EntityPage({ view }: { view: EntityView }) {
 	// --- What a quest asks for, who is in a faction, what someone carries ------
 	const objectivesSection = (() => {
 		if (!isQuest) return null;
-		const rows = objectives.map((o, idx) => ({ o, idx }));
-		const active = rows.filter((r) => r.o.finishedOn === '');
-		const resolved = rows.filter((r) => r.o.finishedOn !== '');
-		const change = (idx: number, patch: Partial<ObjectiveDraft>) =>
-			commitObjectives(objectives.map((o, j) => (j === idx ? { ...o, ...patch } : o)));
+		const rows = record.objectives.map((o, idx) => ({ o, idx }));
+		const active = rows.filter((r) => r.o.finishedSession === null);
+		const resolved = rows.filter((r) => r.o.finishedSession !== null);
+		const change = (idx: number, apply: (entry: Record<string, unknown>) => void) =>
+			editEntry(record.path, FM.objectives, 'name', idx, apply);
+		const reorder = (next: typeof rows) => {
+			plugin.indexer.patchRecord(record.path, { objectives: next.map((r) => r.o) });
+			editFmList(record.path, FM.objectives, (arr) => [...next.map((r) => arr[r.idx]), ...arr.slice(next.length)]);
+		};
 		const row = ({ o, idx }: (typeof rows)[number]) => {
-			const done = o.finishedOn !== '';
-			const finished = done ? plugin.indexer.resolve(o.finishedOn, record.path) : null;
+			const done = o.finishedSession !== null;
+			const finished = done ? plugin.indexer.resolve(o.finishedSession ?? '', record.path) : null;
 			return (
 				<div key={idx} className="loom-obj-row" data-seq-row="">
 					{done ? (
 						<Icon name="circle-check" />
 					) : (
 						// Kept as the active ones in their order, then the finished ones.
-						<Grip
-							onMove={(from, to) =>
-								commitObjectives([...moveItem(active, from, to), ...resolved].map((r) => r.o))
-							}
-						/>
+						<Grip onMove={(from, to) => reorder([...moveItem(active, from, to), ...resolved])} />
 					)}
 					<div className="loom-obj-name loom-quiet-text">
-						<HubNoteText
+						<SavedText
 							linking={linking}
 							exclude={selfTarget}
 							placeholder={t('view.entity.quests.objectivePlaceholder')}
-							initial={o.name}
-							onCommit={(name) => change(idx, { name })}
+							stored={o.name}
+							onSave={(name) => change(idx, (entry) => (entry.name = name))}
 						/>
 					</div>
 					{anchorPicker(
-						finished && roleOf(finished.type) === questAnchorRole ? finished : null,
-						(finishedOn) => change(idx, { finishedOn }),
-						() => change(idx, { finishedOn: '' }),
+						finished?.type === questMoment ? finished : null,
+						(session) => change(idx, (entry) => (entry.finishedOn = `[[${session}]]`)),
+						() => change(idx, (entry) => delete entry.finishedOn),
 						// "in" a scene, "on" a session's day.
 						t(isWriterProject ? 'view.entity.quests.finishedIn' : 'view.entity.quests.finishedOn'),
 						questAnchorsSorted,
-						questAnchorType,
+						questMoment,
 						undefined,
 						'circle-check'
 					)}
 					<IconButton
 						icon="x"
 						label={t('view.entity.quests.removeObjective')}
-						onClick={() => commitObjectives(objectives.filter((_, j) => j !== idx))}
+						onClick={() => removeEntry(record.path, FM.objectives, idx)}
 					/>
 				</div>
 			);
@@ -3711,7 +3044,7 @@ function EntityPage({ view }: { view: EntityView }) {
 				action={
 					<AddButton
 						label={t('view.entity.quests.addObjective')}
-						onClick={() => setObjectives([...objectives, { name: '', finishedOn: '' }])}
+						onClick={() => editFmList(record.path, FM.objectives, (arr) => [...arr, { name: '' }])}
 					/>
 				}
 			>
@@ -3734,6 +3067,7 @@ function EntityPage({ view }: { view: EntityView }) {
 	// character's.
 	const memberRole = (faction: EntityRecord, member: EntityRecord, role: string) => (
 		<input
+			key={role}
 			type="text"
 			className="loom-quiet loom-role"
 			aria-label={t('view.entity.faction.role')}
@@ -3863,7 +3197,7 @@ function EntityPage({ view }: { view: EntityView }) {
 							plugin={plugin}
 							record={item}
 							onOpen={() => view.openEntity(item.path)}
-							onRemove={() => removeItem(item)}
+							onRemove={() => setItem(record.path, linkTargetOf(item), false)}
 							removeLabel={t('view.entity.items.removeFromPage')}
 							here={
 								record.type === 'character' && item.itemOrigin === null
@@ -4059,10 +3393,7 @@ function EntityPage({ view }: { view: EntityView }) {
 	const removeFromPage = (en: LocNoteEntry) => {
 		if (isSession) {
 			confirmRemoval('view.entity.events.removeFromSessionTitle', t('view.entity.events.removeFromSessionDetail'), () =>
-				writeOwnerNotes(en.owner, (arr) => {
-					const item = arr[en.idx];
-					if (typeof item === 'object' && item !== null) (item as { session?: unknown }).session = '';
-				})
+				editNote(en, (note) => (note.session = ''))
 			);
 			return;
 		}
@@ -4074,10 +3405,7 @@ function EntityPage({ view }: { view: EntityView }) {
 			'view.entity.events.removeFromNoteTitle',
 			t('view.entity.events.removeFromNoteDetail', { name: record.name, owner: en.owner.name }),
 			() =>
-				writeOwnerNotes(en.owner, (arr) => {
-					const item = arr[en.idx];
-					if (typeof item !== 'object' || item === null) return;
-					const note = item as Record<string, unknown>;
+				editNote(en, (note) => {
 					// It can be in the note by itself or with the Group: one write for both.
 					for (const key of isLocation ? ['places'] : ['involved', 'group']) {
 						const list = note[key];
@@ -4087,6 +3415,69 @@ function EntityPage({ view }: { view: EntityView }) {
 						else note[key] = rest;
 					}
 				})
+		);
+	};
+	/** What a note says, and who and where it was. */
+	const noteFields = (en: LocNoteEntry) => {
+		const { owner } = en;
+		return (
+			<>
+				<div className="loom-quiet-text">
+					<SavedText
+						linking={linking}
+						exclude={selfTarget}
+						placeholder={t('view.entity.events.textPlaceholder')}
+						stored={en.text}
+						onSave={(text) => editNote(en, (note) => (note.text = text))}
+					/>
+				</div>
+				{whoAndWhere(
+					involvedChips({
+						filterKey: owner.path + String(en.idx),
+						sourcePath: owner.path,
+						involved: en.involved,
+						group: en.group,
+						session: en.session ? plugin.indexer.resolve(en.session, owner.path) : null,
+						add: (names, toGroup) =>
+							(toGroup ? writeEntryGroup : writeEntryInvolved)(en, (list) => [...list, ...names.map((n) => `[[${n}]]`)]),
+						clearGroup: () => writeEntryGroup(en, () => []),
+						remove: (lp, target) => {
+							const remove = () =>
+								writeEntryInvolved(en, (list) => {
+									const at = list.findIndex((x) => typeof x === 'string' && extractLinkpath(x) === lp);
+									return list.filter((_, i) => i !== at);
+								});
+							// Without this page's own entity the event leaves the page.
+							if (target?.path !== record.path) remove();
+							else {
+								confirmRemoval(
+									'view.entity.events.removeFromInvolvedTitle',
+									t('view.entity.events.removeFromNoteDetail', { name: target.name, owner: owner.name }),
+									remove
+								);
+							}
+						},
+					}),
+					placeChips(
+						owner.path,
+						en.places,
+						(name) => writeEntryPlaces(en, (list) => [...list, `[[${name}]]`]),
+						(lp, target) => {
+							const remove = () =>
+								writeEntryPlaces(en, (list) => list.filter((x) => !(typeof x === 'string' && extractLinkpath(x) === lp)));
+							// The same goes for the place that brings it here.
+							if (!isLocation || !target || !(target.path === record.path || descendsFromThis(target))) remove();
+							else {
+								confirmRemoval(
+									'view.entity.events.removeFromLocationTitle',
+									t('view.entity.events.removeFromNoteDetail', { name: target.name, owner: owner.name }),
+									remove
+								);
+							}
+						}
+					)
+				)}
+			</>
 		);
 	};
 	/** `list`: the cards it can be dragged among. */
@@ -4142,66 +3533,7 @@ function EntityPage({ view }: { view: EntityView }) {
 						<MoreButton menu={menu} />
 					)}
 				</div>
-				<div className="loom-quiet-text">
-					<HubNoteText
-						linking={linking}
-						exclude={selfTarget}
-						placeholder={t('view.entity.events.textPlaceholder')}
-						initial={en.text}
-						onCommit={(v) =>
-							writeOwnerNotes(owner, (arr) => {
-								const item = arr[en.idx];
-								if (typeof item === 'object' && item !== null) (item as { text?: unknown }).text = v;
-							})
-						}
-					/>
-				</div>
-				{whoAndWhere(
-					involvedChips({
-						filterKey: key,
-						sourcePath: owner.path,
-						involved: en.involved,
-						group: en.group,
-						session: en.session ? plugin.indexer.resolve(en.session, owner.path) : null,
-						add: (names, toGroup) =>
-							(toGroup ? writeEntryGroup : writeEntryInvolved)(en, (list) => [...list, ...names.map((n) => `[[${n}]]`)]),
-						clearGroup: () => writeEntryGroup(en, () => []),
-						remove: (lp, target) => {
-							const remove = () =>
-								writeEntryInvolved(en, (list) => {
-									const at = list.findIndex((x) => typeof x === 'string' && extractLinkpath(x) === lp);
-									return list.filter((_, i) => i !== at);
-								});
-							// Without this page's own entity the event leaves the page.
-							if (target?.path !== record.path) remove();
-							else {
-								confirmRemoval(
-									'view.entity.events.removeFromInvolvedTitle',
-									t('view.entity.events.removeFromNoteDetail', { name: target.name, owner: owner.name }),
-									remove
-								);
-							}
-						},
-					}),
-					placeChips(
-						owner.path,
-						en.places,
-						(name) => writeEntryPlaces(en, (list) => [...list, `[[${name}]]`]),
-						(lp, target) => {
-							const remove = () =>
-								writeEntryPlaces(en, (list) => list.filter((x) => !(typeof x === 'string' && extractLinkpath(x) === lp)));
-							// The same goes for the place that brings it here.
-							if (!isLocation || !target || !(target.path === record.path || descendsFromThis(target))) remove();
-							else {
-								confirmRemoval(
-									'view.entity.events.removeFromLocationTitle',
-									t('view.entity.events.removeFromNoteDetail', { name: target.name, owner: owner.name }),
-									remove
-								);
-							}
-						}
-					)
-				)}
+				{noteFields(en)}
 			</div>
 		);
 	};
@@ -4320,11 +3652,11 @@ function EntityPage({ view }: { view: EntityView }) {
 	/** An event's own page: what happened in it, session by session. */
 	const ownNotesSection = (() => {
 		if (!isBeat || isWriterProject || !project) return null;
-		const sessionOf = (n: SessionNoteDraft) =>
-			n.session.trim() !== '' ? plugin.indexer.resolve(n.session.trim(), record.path) : null;
-		const at = (n: SessionNoteDraft) => sessionOf(n)?.date?.sortKey ?? null;
-		const rows = sessionNotes
-			.map((note, i) => ({ note, i, at: at(note) }))
+		const rows = record.sessionNotes
+			.map((note, idx) => {
+				const session = note.session !== null ? plugin.indexer.resolve(note.session, record.path) : null;
+				return { en: { ...note, owner: record, idx }, session, at: session?.date?.sortKey ?? null };
+			})
 			.sort((a, b) => {
 				if (a.at === null || b.at === null) return Number(a.at === null) - Number(b.at === null);
 				return newestFirst ? b.at - a.at : a.at - b.at;
@@ -4337,34 +3669,24 @@ function EntityPage({ view }: { view: EntityView }) {
 					<>
 						<AddButton
 							label={t('view.list.addAnchorNote', { anchor: anchorLabel })}
-							onClick={() =>
-								setSessionNotes([
-									...sessionNotes,
-									{ session: '', text: '', places: [], involved: [], group: [], seq: Date.now(), idx: null },
-								])
-							}
+							onClick={() => editFmList(record.path, FM.sessionNotes, (arr) => [...arr, newNoteEntry('')])}
 						/>
 						{rows.length > 1 ? orderButton : null}
 					</>
 				}
 			>
-				{rows.map(({ note, i }) => {
-					const session = sessionOf(note);
-					const setNote = (patch: Partial<SessionNoteDraft>, commit = true) =>
-						(commit ? commitSessionNotes : setSessionNotes)(
-							sessionNotes.map((n, j) => (j === i ? { ...note, ...patch } : n))
-						);
-					const remove = () => commitSessionNotes(sessionNotes.filter((_, j) => j !== i));
+				{rows.map(({ en, session }) => {
+					const remove = () => removeEntry(record.path, FM.sessionNotes, en.idx);
 					return (
-						<div key={i} className="loom-card loom-event" onBlur={() => commitSessionNotes(sessionNotes)}>
+						<div key={en.idx} className="loom-card loom-event">
 							<div className="loom-card-head">
 								{anchorPicker(
 									session && roleOf(session.type) === 'anchor' ? session : null,
-									(name) => setNote({ session: name }),
-									() => setNote({ session: '' }),
+									(name) => editNote(en, (note) => (note.session = `[[${name}]]`)),
+									() => editNote(en, (note) => (note.session = '')),
 									t('view.entity.sessionNotes.pickSession'),
 									// A session has one note at most.
-									sessionsNewestFirst.filter((s) => !sessionNotes.some((n, j) => j !== i && sessionOf(n)?.path === s.path)),
+									sessionsNewestFirst.filter((s) => !rows.some((r) => r.en !== en && r.session?.path === s.path)),
 									anchorType
 								)}
 								<div className="loom-shell-spacer" />
@@ -4373,7 +3695,7 @@ function EntityPage({ view }: { view: EntityView }) {
 									danger
 									label={t('view.entity.sessionNotes.deleteNote')}
 									onClick={() => {
-										if (note.text.trim() === '') remove();
+										if (en.text.trim() === '') remove();
 										else {
 											new ConfirmModal(
 												plugin.app,
@@ -4386,36 +3708,7 @@ function EntityPage({ view }: { view: EntityView }) {
 									}}
 								/>
 							</div>
-							<div className="loom-quiet-text">
-								<MarkdownField
-									{...linking}
-									ambientExcludeTarget={selfTarget}
-									placeholder={t('view.entity.events.textPlaceholder')}
-									value={note.text}
-									onChange={(text) => setNote({ text }, false)}
-								/>
-							</div>
-							{whoAndWhere(
-								involvedChips({
-									filterKey: `row:${i}`,
-									sourcePath: record.path,
-									involved: note.involved,
-									group: note.group,
-									session,
-									add: (names, toGroup) =>
-										setNote(
-											toGroup ? { group: [...note.group, ...names] } : { involved: [...note.involved, ...names] }
-										),
-									clearGroup: () => setNote({ group: [] }),
-									remove: (lp) => setNote({ involved: note.involved.filter((v) => v !== lp) }),
-								}),
-								placeChips(
-									record.path,
-									note.places,
-									(name) => setNote({ places: [...note.places, name] }),
-									(lp) => setNote({ places: note.places.filter((v) => v !== lp) })
-								)
-							)}
+							{noteFields(en)}
 						</div>
 					);
 				})}
@@ -4423,21 +3716,6 @@ function EntityPage({ view }: { view: EntityView }) {
 			</Section>
 		);
 	})();
-
-	/** Searches what's on the page, with the browser's own find. */
-	const pageSearch = (placeholder: string, query: string, setQuery: (q: string) => void) => (
-		<SearchNav
-			placeholder={placeholder}
-			query={query}
-			onQuery={setQuery}
-			onEnter={(e) => {
-				e.preventDefault();
-				findOnPage(query, e.shiftKey);
-			}}
-			onPrev={() => findOnPage(query, true)}
-			onNext={() => findOnPage(query)}
-		/>
-	);
 
 	const chapterPanel = (
 		<WriterPanel
@@ -4448,24 +3726,21 @@ function EntityPage({ view }: { view: EntityView }) {
 			onJump={jumpToChapterAnnotation}
 		/>
 	);
-	const chapterSpans = findAnnotationSpans(chapterExcerpt ?? '');
-	const chapterMatches = scriptSearchMatches(
-		chapterExcerpt ?? '',
-		chapterSpans,
+	const chapterHits = chapterFind.hits(
+		bookText,
+		[record.chapterId],
 		bookAnnotations.scriptNotes,
-		chapterSearchQuery
+		chapterSearchQuery,
+		linkLabels
 	);
-	const gotoChapterMatch = (index: number) => {
-		if (chapterMatches.length === 0) return;
-		const next = (index + chapterMatches.length) % chapterMatches.length;
-		setChapterMatchIndex(next);
-		const m = chapterMatches[next];
-		if (m.kind === 'text') {
-			chapterEditorRef.current?.showHit({ from: m.offset, to: m.offset + chapterSearchQuery.length });
-			return;
-		}
-		const span = chapterSpans.find((s) => s.id === m.id);
-		if (span) chapterEditorRef.current?.showHit({ from: span.contentFrom, to: span.contentTo });
+	const chapterField = (handle: MarkdownFieldHandle | null) => {
+		chapterEditorRef.current = handle;
+		chapterFind.field(record.chapterId)(handle);
+	};
+	/** Headings typed into a text make scenes, acts and chapters of their own once it's
+	 *  left, and what follows them goes from this page: says where it went. */
+	const announceNewPages = (names: string[]) => {
+		if (names.length > 0) new Notice(tn('view.entity.script.newPages', names.length, { names: names.join(', ') }));
 	};
 	const chapterEditor = () => (
 		<>
@@ -4477,23 +3752,13 @@ function EntityPage({ view }: { view: EntityView }) {
 					lit={tutLit('beatWrite') === ''}
 				/>
 				<WriterPanelToggles open={panel} onToggle={setPanel} nav={false} />
-				<SearchNav
+				<FindBox
 					placeholder={t('view.entity.script.searchThisChapter')}
 					query={chapterSearchQuery}
-					onQuery={(q) => {
-						setChapterSearchQuery(q);
-						setChapterMatchIndex(0);
-						chapterEditorRef.current?.showHit(null);
-					}}
-					onEnter={(e) => {
-						e.preventDefault();
-						gotoChapterMatch(e.shiftKey ? chapterMatchIndex - 1 : chapterMatchIndex + 1);
-					}}
-					matchCount={chapterMatches.length}
-					onPrev={() => gotoChapterMatch(chapterMatchIndex - 1)}
-					onNext={() => gotoChapterMatch(chapterMatchIndex + 1)}
+					onQuery={setChapterSearchQuery}
+					count={() => chapterHits.length}
+					onGo={(i, open) => chapterFind.show(i === null ? null : chapterHits[i], open)}
 				/>
-				<MatchStat query={chapterSearchQuery} count={chapterMatches.length} index={chapterMatchIndex} />
 			</div>
 			{tutCue('beatWrite', t('tutorial.chapterWrite'))}
 			{chapterExcerpt === null ? (
@@ -4503,31 +3768,43 @@ function EntityPage({ view }: { view: EntityView }) {
 					{chapterPanel}
 					<MarkdownField
 						{...linking}
-						ref={chapterEditorRef}
+						ref={chapterField}
 						value={chapterExcerpt}
+						elsewhere={project ? bookChangedElsewhere(project) : 0}
 						placeholder={t('view.entity.script.writeChapter')}
 						ambientExcludeTarget={selfTarget}
 						onChange={(v) => {
 							if (!project) return;
-							void editBookAndSync(plugin, project, (raw) => replaceBookChapterBody(raw, record.chapterId, v));
+							void editBookAndSync(plugin, project, (raw) => replaceBookChapterBody(raw, record.chapterId, v), true);
+						}}
+						onBlur={(left) => {
+							if (!project || !left) return;
+							let typed: string[] = [];
+							void editBookAndSync(plugin, project, (raw) => {
+								const { acts, chapters } = parseBook(raw);
+								typed = [...acts, ...chapters].filter((h) => h.loomId === null).map((h) => h.title);
+								return raw;
+							}).then(() => announceNewPages(typed));
 						}}
 						comments={bookAnnotations.comments}
 						altText={bookAnnotations.altText}
-						onCreateComment={bookAnnotations.handleCreateComment}
+						whole={bookText}
+						onCreateComment={bookAnnotations.handleCommentMarked}
 						onCreateAlt={bookAnnotations.handleCreateAlt}
 						onOpenComment={bookAnnotations.handleOpenComment}
 						onCycleAlt={bookAnnotations.handleCycleAlt}
 						onOpenAltMenu={bookAnnotations.handleOpenAltMenu}
+						onAltUndone={bookAnnotations.handleAltUndone}
 						annotationGutter
 					/>
 				</div>
 			) : (
-				<div className="loom-screenplay loom-scene-pages" ref={chapterPreviewWrapRef}>
+				<div className="loom-screenplay loom-scene-pages">
 					{chapterPanel}
 					<div className="loom-book-page">
 						<MarkdownField
 							{...linking}
-							ref={chapterEditorRef}
+							ref={chapterField}
 							value={chapterExcerpt}
 							readOnly
 							plainLinks
@@ -4552,76 +3829,15 @@ function EntityPage({ view }: { view: EntityView }) {
 		/** Goes to a line of the SCRIPT (what the contents are numbered by). */
 		const goToActLine = (line: number) =>
 			scrollToPrinted(actScriptPagesRef.current, actBodyPages, line - (actNavSection?.line ?? 0));
-		const actAnnotationSpans = findAnnotationSpans(actExcerpt);
-		const actMatches = scriptSearchMatches(actDraft, actAnnotationSpans, scriptNotes, actScriptQuery);
-		const gotoActMatch = (index: number) => {
-			if (actMatches.length === 0) return;
-			const next =
-				((index % actMatches.length) + actMatches.length) % actMatches.length;
-			setActScriptMatchIndex(next);
-			const m = actMatches[next];
-			if (m.kind === 'text') {
-				setOpenComment(null);
-				setHighlightedAnnotationId(null);
-				// Only TEXT matches render as a `<mark>` — the Nth one in
-				// DOM order is the Nth TEXT match strictly, not the Nth
-				// match overall (comment/alt matches interleaved before it
-				// in document order don't produce a mark at all).
-				const textIndex = actMatches.slice(0, next).filter((x) => x.kind === 'text').length;
-				window.requestAnimationFrame(() => {
-					const container = actScriptPagesRef.current;
-					const mark = container?.querySelectorAll('mark')[textIndex];
-					if (!container || !mark) return;
-					scrollIntoContainer(container, mark, 'smooth', 'center');
-				});
-				return;
-			}
-			const span = actAnnotationSpans.find((s) => s.id === m.id);
-			if (!span) return;
-			setHighlightedAnnotationId(m.kind === 'altOption' ? m.id : null);
-			window.requestAnimationFrame(() => {
-				const container = actScriptPagesRef.current;
-				const icon = container?.querySelector(`[data-loom-annotation-id="${m.id}"]`);
-				if (!container || !(icon instanceof HTMLElement)) return;
-				scrollIntoContainer(container, icon, 'smooth');
-				if (m.kind === 'comment') handleOpenComment(m.id, icon.getBoundingClientRect());
-			});
-		};
-		/** Outline is a plain swap either direction — a management
-		 *  list, not a reading position to preserve — mirroring the
-		 *  main Script view's own `switchMode`. */
-		const switchActMode = (next: ActTab) => {
-			if (next !== actScriptMode) setActScriptMode(next);
-		};
-		/** Comments/Alternatives browser panels, scoped to just this
-		 *  act's own excerpt — `findAnnotationSpans(actDraft)` rather
-		 *  than the whole script, since `actDraft` (heading stripped) is
-		 *  the same disk-derived excerpt `PagesPreviewBody` renders
-		 *  below, so a span's offsets already line up with its own
-		 *  `data-loom-annotation-id` lookup with no line-math conversion
-		 *  needed (unlike the nav tree above, which is built from the
-		 *  whole document and has to convert absolute lines back to
-		 *  excerpt-relative ones). Marker ids are globally unique
-		 *  regardless of which slice of the script they're scanned from,
-		 *  so `scriptNotes` lookups by id still resolve correctly. */
+		/** The Comments and Alternatives panels' rows, from this act's text without its
+		 *  heading. */
 		const actUnresolvedCommentRows = unresolvedCommentRows(actDraft, scriptNotes.comments);
 		const actUndecidedAltRows = undecidedAltRows(actDraft, scriptNotes.altText);
 		const jumpToActAnnotation = (span: AnnotationSpan) => {
 			setPanel(null);
-			switchActMode('pages');
-			window.requestAnimationFrame(() => {
-				const container = actScriptPagesRef.current;
-				const icon = container?.querySelector(`[data-loom-annotation-id="${span.id}"]`);
-				if (!container || !(icon instanceof HTMLElement)) return;
-				scrollIntoContainer(container, icon, 'smooth');
-				if (span.kind === 'comment') {
-					setOpenComment(null);
-					handleOpenComment(span.id, icon.getBoundingClientRect());
-				} else {
-					setOpenComment(null);
-					setHighlightedAnnotationId(span.id);
-				}
-			});
+			setOpenComment(null);
+			const pages = actScriptPagesRef.current;
+			showPrinted(pages, printedNote(pages, span.id), handleOpenComment);
 		};
 		const actHasContents = (actNavTree?.items.length ?? 0) > 0;
 		const actPanel = (
@@ -4635,31 +3851,19 @@ function EntityPage({ view }: { view: EntityView }) {
 				{actNavTree?.items.map((item) => renderNavTreeItem(item, 1, goToActLine))}
 			</WriterPanel>
 		);
-		/** Scrolls the section into view on every tab click, even a
-		 *  re-click of the pane already active — mirrors the main
-		 *  Script view's `clickTab`/`scrollTabsIntoView`, so working
-		 *  in this section from wherever the page happens to be
-		 *  scrolled is one click away. Switches mode FIRST and scrolls
-		 *  on the next frame, after the new pane has actually laid
-		 *  out — scrolling before the switch used the OLD content's
-		 *  height, and Outline is usually much shorter than Script/
-		 *  Pages, so the browser clamped the resulting out-of-range
-		 *  scroll position back up the page once the content shrank,
-		 *  landing well above the tabs instead of on them. */
+		/** Switches the tab and scrolls the section into view, also when that tab is
+		 *  already open. The scrolling waits a frame for the new tab to be laid out:
+		 *  measured against the old, usually longer content, the browser would clamp
+		 *  the page back up once it shrinks. */
 		const clickActTab = (next: ActTab) => {
-			switchActMode(next);
+			setActScriptMode(next);
 			window.requestAnimationFrame(() => {
 				actScriptTabsRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
 			});
 		};
-		/** Pages preview's right-click "Open this scene" — `line` is
-		 *  relative to THIS ACT's own excerpt (`actExcerpt`, fed as
-		 *  `PagesPreviewBody`'s `rawText`), so it's converted to an
-		 *  absolute script line first (the inverse of the nav panel's
-		 *  own conversion above) before resolving via `sceneAtLine`
-		 *  and handing off to the target Scene page — mirrors
-		 *  script-view.tsx's own `openThisScene` exactly, just with
-		 *  this extra excerpt-to-absolute step. */
+		/** Right-click "Open this scene" on the act's Pages. `line` counts from the
+		 *  start of this act's excerpt, so it's turned into a line of the whole script
+		 *  first. */
 		const openThisSceneFromAct = (line: number) => {
 			if (!scriptParsed || !actNavSection) return;
 			openSceneAtLine(plugin, view, record.project, scriptParsed, scriptText, line + actNavSection.line);
@@ -4679,22 +3883,18 @@ function EntityPage({ view }: { view: EntityView }) {
 					) : (
 						<>
 							<WriterPanelToggles open={panel} onToggle={setPanel} nav={actHasContents} />
-							<SearchNav
+							<FindBox
 								placeholder={t('view.entity.script.searchThisAct')}
 								query={actScriptQuery}
-								onQuery={(q) => {
-									setActScriptQuery(q);
-									setActScriptMatchIndex(0);
+								onQuery={setActScriptQuery}
+								count={() => printedHits(actScriptPagesRef.current, scriptNotes, actScriptQuery).length}
+								onGo={(i, open) => {
+									setOpenComment(null);
+									const pages = actScriptPagesRef.current;
+									const hit = i === null ? null : printedHits(pages, scriptNotes, actScriptQuery)[i];
+									showPrinted(pages, hit ?? null, open ? handleOpenComment : undefined);
 								}}
-								onEnter={(e) => {
-									e.preventDefault();
-									gotoActMatch(e.shiftKey ? actScriptMatchIndex - 1 : actScriptMatchIndex + 1);
-								}}
-								matchCount={actMatches.length}
-								onPrev={() => gotoActMatch(actScriptMatchIndex - 1)}
-								onNext={() => gotoActMatch(actScriptMatchIndex + 1)}
 							/>
-							<MatchStat query={actScriptQuery} count={actMatches.length} index={actScriptMatchIndex} />
 							<div className="loom-shell-spacer" />
 							{actScenes.length > 0 && actBodyPages.length > 0 ? (
 								<PageNav
@@ -4704,7 +3904,7 @@ function EntityPage({ view }: { view: EntityView }) {
 										setActPage(target);
 										const container = actScriptPagesRef.current;
 										const el = container?.querySelector(`[data-page="${target}"]`);
-										if (container && el instanceof HTMLElement) scrollIntoContainer(container, el, 'smooth');
+										if (container && el?.instanceOf(HTMLElement)) scrollIntoContainer(container, el, 'smooth');
 									}}
 								/>
 							) : null}
@@ -4736,12 +3936,10 @@ function EntityPage({ view }: { view: EntityView }) {
 							query={actScriptQuery}
 							rawText={actExcerpt}
 							comments={scriptNotes.comments}
-							altText={scriptNotes.altText}
 							onOpenComment={handleOpenComment}
 							onCycleAlt={handleCycleAlt}
 							onOpenAltMenu={handleOpenAltMenu}
 							onOpenScene={openThisSceneFromAct}
-							highlightedAnnotationId={highlightedAnnotationId}
 						/>
 					</div>
 				) : (
@@ -4772,6 +3970,7 @@ function EntityPage({ view }: { view: EntityView }) {
 		);
 	};
 
+	const actBookHits = chapterFind.hits(bookText, actChapterIds, bookAnnotations.scriptNotes, actBookQuery, linkLabels);
 	const actBook = () =>
 		project ? (
 			<>
@@ -4788,7 +3987,13 @@ function EntityPage({ view }: { view: EntityView }) {
 					) : (
 						<>
 							<WriterPanelToggles open={panel} onToggle={setPanel} nav={actChapters.length > 0} />
-							{pageSearch(t('view.entity.script.searchThisAct'), actBookQuery, setActBookQuery)}
+							<FindBox
+								placeholder={t('view.entity.script.searchThisAct')}
+								query={actBookQuery}
+								onQuery={setActBookQuery}
+								count={() => actBookHits.length}
+								onGo={(i, open) => chapterFind.show(i === null ? null : actBookHits[i], open)}
+							/>
 						</>
 					)}
 				</div>
@@ -4837,6 +4042,7 @@ function EntityPage({ view }: { view: EntityView }) {
 								linkLabels={linkLabels}
 								onOpenLink={openLinkTarget}
 								annotations={bookAnnotations}
+								field={chapterFind.field}
 								onOpenChapter={openThisChapterFromAct}
 							/>
 						</div>
@@ -4853,71 +4059,21 @@ function EntityPage({ view }: { view: EntityView }) {
 	const sceneMode = sceneScriptMode === 'outline' && !sceneHasOutline ? 'write' : sceneScriptMode;
 	const sceneEditor = () => {
 		if (sceneExcerpt === null) return <div className="loom-none">{t('view.entity.script.sceneNotInScript')}</div>;
-		const sceneAnnotationSpans = findAnnotationSpans(sceneExcerpt);
-		const sceneMatches = scriptSearchMatches(sceneDraft, sceneAnnotationSpans, scriptNotes, sceneScriptQuery);
-		const gotoSceneMatch = (index: number) => {
-			if (sceneMatches.length === 0) return;
-			const next = ((index % sceneMatches.length) + sceneMatches.length) % sceneMatches.length;
-			setSceneScriptMatchIndex(next);
-			const m = sceneMatches[next];
-			if (m.kind === 'text') {
-				setOpenComment(null);
-				setHighlightedAnnotationId(null);
-				if (sceneMode === 'write') {
-					sceneScriptEditorRef.current?.showHit({ from: m.offset, to: m.offset + sceneScriptQuery.length });
-				} else {
-					// Pages mode has no offset-to-page mapping to scroll by (this
-					// excerpt isn't laid out against the whole document) — the
-					// `<mark>`s render in the same reading order as the TEXT
-					// matches, so the Nth text match is the Nth `<mark>` in the
-					// DOM (comment/alt matches interleaved before it don't
-					// render as a mark at all, so they're excluded from this
-					// count); wait a frame for the highlight to actually be in
-					// the DOM before finding it. Scrolled manually via scrollTop
-					// rather than the mark's own `scrollIntoView`, which scrolls
-					// EVERY scrollable ancestor needed to bring it into view —
-					// including the whole entity page behind this one small
-					// preview box, not just the box.
-					const textIndex = sceneMatches.slice(0, next).filter((x) => x.kind === 'text').length;
-					window.requestAnimationFrame(() => {
-						const container = sceneScriptPagesRef.current;
-						const mark = container?.querySelectorAll('mark')[textIndex];
-						if (!container || !mark) return;
-						scrollIntoContainer(container, mark, 'smooth', 'center');
-					});
-				}
+		const sceneHits = textHits(sceneDraft, scriptNotes, sceneScriptQuery);
+		const scenePrintedHits = () => printedHits(sceneScriptPagesRef.current, scriptNotes, sceneScriptQuery);
+		const gotoSceneHit = (i: number | null, open: boolean) => {
+			setOpenComment(null);
+			const onComment = open ? handleOpenComment : undefined;
+			if (sceneMode === 'pages') {
+				showPrinted(sceneScriptPagesRef.current, (i === null ? null : scenePrintedHits()[i]) ?? null, onComment);
 				return;
 			}
-			const span = sceneAnnotationSpans.find((s) => s.id === m.id);
-			if (!span) return;
-			setHighlightedAnnotationId(m.kind === 'altOption' ? m.id : null);
-			if (sceneMode === 'write') {
-				sceneScriptEditorRef.current?.showHit({ from: span.contentFrom, to: span.contentTo });
-				if (m.kind === 'comment') {
-					window.requestAnimationFrame(() => {
-						const icon = sceneScriptEditorWrapRef.current?.querySelector(
-							`[data-loom-annotation-id="${m.id}"]`
-						);
-						if (icon instanceof HTMLElement) handleOpenComment(m.id, icon.getBoundingClientRect());
-					});
-				}
-			} else {
-				window.requestAnimationFrame(() => {
-					const container = sceneScriptPagesRef.current;
-					const icon = container?.querySelector(`[data-loom-annotation-id="${m.id}"]`);
-					if (!container || !(icon instanceof HTMLElement)) return;
-					scrollIntoContainer(container, icon, 'smooth');
-					if (m.kind === 'comment') handleOpenComment(m.id, icon.getBoundingClientRect());
-				});
-			}
+			const hit = i === null ? null : sceneHits[i];
+			sceneScriptEditorRef.current?.showHit(hit);
+			openWhenDrawn(view.contentEl, hit?.comment, onComment);
 		};
-		/** The page currently at the top of the Pages preview's
-		 *  viewport — read on demand from the DOM rather than kept
-		 *  as tracked state, since this scene preview (unlike the
-		 *  main Script view) has no page-number readout that would
-		 *  otherwise need that state anyway. Mirrors the main view's
-		 *  scroll-tracking logic exactly (top third of the container
-		 *  counts as "current"). */
+		/** The page at the top of the scene's Pages (whatever reaches the top third of
+		 *  the box), read from the DOM when asked. */
 		const currentScenePage = (): number => {
 			const container = sceneScriptPagesRef.current;
 			if (!container) return 1;
@@ -4929,15 +4085,9 @@ function EntityPage({ view }: { view: EntityView }) {
 			}
 			return current;
 		};
-		/** Same restore-your-place logic as the main Script view's
-		 *  `switchMode`, against this scene's own `sceneBodyPages`
-		 *  instead of the whole document's. Leaving Pages scrolls
-		 *  immediately ('instant' — no animated jump across the whole
-		 *  preview on every toggle, matching the main view's fix for
-		 *  the same issue); leaving Script stashes a line for the
-		 *  effect above to apply once `FountainField` remounts. */
-		/** Outline is a plain swap either direction, same reasoning
-		 *  as the Act panel's own `switchActMode`. */
+		/** Switches the tab and keeps the place, counted in this scene's own pages.
+		 *  Leaving Pages scrolls at once ('instant'); leaving Write notes a line for
+		 *  the effect above to go to once the field is back. */
 		const switchSceneMode = (next: SceneTab) => {
 			if (next === sceneMode) return;
 			if (next === 'pages') {
@@ -4949,7 +4099,7 @@ function EntityPage({ view }: { view: EntityView }) {
 					window.requestAnimationFrame(() => {
 						const container = sceneScriptPagesRef.current;
 						const el = container?.querySelector(`[data-page="${target}"]`);
-						if (container && el instanceof HTMLElement) {
+						if (container && el?.instanceOf(HTMLElement)) {
 							scrollIntoContainer(container, el, 'instant');
 						}
 					});
@@ -5019,23 +4169,13 @@ function EntityPage({ view }: { view: EntityView }) {
 					{sceneMode === 'outline' ? null : (
 						<>
 							<WriterPanelToggles open={panel} onToggle={setPanel} nav={(sceneNavTree?.items.length ?? 0) > 0} />
-							<SearchNav
+							<FindBox
 								placeholder={t('view.entity.script.searchThisScene')}
 								query={sceneScriptQuery}
-								onQuery={(q) => {
-									setSceneScriptQuery(q);
-									setSceneScriptMatchIndex(0);
-									sceneScriptEditorRef.current?.showHit(null);
-								}}
-								onEnter={(e) => {
-									e.preventDefault();
-									gotoSceneMatch(e.shiftKey ? sceneScriptMatchIndex - 1 : sceneScriptMatchIndex + 1);
-								}}
-								matchCount={sceneMatches.length}
-								onPrev={() => gotoSceneMatch(sceneScriptMatchIndex - 1)}
-								onNext={() => gotoSceneMatch(sceneScriptMatchIndex + 1)}
+								onQuery={setSceneScriptQuery}
+								count={() => (sceneMode === 'pages' ? scenePrintedHits() : sceneHits).length}
+								onGo={gotoSceneHit}
 							/>
-							<MatchStat query={sceneScriptQuery} count={sceneMatches.length} index={sceneScriptMatchIndex} />
 						</>
 					)}
 				</div>
@@ -5046,24 +4186,26 @@ function EntityPage({ view }: { view: EntityView }) {
 						<FountainField
 							ref={sceneScriptEditorRef}
 							value={sceneDraft}
+							elsewhere={project ? changedElsewhere(project) : 0}
 							placeholder={t('view.entity.script.writeScene')}
 							onChange={(value, urgent) => {
 								if (!project || !record) return;
 								writeSceneScript(record.sceneId, project, value, urgent);
 							}}
-							onBlur={() => {
-								// Scroll-position memory — see the identical comment
-								// on the Act page's own Script section above.
+							onBlur={(left) => {
 								const top = sceneScriptEditorRef.current?.getTopLine();
 								if (top !== undefined) {
 									window.localStorage.setItem(`loom-scene-script-line:${record.path}`, String(top));
 								}
-								// The buffer already has every keystroke (`onChange`
-								// above writes synchronously) — blur just flushes it
-								// to disk right away rather than waiting out the
-								// idle debounce, a no-op if nothing's pending.
 								if (!project) return;
-								scheduleFlush(plugin, project);
+								// Every key is in the buffer already; this puts it on disk now.
+								if (!left) return scheduleFlush(plugin, project);
+								const { scenes = [], sections = [] } = sceneExcerptParsed ?? {};
+								announceNewPages([
+									...scenes.filter((sc) => sc.loomId === null).map(sceneName),
+									...sections.filter((sec) => sec.level === 1 && sec.loomId === null).map((sec) => sec.text),
+								]);
+								void settleScript(plugin, project);
 							}}
 							characters={cueNames}
 							entityOptions={entityOptions}
@@ -5082,22 +4224,22 @@ function EntityPage({ view }: { view: EntityView }) {
 							onOpenEntity={(path) => view.openEntity(path)}
 							comments={scriptNotes.comments}
 							altText={scriptNotes.altText}
-							onCreateComment={(id, text) =>
-								handleCreateComment(sceneScriptEditorWrapRef, sceneScriptPagesRef, id, text)
-							}
+							onCreateComment={(id) => handleCreateComment(sceneScriptEditorWrapRef, sceneScriptPagesRef, id)}
 							onCreateAlt={handleCreateAlt}
 							onOpenComment={handleOpenComment}
 							onCycleAlt={handleCycleAlt}
 							onOpenAltMenu={handleOpenAltMenu}
-							highlightedAnnotationId={highlightedAnnotationId}
-							script={scriptParsed}
-							onPasteBranchGroup={handlePasteBranchGroupInScene}
-							branchClipboardAvailable={getBranchClipboard() !== null}
-							onCutBranchGroup={handleCutBranchGroupInScene}
-							onCopyBranchGroup={handleCopyBranchGroupInScene}
+							onAltUndone={handleAltUndone}
+							script={scriptText}
 							embeddedBranchCards
 							escapeOverflowForTooltips
-							onDeleteBranch={handleDeleteBranchInScene}
+							confirmDeleteBranch={() =>
+								confirmDialog(
+									t('view.script.branch.deleteBranchConfirmTitle'),
+									t('view.script.branch.deleteBranchConfirmDetail'),
+									t('view.script.branch.deleteBranchConfirmButton')
+								)
+							}
 						/>
 					</div>
 				) : sceneMode === 'pages' ? (
@@ -5109,11 +4251,9 @@ function EntityPage({ view }: { view: EntityView }) {
 							query={sceneScriptQuery}
 							rawText={sceneExcerpt}
 							comments={scriptNotes.comments}
-							altText={scriptNotes.altText}
 							onOpenComment={handleOpenComment}
 							onCycleAlt={handleCycleAlt}
 							onOpenAltMenu={handleOpenAltMenu}
-							highlightedAnnotationId={highlightedAnnotationId}
 						/>
 					</div>
 				) : (
@@ -5183,6 +4323,7 @@ function EntityPage({ view }: { view: EntityView }) {
 		) : null;
 
 	/** Rewrites one condition; null drops it, and its box once that's empty. */
+	const { specialConditions } = record;
 	const editCondition = (gi: number, ci: number, to: (c: SpecialCondition) => SpecialCondition | null) =>
 		commitSpecialConditions(
 			specialConditions
@@ -5299,7 +4440,12 @@ function EntityPage({ view }: { view: EntityView }) {
 						className="mod-cta"
 						onClick={() =>
 							void mutateScriptBufferAndFlush(plugin, project, (raw) =>
-								moveSceneToSection(raw, record.sceneId, moveTargetAct.actId, siblings[placeAt]?.sceneId)
+								moveSceneToSection(
+									raw,
+									record.sceneId,
+									moveTargetAct.actId,
+									firstInText(raw, siblings.slice(placeAt).map((sc) => sc.sceneId))
+								)
 							).then(close)
 						}
 					>
@@ -5397,7 +4543,7 @@ function EntityPage({ view }: { view: EntityView }) {
 					return (
 						<Field key={type} label={t(`view.entity.items.${label}`)}>
 							{chipRow(holders, {
-								onRemove: removeItemFromHolder,
+								onRemove: (h) => setItem(h.path, selfTarget, false),
 								removeLabel: t(`view.entity.items.${removeLabel}`),
 								add: (
 									<SearchableSelect
@@ -5410,7 +4556,7 @@ function EntityPage({ view }: { view: EntityView }) {
 											.sort((a, b) => a.label.localeCompare(b.label))}
 										onPick={(path) => {
 											const h = plugin.indexer.get(path);
-											if (h) addItemToHolder(h);
+											if (h) setItem(h.path, selfTarget, true);
 										}}
 										action={createAction(plugin, type, project, {
 											onCreated: (f) => {
@@ -5418,7 +4564,7 @@ function EntityPage({ view }: { view: EntityView }) {
 												// fires: wait for it.
 												void waitForMetadataSync(plugin.app, f).then(() => {
 													const h = plugin.indexer.resolve(f.basename, project.loomPath);
-													if (h) addItemToHolder(h);
+													if (h) setItem(h.path, selfTarget, true);
 												});
 											},
 										})}
@@ -5590,7 +4736,7 @@ function EntityPage({ view }: { view: EntityView }) {
 					: null;
 	return (
 		<div className="loom-entity-row">
-			<TutorialSpotlight plugin={plugin} project={project} />
+			<TutorialSpotlight project={project} />
 			{project ? <NavRail navigator={view} project={project} active={record.type} tutorialPage={tutorialPageNow} /> : null}
 			<div className="loom-entity">
 				<div

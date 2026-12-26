@@ -9,7 +9,7 @@
  * `position: fixed` DOM pill positioned via `requestMeasure`+`coordsAtPos`,
  * over the project's own entity corpus; it defers to the fields' own
  * `[[`/`@[` autocomplete (the `completionStatus` guard in `onKeydown`). Only
- * reacts to typing, not paste.
+ * reacts to typing: not to a paste, an undo, or a change made elsewhere.
  */
 
 import { completionStatus } from '@codemirror/autocomplete';
@@ -17,7 +17,7 @@ import { ChangeDesc } from '@codemirror/state';
 import { EditorView, PluginValue, ViewPlugin, ViewUpdate } from '@codemirror/view';
 
 const TRIGGER_DEBOUNCE_MS = 150;
-const WORD_BOUNDARY_RE = /[\s.,;:!?()[\]{}"'`]/;
+const WORD_BOUNDARY_RE = /[\s.,;:!?()[\]{}"'`«»“”„‘’…–—]/;
 
 /** `insert` is the exact, full string spliced in place of the matched text —
  *  `[[target|label]]` (markdown, brackets included) or `@[Name]` (fountain);
@@ -137,14 +137,15 @@ export function buildLinkSuggestExtension(config: LinkSuggestConfig) {
 			update(update: ViewUpdate): void {
 				// A pill is `position: fixed` on `document.body`, so a hidden
 				// ancestor never clips it. Losing focus means the field is no
-				// longer being edited, so every pending suggestion is dropped.
-				if (update.focusChanged && !update.view.hasFocus && this.suggestions.length > 0) {
-					this.dismissAll();
-				}
+				// longer being edited, so every suggestion is dropped, also one
+				// that was about to show.
+				if (update.focusChanged && !update.view.hasFocus) this.dismissAll();
 				if (update.docChanged) {
 					this.remapSuggestions(update.changes);
-					if (this.triggerTimer !== null) window.clearTimeout(this.triggerTimer);
-					this.triggerTimer = this.view.dom.win.setTimeout(() => this.tryTrigger(), TRIGGER_DEBOUNCE_MS);
+					this.stopTimer(this.triggerTimer);
+					if (update.transactions.some((tr) => tr.isUserEvent('input.type'))) {
+						this.triggerTimer = this.view.dom.win.setTimeout(() => this.tryTrigger(), TRIGGER_DEBOUNCE_MS);
+					}
 				}
 				if (update.docChanged || update.viewportChanged || update.geometryChanged) {
 					this.scheduleReposition();
@@ -152,7 +153,6 @@ export function buildLinkSuggestExtension(config: LinkSuggestConfig) {
 			}
 
 			destroy(): void {
-				if (this.triggerTimer !== null) window.clearTimeout(this.triggerTimer);
 				this.view.dom.removeEventListener('keydown', this.onKeydown, true);
 				this.view.dom.win.removeEventListener('resize', this.onReposition);
 				this.view.scrollDOM.removeEventListener('scroll', this.onReposition);
@@ -198,10 +198,10 @@ export function buildLinkSuggestExtension(config: LinkSuggestConfig) {
 			}
 
 			private show(from: number, to: number, entry: LinkSuggestEntry): void {
+				// "Mudstone" gives way to "Mudstone Watch" once that's what stands there.
+				for (const s of this.suggestions) if (s.from < to && s.to > from) this.removePill(s);
 				const el = this.view.dom.doc.body.createDiv({ cls: config.pillClass, text: entry.displayLabel });
 				el.setAttribute('aria-label', config.ariaLabel(entry));
-				el.detach();
-				this.view.dom.doc.body.appendChild(el);
 				const s: ActiveSuggestion = {
 					from,
 					to,
@@ -222,47 +222,52 @@ export function buildLinkSuggestExtension(config: LinkSuggestConfig) {
 				}
 			}
 
+			/** The cursor stays where the writing is: behind the space or full stop that
+			 *  brought the pill up. An undo takes back the link, not the words. */
 			private accept(s: ActiveSuggestion): void {
 				this.removePill(s);
 				this.view.dispatch({
 					changes: { from: s.from, to: s.to, insert: s.entry.insert },
-					selection: { anchor: s.from + s.entry.insert.length },
+					userEvent: 'input.complete',
 				});
 				this.view.focus();
 			}
 
+			/** Each window counts its timers by itself. */
+			private stopTimer(timer: number | null): void {
+				if (timer !== null) this.view.dom.win.clearTimeout(timer);
+			}
+
 			private removePill(s: ActiveSuggestion): void {
-				if (s.dismissTimer !== null) window.clearTimeout(s.dismissTimer);
+				this.stopTimer(s.dismissTimer);
 				s.el.remove();
 				this.suggestions = this.suggestions.filter((x) => x !== s);
 			}
 
 			private dismissAll(): void {
-				for (const s of [...this.suggestions]) this.removePill(s);
+				this.stopTimer(this.triggerTimer);
+				for (const s of this.suggestions) this.removePill(s);
 			}
 
 			private scheduleReposition(): void {
 				if (this.suggestions.length === 0) return;
-				const pending = this.suggestions;
 				this.view.requestMeasure({
+					// Whatever is left of them by the time the page is measured.
 					read: (view) =>
-						pending.map((s) => ({
+						this.suggestions.map((s) => ({
 							s,
 							from: view.coordsAtPos(s.from),
 							to: view.coordsAtPos(s.to, -1),
 						})),
 					write: (measured) => {
-						// Alongside the focus-loss dismissal in `update()`: a
-						// backgrounded tab (`offsetParent === null`, same test as
-						// `AnnotationHandlesOverlay`) can still get a reposition from
-						// a doc change, so hide here too.
+						// A tab in the background can still be repositioned by a
+						// change of its text, so hide here too.
 						if (this.view.dom.offsetParent === null) {
 							for (const m of measured) m.s.el.setCssProps({ display: 'none' });
 							return;
 						}
 						const scrollerRect = this.view.scrollDOM.getBoundingClientRect();
 						for (const m of measured) {
-							if (this.suggestions.indexOf(m.s) === -1) continue;
 							if (!m.from || !m.to || m.from.top < scrollerRect.top || m.from.top > scrollerRect.bottom) {
 								m.s.el.setCssProps({ display: 'none' });
 								continue;

@@ -16,7 +16,7 @@ import {
 	VIEW_PROSE,
 	VIEW_SCRIPT,
 } from './types';
-import { DEFAULT_SETTINGS, LoomLoomSettingTab, LoomLoomSettings, mergeSettings } from './settings';
+import { DEFAULT_SETTINGS, LoomLoomSettingTab, LoomLoomSettings, SavedGraphView, mergeSettings } from './settings';
 import { LoomIndexer, ProjectDef, managedNotePath } from './indexer';
 import {
 	CreateEntityModal,
@@ -40,7 +40,7 @@ import { EntityView } from './views/entity-view';
 import { GroupView } from './views/group-view';
 import { MapView, mapsFilePath, relinkInMapsFile } from './views/map-view';
 import { ScriptView } from './views/script-view';
-import { scriptFilePath } from './views/script-buffer';
+import { flushAllScripts, scriptFilePath } from './views/script-buffer';
 import { scriptNotesFilePath } from './views/script-notes';
 import { quickNotesFilePath } from './views/quick-notes';
 import {
@@ -144,7 +144,7 @@ export default class LoomLoomPlugin extends Plugin {
 
 		this.licenseManager = new LicenseManager(this.app, new PolarLicenseProvider(POLAR_ORGANIZATION_ID));
 
-		this.indexer = this.addChild(new LoomIndexer(this.app, this));
+		this.indexer = this.addChild(new LoomIndexer(this.app));
 		this.indexer.onRecordDeleted = (record) => noteDeletedOutside(this, record);
 		this.indexer.onProjectRenamed = (file, oldPath) => this.followProjectRename(file, oldPath);
 
@@ -261,6 +261,12 @@ export default class LoomLoomPlugin extends Plugin {
 						changed = true;
 					}
 				}
+				for (const view of this.savedGraphViews()) {
+					const at = view.focus.indexOf(oldPath);
+					if (at === -1) continue;
+					view.focus[at] = file.path;
+					changed = true;
+				}
 				if (changed) void this.saveSettings();
 			})
 		);
@@ -274,7 +280,27 @@ export default class LoomLoomPlugin extends Plugin {
 						changed = true;
 					}
 				}
+				for (const view of this.savedGraphViews()) {
+					const focus = view.focus.filter((path) => path !== file.path);
+					if (focus.length === view.focus.length) continue;
+					view.focus = focus;
+					changed = true;
+				}
 				if (changed) void this.saveSettings();
+			})
+		);
+		// Fields save when they lose the focus, which closing the window doesn't
+		// take from them; maps, notes and cameras save up to 600ms after a change.
+		this.registerEvent(
+			this.app.workspace.on('quit', (tasks) => {
+				const open = [...this.windowBodies].some((body) => body.querySelector('.loom-view'));
+				if (!open) return;
+				const field = activeDocument.activeElement;
+				if (field?.instanceOf(HTMLElement) && field.closest('.loom-view')) field.blur();
+				tasks.add(async () => {
+					await sleep(700);
+					await flushAllScripts(this);
+				});
 			})
 		);
 
@@ -338,7 +364,12 @@ export default class LoomLoomPlugin extends Plugin {
 			...Object.values(this.settings.graphManualX),
 			...Object.values(this.settings.graphManualY),
 			...Object.values(this.settings.graphPins),
+			...this.savedGraphViews().map((view) => view.pins),
 		];
+	}
+
+	private savedGraphViews(): SavedGraphView[] {
+		return Object.values(this.settings.graphViews).flat();
 	}
 
 	/** Renamed notes whose links are still to be followed: old path → the note. */
@@ -407,7 +438,11 @@ export default class LoomLoomPlugin extends Plugin {
 	async renameProject(project: ProjectDef, name: string): Promise<void> {
 		const { vault, fileManager } = this.app;
 		const file = vault.getFileByPath(project.loomPath);
-		if (!file || name === '' || name === project.name) return;
+		if (!file || name === project.name) return;
+		if (name === '') {
+			new Notice(t('project.setup.projectNameRequired'));
+			return;
+		}
 		const folder = file.parent?.name === project.name ? file.parent : null;
 		const folderPath = folder ? project.root.slice(0, -project.name.length) + name : '';
 		const filePath = projectPath(project, `${name}.${LOOM_EXTENSION}`);
@@ -684,10 +719,30 @@ export default class LoomLoomPlugin extends Plugin {
 
 	async loadSettings(): Promise<void> {
 		this.settings = mergeSettings(await this.loadData());
+		this.savedSettings = JSON.stringify(this.settings);
 	}
 
+	/** The settings as last read or written: saving the same again would only
+	 *  give a synced vault something to upload. */
+	private savedSettings = '';
+
 	async saveSettings(): Promise<void> {
-		await this.saveData(this.settings);
+		const text = JSON.stringify(this.settings);
+		if (text !== this.savedSettings) {
+			this.savedSettings = text;
+			await this.saveData(this.settings);
+		}
+		this.applySettings();
+	}
+
+	/** Another device's settings arrived through a synced vault. */
+	async onExternalSettingsChange(): Promise<void> {
+		await this.loadSettings();
+		this.applySettings();
+		this.indexer.refreshViews();
+	}
+
+	private applySettings(): void {
 		this.applyTextSize();
 		this.applyProjectsSidebarTab();
 		this.applyLocale();

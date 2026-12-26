@@ -96,7 +96,7 @@ export function NodeLabel({ label, radius }: { label: string; radius: number }) 
 	return (
 		<>
 			{lines.join(' ') !== label ? <title>{label}</title> : null}
-			<text className="loom-node-label" aria-label={label} y={radius + 4} textAnchor="middle">
+			<text className="loom-node-label" y={radius + 4} textAnchor="middle">
 				{lines.map((line, i) => (
 					<tspan key={i} x={0} dy={i === 0 ? '0.95em' : '1.15em'}>
 						{line}
@@ -165,7 +165,10 @@ export function useCanvasZoom(
 			e.stopPropagation();
 			const box = el.getBoundingClientRect();
 			const at = { x: e.clientX - box.left, y: e.clientY - box.top };
-			latest.current(Math.exp(-e.deltaY * 0.0015), at, at);
+			// A touchpad pinch comes as Ctrl+wheel in much smaller steps than a
+			// mouse wheel's.
+			const pinch = e.ctrlKey && Math.abs(e.deltaY) < 50;
+			latest.current(Math.exp(-e.deltaY * (pinch ? 0.01 : 0.0015)), at, at);
 		};
 
 		const fingers = new Map<number, Pt & { target: Element }>();
@@ -498,15 +501,26 @@ export function MiniGraph({
 		if (glide) cameraAnim.animate(cam);
 		else setCamera(cam);
 	};
-	// Fit on mount and whenever the focused neighborhood changes shape (fit
-	// reads refs/state, deliberately not in the dep list).
+	// Fits on mount and when notes join or leave the neighborhood, not on every
+	// change: that would take away the place its reader moved it to. A page in the
+	// background has no size, so there it waits until the page is back.
 	const fitRef = useRef(fit);
 	fitRef.current = fit;
-	const fittedOnce = useRef(false);
+	const shape = data.nodes.map((n) => n.id).join('\n');
+	const fittedShape = useRef<string | null>(null);
 	useEffect(() => {
-		fitRef.current(fittedOnce.current);
-		fittedOnce.current = true;
-	}, [data]);
+		const el = wrapRef.current;
+		if (!el) return;
+		const fitOnce = () => {
+			if (fittedShape.current === shape || !hasRoom(el)) return;
+			fitRef.current(fittedShape.current !== null);
+			fittedShape.current = shape;
+		};
+		fitOnce();
+		const resize = new ResizeObserver(fitOnce);
+		resize.observe(el);
+		return () => resize.disconnect();
+	}, [shape]);
 
 	useEffect(() => {
 		const onKey = (e: KeyboardEvent) => {

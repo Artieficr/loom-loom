@@ -1,5 +1,5 @@
 import { App } from 'obsidian';
-import { clearFmKeys, fmValue, newNoteEntry, setLoomKey } from './fm';
+import { clearFmKeys, editLoomList, entryObject, newNoteEntry, setLoomKey, writeFmAt } from './fm';
 import { LoomIndexer, linkTargetOf } from './indexer';
 import { EntityRecord, FM } from './types';
 
@@ -25,38 +25,15 @@ export function eventSessionOf(event: EntityRecord, indexer: LoomIndexer): Entit
 	return target ? indexer.resolve(target, event.path) : null;
 }
 
-/**
- * Writes `sessionTarget` (a link target string, or null to clear) as an
- * event's own session. Updates the first `sessionNotes` entry in place when
- * one exists (its text/involved/places/seq survive untouched); creates a
- * bare one when the event had none yet. A no-op when clearing an event that
- * had no session note to begin with. Returns whether the write succeeded —
- * errors are logged here (this module has no UI context to show a Notice
- * from — it's called from both the Event page and the Decision Point's own
- * list-view context menu, which want different messaging), leaving the
- * caller free to surface a Notice against its own copy.
- */
-export async function setEventSession(app: App, event: EntityRecord, sessionTarget: string | null): Promise<boolean> {
-	const f = app.vault.getFileByPath(event.path);
-	if (!f) return false;
-	try {
-		await app.fileManager.processFrontMatter(f, (fm: Record<string, unknown>) => {
-			const cur = fmValue(fm, FM.sessionNotes);
-			const arr = Array.isArray(cur) ? [...(cur as unknown[])] : [];
-			const sessionValue = sessionTarget === null ? '' : `[[${sessionTarget}]]`;
-			if (arr.length === 0) {
-				if (sessionTarget === null) return;
-				arr.push(newNoteEntry(sessionValue));
-			} else {
-				arr[0] = { ...(arr[0] as Record<string, unknown>), session: sessionValue };
-			}
-			setLoomKey(fm, FM.sessionNotes, arr);
-		});
-		return true;
-	} catch (e) {
-		console.error('Loom Loom: failed to update an event session', e);
-		return false;
-	}
+/** Makes `session` (what it's linked by) an event's own session: on its first
+ *  note, or on a new one when it has none. */
+export function setEventSession(app: App, event: EntityRecord, session: string): Promise<boolean> {
+	return writeFmAt(app, event.path, (fm) =>
+		editLoomList(fm, FM.sessionNotes, (arr) => {
+			if (arr.length === 0) arr.push(newNoteEntry(`[[${session}]]`));
+			else arr[0] = { ...entryObject(arr[0], 'text'), session: `[[${session}]]` };
+		})
+	);
 }
 
 /** Every event currently linked to this decision point via their own
@@ -71,37 +48,20 @@ export function decisionPointEventsOf(dp: EntityRecord, indexer: LoomIndexer): E
  * Writes a Decision Point's own session and cascades it onto every member
  * event's own session — the one direction that overwrites unconditionally.
  * Clearing the session (`sessionTarget === null`) does NOT clear member
- * events' own sessions in turn; only a forward assignment cascades. Returns
- * whether EVERY write succeeded (the Decision Point's own, plus every member
- * event's) — a mid-loop failure doesn't abort the cascade (later members
- * still get their own attempt), but the caller learns at least one member
- * was left out of sync and can surface a Notice. See `setEventSession`'s own
- * doc comment for why errors are only logged here, not shown to the user.
+ * events' own sessions in turn; only a forward assignment cascades.
  */
 export async function cascadeDecisionPointSession(
 	app: App,
 	indexer: LoomIndexer,
 	dp: EntityRecord,
 	sessionTarget: string | null
-): Promise<boolean> {
-	const dpFile = app.vault.getFileByPath(dp.path);
-	if (!dpFile) return false;
-	try {
-		await app.fileManager.processFrontMatter(dpFile, (fm: Record<string, unknown>) => {
-			if (sessionTarget === null) clearFmKeys(fm, 'loomdecisionpointsession', 'decisionpointsession');
-			else setLoomKey(fm, FM.decisionPointSession, `[[${sessionTarget}]]`);
-		});
-	} catch (e) {
-		console.error('Loom Loom: failed to update a decision point session', e);
-		return false;
-	}
-	if (sessionTarget === null) return true;
-	let allOk = true;
-	for (const ev of decisionPointEventsOf(dp, indexer)) {
-		const ok = await setEventSession(app, ev, sessionTarget);
-		if (!ok) allOk = false;
-	}
-	return allOk;
+): Promise<void> {
+	const saved = await writeFmAt(app, dp.path, (fm) => {
+		if (sessionTarget === null) clearFmKeys(fm, 'loomdecisionpointsession', 'decisionpointsession');
+		else setLoomKey(fm, FM.decisionPointSession, `[[${sessionTarget}]]`);
+	});
+	if (!saved || sessionTarget === null) return;
+	for (const ev of decisionPointEventsOf(dp, indexer)) await setEventSession(app, ev, sessionTarget);
 }
 
 /** A real session conflict between a Decision Point and an event about to

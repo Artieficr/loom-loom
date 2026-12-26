@@ -123,7 +123,7 @@ function Home({ view }: { view: HomeView }) {
 
 	return (
 		<div className="loom-shell-row">
-		<TutorialSpotlight plugin={plugin} project={project} />
+		<TutorialSpotlight project={project} />
 		{/* The wheel is Home's way around, so the rail holds only Quick Notes. */}
 		<NavRail navigator={view} project={project} minimal tutorialPage="home" />
 		<div className="loom-home">

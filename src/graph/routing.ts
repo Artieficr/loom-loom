@@ -182,13 +182,13 @@ export function packLanes<T>(
 	floor: (t: T, placed: Map<T, number>) => number = () => 0
 ): Map<T, number> {
 	const out = new Map<T, number>();
-	const taken: { lane: number; lo: number; hi: number }[] = [];
+	const taken: [number, number][][] = [];
 	for (const it of items) {
 		const [lo, hi] = span(it);
 		let lane = floor(it, out);
-		while (taken.some((p) => p.lane === lane && p.lo < hi && p.hi > lo)) lane++;
+		while (taken[lane]?.some((p) => p[0] < hi && p[1] > lo)) lane++;
 		out.set(it, lane);
-		taken.push({ lane, lo, hi });
+		(taken[lane] ??= []).push([lo, hi]);
 	}
 	return out;
 }

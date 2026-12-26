@@ -78,7 +78,7 @@ const LABEL_LINE_CHARS = 16;
 const LABEL_PAD = 8;
 /** x clearance a trunk keeps from any node center it passes. */
 const TRUNK_CLEAR = 26;
-/** Minimum height of the band between two rows (the old globals gap). */
+/** Minimum height of the band between two rows. */
 const MIN_BAND = 140;
 /** Band top inset before the first U lane (clears the upper row's labels). */
 const U_TOP = 48;
@@ -422,7 +422,7 @@ function placeNodes(
 	/** Half-width (px) of a session's own DP fan, symmetric around its
 	 *  center — mirrors the `(k - (n-1)/2) * DP_FAN_SPACING` placement
 	 *  formula below; 0/1 DP needs none (n=1 sits exactly on the session's
-	 *  own x, same as today). */
+	 *  own x). */
 	const dpFanHalfWidth = (ci: number): number => {
 		const n = dpsBySessionCol.get(ci)?.length ?? 0;
 		return n > 1 ? ((n - 1) / 2) * DP_FAN_SPACING : 0;
@@ -680,8 +680,8 @@ function placeNodes(
 	const isConnected = (path: string) => (neighbors.get(path)?.size ?? 0) > 0;
 
 	// Quests respect their session fields above all other connections: a quest
-	// sits under the session it was received in; once an outcome session is
-	// set, it centers between the received and outcome sessions. Anchored
+	// sits under the session (or scene) it was received in; once it has ended,
+	// it centers between that one and the one it ended in. Anchored
 	// quests are re-pinned every pass, so other connections and manual drags
 	// never pull them away (the row's min-spacing sweep still applies).
 	const questAnchor = new Map<string, number>();
@@ -689,7 +689,7 @@ function placeNodes(
 		if (g.type !== 'quest') continue;
 		const sessionX = (lp: string | null): number | undefined => {
 			const target = lp !== null ? indexer.resolve(lp, g.path) : null;
-			return target && roleOf(target.type) === 'anchor' ? nodes.get(target.path)?.x : undefined;
+			return target ? nodes.get(target.path)?.x : undefined;
 		};
 		const received = sessionX(g.questReceived);
 		const outcome = sessionX(g.questOutcomeSession);
@@ -1060,6 +1060,32 @@ function classifyEdges(raw: RawEdge[], placement: Placement): CEdge[] {
 	return out;
 }
 
+/** Things by where they stand along the x axis, in slots `width` wide: what's less
+ *  than `width` away from a spot is found without a look at everything else. */
+class Slots<T> {
+	private slots = new Map<number, Set<T>>();
+	constructor(private width: number) {}
+	private slot(x: number): number {
+		return Math.floor(x / this.width);
+	}
+	add(item: T, x: number): void {
+		const slot = this.slots.get(this.slot(x));
+		if (slot) slot.add(item);
+		else this.slots.set(this.slot(x), new Set([item]));
+	}
+	delete(item: T, x: number): void {
+		this.slots.get(this.slot(x))?.delete(item);
+	}
+	/** All of those, and a few from a little farther. */
+	near(x: number): T[] {
+		const out: T[] = [];
+		for (let slot = this.slot(x) - 1; slot <= this.slot(x) + 1; slot++) {
+			for (const item of this.slots.get(slot) ?? []) out.push(item);
+		}
+		return out;
+	}
+}
+
 /** A straight vertical would pass through another node between the two. */
 function blockedBetween(placement: Placement, upper: LayoutNode, lower: LayoutNode): boolean {
 	for (const n of placement.nodes.values()) {
@@ -1146,9 +1172,8 @@ function routeEdges(edges: CEdge[], placement: Placement, yGap: number, trunkGap
 		});
 	}
 
-	// Approaches into timeline nodes (cross-column session/event edges — the
-	// old orthogonal Z, now fanned like everything else): base line just above
-	// the target, each run in its own lane; farther trunks first (= lower
+	// Approaches into timeline nodes (cross-column session/event edges): base line
+	// just above the target, each run in its own lane; farther trunks first (= lower
 	// lane) for the same reason as the band runs below.
 	for (const group of byTarget.values()) {
 		const target = group[0].lower;
@@ -1212,15 +1237,19 @@ function routeEdges(edges: CEdge[], placement: Placement, yGap: number, trunkGap
 			);
 		// A run spans its trunk to where it meets its entry diagonal. Runs into
 		// one node keep the farther-is-lower order above by flooring each one
-		// just above the same target's runs already placed.
+		// just above the run placed into that node before it.
+		const lastInto = new Map<string, CEdge>();
 		const runLanes = packLanes(
 			runs,
 			(e) => {
 				const end = e.lower.x + e.fanOffset;
 				return [Math.min(e.laneX, end) - LANE_PAD, Math.max(e.laneX, end) + LANE_PAD];
 			},
-			(e, placed) =>
-				Math.max(0, ...[...placed].filter(([o]) => o.lower.id === e.lower.id).map(([, l]) => l + 1))
+			(e, placed) => {
+				const before = lastInto.get(e.lower.id);
+				lastInto.set(e.lower.id, e);
+				return before ? (placed.get(before) ?? 0) + 1 : 0;
+			}
 		);
 		const height = Math.max(
 			MIN_BAND,
@@ -1268,31 +1297,42 @@ function routeEdges(edges: CEdge[], placement: Placement, yGap: number, trunkGap
 	const spanBottomOf = (e: CEdge) => e.approachY - 1;
 	const spansOverlap = (p: CEdge, q: CEdge) =>
 		Math.min(spanBottomOf(p), spanBottomOf(q)) - Math.max(spanTopOf(p), spanTopOf(q)) >= 8;
+	const nodeSlots = new Slots<number>(TRUNK_CLEAR);
+	allNodes.forEach((n, i) => nodeSlots.add(i, n.x));
 	const clearNodes = () => {
+		const trunks = new Slots<CEdge>(trunkGap);
+		for (const e of verts) trunks.add(e, e.laneX);
 		for (const e of verts) {
-			const spanTop = spanTopOf(e);
-			const spanBottom = spanBottomOf(e);
-			const blockers = allNodes.filter(
-				(n) => n.id !== e.upper.id && n.id !== e.lower.id && n.y > spanTop && n.y < spanBottom
-			);
+			const inTheWay = (i: number) => {
+				const n = allNodes[i];
+				return (
+					Math.abs(e.laneX - n.x) < TRUNK_CLEAR &&
+					n.y > spanTopOf(e) &&
+					n.y < spanBottomOf(e) &&
+					n.id !== e.upper.id &&
+					n.id !== e.lower.id
+				);
+			};
 			for (let guard = 0; guard < 24; guard++) {
-				const hit = blockers.find((n) => Math.abs(e.laneX - n.x) < TRUNK_CLEAR);
-				if (!hit) break;
+				const hits = nodeSlots.near(e.laneX).filter(inTheWay);
+				if (hits.length === 0) break;
+				const hit = allNodes[Math.min(...hits)];
 				const dir = e.laneX >= hit.x ? 1 : -1;
 				let x = hit.x + dir * TRUNK_CLEAR;
-				// Step past lanes already taken by trunks sharing this y-span —
-				// clamping every passer-by to exactly node.x ± TRUNK_CLEAR used
-				// to stack them on one lane, and the separation pass below then
-				// pushed one back into the node's clearance, clamping it onto
-				// the shared lane again (an oscillation that always ended with
-				// two coincident verticals).
+				// Step past lanes already taken by trunks sharing this y-span.
+				// Clamping every passer-by to exactly node.x ± TRUNK_CLEAR would stack
+				// them on one lane, and the separation pass below would push one back
+				// into the node's clearance, which clamps it onto the shared lane
+				// again, forever.
 				for (let step = 0; step < 24; step++) {
-					const taken = verts.some(
-						(o) => o !== e && Math.abs(o.laneX - x) < trunkGap && spansOverlap(o, e)
-					);
+					const taken = trunks
+						.near(x)
+						.some((o) => o !== e && Math.abs(o.laneX - x) < trunkGap && spansOverlap(o, e));
 					if (!taken) break;
 					x += dir * trunkGap;
 				}
+				trunks.delete(e, e.laneX);
+				trunks.add(e, x);
 				e.laneX = x;
 			}
 		}
@@ -1306,23 +1346,21 @@ function routeEdges(edges: CEdge[], placement: Placement, yGap: number, trunkGap
 	// each round so the nudges never trade a line overlap for a node overlap.
 	for (let round = 0; round < 4; round++) {
 		let moved = false;
+		// Every pair is looked at, so the positions sit in a plain array.
+		const xs = Float64Array.from(verts, (e) => e.laneX);
 		for (let i = 0; i < verts.length; i++) {
 			for (let j = i + 1; j < verts.length; j++) {
-				const p = verts[i];
-				const q = verts[j];
-				const overlap =
-					Math.min(spanBottomOf(p), spanBottomOf(q)) - Math.max(spanTopOf(p), spanTopOf(q));
-				if (overlap < 8) continue;
-				const dx = q.laneX - p.laneX;
-				if (Math.abs(dx) >= trunkGap) continue;
+				const dx = xs[j] - xs[i];
+				if (Math.abs(dx) >= trunkGap || !spansOverlap(verts[i], verts[j])) continue;
 				const push = (trunkGap - Math.abs(dx)) / 2;
-				const dir = dx !== 0 ? Math.sign(dx) : p.upper.x <= q.upper.x ? 1 : -1;
-				p.laneX -= dir * push;
-				q.laneX += dir * push;
+				const dir = dx !== 0 ? Math.sign(dx) : verts[i].upper.x <= verts[j].upper.x ? 1 : -1;
+				xs[i] -= dir * push;
+				xs[j] += dir * push;
 				moved = true;
 			}
 		}
 		if (!moved) break;
+		verts.forEach((e, i) => (e.laneX = xs[i]));
 		clearNodes();
 	}
 

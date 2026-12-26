@@ -9,7 +9,7 @@
  * grammar is two heading levels, `#` for an Act and `##` for a Chapter, each
  * carrying a hidden `[[loom:<id>]]` marker, the exact same non-exporting-note
  * convention Fountain's own `#` sections use (reusing `readLoomId`,
- * `collectLoomIds`, `freshLoomId`, `trimTrailingBlankLines`, and
+ * `collectLoomIds`, `stampMissingIds`, `trimTrailingBlankLines`, and
  * `PAGE_BREAK_RE` from fountain.ts directly rather than duplicating them —
  * they're already format-agnostic string/id utilities).
  * Everything between headings is opaque prose body text: bold/italic/
@@ -30,8 +30,9 @@ import {
 	actOrderKeepingBreaks,
 	appendWithFreshId,
 	collectLoomIds,
-	freshLoomId,
+	stampMissingIds,
 	mergeTopLevel,
+	nextLineOf,
 	readLoomId,
 	relocateBlock,
 	spliceInOrder,
@@ -74,6 +75,17 @@ export interface ParsedBook {
  *  the text, as the field shows them. */
 const HEADING_RE = /^(##?)(?:\s|$)/;
 
+/** The heading on a line of the book, or null. It needs a title or an id: a bare `#` is
+ *  still being typed. */
+function headingOf(rawLine: string): { level: number; title: string; loomId: string | null } | null {
+	const line = rawLine.trim();
+	const level = HEADING_RE.exec(line)?.[1].length;
+	if (level === undefined) return null;
+	const title = line.slice(level).replace(LOOM_ID_RE_G, '').trim();
+	const loomId = readLoomId(line);
+	return title === '' && loomId === null ? null : { level, title, loomId };
+}
+
 /** Parses a whole `.loomprose` file. */
 export function parseBook(text: string): ParsedBook {
 	const lines = text.split(/\r?\n/);
@@ -82,20 +94,19 @@ export function parseBook(text: string): ParsedBook {
 	const pageBreaks: ParsedPageBreak[] = [];
 	let currentActId: string | null = null;
 	for (let i = 0; i < lines.length; i++) {
-		const line = lines[i].trim();
-		const heading = HEADING_RE.exec(line)?.[1];
-		if (heading !== undefined) {
-			const title = line.slice(heading.length).replace(LOOM_ID_RE_G, '').trim();
-			const loomId = readLoomId(line);
-			if (heading === '##') chapters.push({ title, loomId, line: i, actId: currentActId });
+		const heading = headingOf(lines[i]);
+		if (heading) {
+			const { level, title, loomId } = heading;
+			if (level === 2) chapters.push({ title, loomId, line: i, actId: currentActId });
 			else {
 				acts.push({ title, loomId, line: i });
-				currentActId = loomId;
+				// One just typed takes no chapters from the act it stands in yet.
+				if (loomId !== null) currentActId = loomId;
 			}
-		} else if (PAGE_BREAK_RE.test(line.replace(LOOM_ID_RE_G, '').trim())) {
+		} else if (PAGE_BREAK_RE.test(lines[i].replace(LOOM_ID_RE_G, '').trim())) {
 			let j = i + 1;
 			while (j < lines.length && lines[j].trim() === '') j++;
-			const isBoundary = j >= lines.length || HEADING_RE.exec(lines[j].trim())?.[1] === '#';
+			const isBoundary = j >= lines.length || headingOf(lines[j])?.level === 1;
 			if (isBoundary) pageBreaks.push({ line: i, loomId: readLoomId(lines[i]) });
 		}
 	}
@@ -123,40 +134,33 @@ function allBookLoomIds(parsed: ParsedBook): Set<string> {
  * lines inside the user's prose are untouched. Run from both Prose write
  * paths — `ensureBookIds` (`editBookAndSync`) and project.ts's
  * `editBookFile` (the creation modals). */
-function collapseHeadingBlankRuns(text: string): { text: string; changed: boolean } {
-	const next = text.replace(/^(#{1,2} .*)\n+/gm, '$1\n').replace(/\n{3,}(#{1,2} .*)/gm, '\n\n$1');
-	return { text: next, changed: next !== text };
+function collapseHeadingBlankRuns(text: string): string {
+	return text.replace(/^(#{1,2} .*)\n+/gm, '$1\n').replace(/\n{3,}(#{1,2} .*)/gm, '\n\n$1');
 }
 
-/** Additively assigns a `[[loom:<id>]]` marker to every Act/Chapter heading
- *  missing one — idempotent, safe to run on every load, mirrors
- *  `ensureSceneIds`. Also runs `collapseHeadingBlankRuns` on every call (see
- *  that function's own doc comment) — same "cleanup that rides along on
- *  every commit" spot `ensureSceneIds` itself is for Fountain, just two
- *  unrelated cleanups sharing the one pass instead of one. */
-export function ensureBookIds(text: string): { text: string; changed: boolean } {
-	const collapsed = collapseHeadingBlankRuns(text);
-	const parsed = parseBook(collapsed.text);
-	const missing = [
-		...parsed.acts.filter((a) => a.loomId === null).map((a) => a.line),
-		...parsed.chapters.filter((c) => c.loomId === null).map((c) => c.line),
-		...parsed.pageBreaks.filter((pb) => pb.loomId === null).map((pb) => pb.line),
-	];
-	if (missing.length === 0) return collapsed;
-	const lines = collapsed.text.split(/\r?\n/);
-	const seen = allBookLoomIds(parsed);
-	for (const line of missing) {
-		const id = freshLoomId(seen);
-		seen.add(id);
-		lines[line] = `${lines[line].trimEnd()} [[loom:${id}]]`;
+/** Gives text that stands outside every chapter, above the first one or right under an
+ *  act's heading, a chapter called `untitled`: no page shows it otherwise. */
+function houseLooseText(text: string, untitled: string): string {
+	const parsed = parseBook(text);
+	const lines = text.split(/\r?\n/);
+	// Back to front, so earlier line numbers stay valid.
+	for (const start of [-1, ...parsed.acts.map((a) => a.line)].reverse()) {
+		const end = nextLineOf(start, lines.length, parsed.acts, parsed.chapters);
+		const at = lines.findIndex((l, i) => i > start && i < end && !/^=*$/.test(l.replace(LOOM_ID_RE_G, '').trim()));
+		if (at >= 0) lines.splice(at, 0, `## ${untitled}`);
 	}
-	return { text: lines.join('\n'), changed: true };
+	return lines.join('\n');
 }
 
-/** The first line after `afterLine` holding any of `groups`' items, else
- *  `totalLines` (EOF). */
-function nextLineOf(afterLine: number, totalLines: number, ...groups: { line: number }[][]): number {
-	return Math.min(totalLines, ...groups.flat().map((i) => i.line).filter((l) => l > afterLine));
+/** Gives every act, chapter and page break between acts that has none its id, which makes
+ *  it one of its own, and brings the book in order: loose text gets a chapter called
+ *  `untitled`, blank lines around headings are evened out. Safe to run on every load.
+ *  Never on a text that's being typed: see `pageEndLine`. */
+export function ensureBookIds(text: string, untitled: string): { text: string; changed: boolean } {
+	const tidy = collapseHeadingBlankRuns(houseLooseText(text, untitled));
+	const parsed = parseBook(tidy);
+	const stamped = stampMissingIds(tidy, [...parsed.acts, ...parsed.chapters, ...parsed.pageBreaks]).text;
+	return { text: stamped, changed: stamped !== text };
 }
 
 /** An act ends at the next Act heading or qualifying page break — so a
@@ -169,6 +173,18 @@ function actEndLine(parsed: ParsedBook, act: ParsedAct, totalLines: number): num
 /** A chapter ends at the next chapter, act, or page break, whichever comes first. */
 function chapterEndLine(parsed: ParsedBook, chapter: ParsedChapter, totalLines: number): number {
 	return nextLineOf(chapter.line, totalLines, parsed.acts, parsed.chapters, parsed.pageBreaks);
+}
+
+/** Where the text on a chapter's page ends: a heading or page break without an id was
+ *  just typed into it and stays part of it until the field is left and it gets one
+ *  (`ensureBookIds`). Mirrors `pageEndLine` (fountain.ts). */
+function pageEndLine(parsed: ParsedBook, chapter: ParsedChapter, totalLines: number): number {
+	const ends = [...parsed.acts, ...parsed.chapters, ...parsed.pageBreaks];
+	return nextLineOf(
+		chapter.line,
+		totalLines,
+		ends.filter((e) => e.loomId !== null)
+	);
 }
 
 const WIKILINK_MENTION_RE = /\[\[([^[\]\n|]+)(?:\|[^[\]\n]*)?\]\]/g;
@@ -197,7 +213,7 @@ export function chapterBookText(text: string, chapterId: string): string | null 
 	const chapter = parsed.chapters.find((c) => c.loomId === chapterId);
 	if (!chapter) return null;
 	const lines = text.split(/\r?\n/);
-	const end = chapterEndLine(parsed, chapter, lines.length);
+	const end = pageEndLine(parsed, chapter, lines.length);
 	return lines
 		.slice(chapter.line + 1, end)
 		.join('\n')
@@ -211,27 +227,9 @@ export function replaceBookChapterBody(text: string, chapterId: string, body: st
 	const chapter = parsed.chapters.find((c) => c.loomId === chapterId);
 	if (!chapter) return null;
 	const lines = text.split(/\r?\n/);
-	const end = chapterEndLine(parsed, chapter, lines.length);
+	const end = pageEndLine(parsed, chapter, lines.length);
 	const next = body.replace(/\s+$/, '').split('\n');
-	lines.splice(chapter.line + 1, end - chapter.line - 1, '', ...next, '');
-	return lines.join('\n');
-}
-
-/** Replaces an act's own body — every chapter it holds, headings included —
- *  leaving the act's own `#` heading (and hidden id) untouched. What the
- *  Act page's concatenated Editor section writes through: an edit there can
- *  retitle/add/remove/reorder chapters as an ordinary consequence of
- *  rewriting the text, same as Fountain's own `replaceActBody` lets an
- *  Act-page edit move scenes — `syncActsChapters` reconciles chapter notes
- *  from whatever heading structure results on the next commit. */
-export function replaceBookActBody(text: string, actId: string, body: string): string | null {
-	const parsed = parseBook(text);
-	const act = parsed.acts.find((a) => a.loomId === actId);
-	if (!act) return null;
-	const lines = text.split(/\r?\n/);
-	const end = actEndLine(parsed, act, lines.length);
-	const next = body.replace(/\s+$/, '').split('\n');
-	lines.splice(act.line + 1, end - act.line - 1, '', ...next, '');
+	lines.splice(chapter.line + 1, end - chapter.line - 1, ...next, '');
 	return lines.join('\n');
 }
 
@@ -291,8 +289,7 @@ export function appendBookAct(text: string, title: string): string {
  *  act's content is simply "everything up to the next `#` line or EOF"),
  *  actless if there's no act yet, same as typing one in by hand. */
 export function appendBookChapter(text: string, title: string): string {
-	const heading = title.trim() === '' ? 'Untitled chapter' : title.trim();
-	return appendWithFreshId(text, allBookLoomIds(parseBook(text)), (id) => `## ${heading} [[loom:${id}]]`);
+	return appendWithFreshId(text, allBookLoomIds(parseBook(text)), (id) => `## ${title.trim()} [[loom:${id}]]`);
 }
 
 /** Appends a new act-boundary page break to the very end of the book, id
@@ -389,8 +386,7 @@ export function bookTopLevelEntries(parsed: ParsedBook): BookTopLevelEntry[] {
 
 /** Shared splice-rebuild behind `reorderBookActs`/`reorderBookTopLevelEntries`
  *  — captures every top-level entry's block up front (an act through
- *  `actEndLine` — chapters included — a page break just its own single
- *  line), removes the WHOLE span from the first entry through the last in
+ *  `actEndLine` — chapters included — a page break up to its act), removes the WHOLE span from the first entry through the last in
  *  ONE bounded splice, then reinserts every block in `order`. Entries this
  *  parse found but `order` omits keep their original relative position,
  *  appended after the ones that were placed. Mirrors `rebuildTopLevel`
@@ -402,14 +398,9 @@ function rebuildBookTopLevel(text: string, parsed: ParsedBook, order: string[]):
 	const lineOf = new Map<string, number>();
 	for (const a of parsed.acts) if (a.loomId) lineOf.set(a.loomId, a.line);
 	for (const pb of parsed.pageBreaks) if (pb.loomId) lineOf.set(pb.loomId, pb.line);
-	const kindOf = new Map(entries.map((e) => [e.id, e.kind]));
 
-	const blockEnd = (id: string): number => {
-		const line = lineOf.get(id) as number;
-		if (kindOf.get(id) !== 'act') return line + 1;
-		const act = parsed.acts.find((a) => a.loomId === id) as ParsedAct;
-		return actEndLine(parsed, act, lines.length);
-	};
+	const blockEnd = (id: string): number =>
+		nextLineOf(lineOf.get(id) as number, lines.length, parsed.acts, parsed.pageBreaks);
 
 	const sorted = entries.slice().sort((a, b) => (lineOf.get(a.id) as number) - (lineOf.get(b.id) as number));
 	const blocks = new Map<string, string[]>(

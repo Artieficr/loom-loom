@@ -5,7 +5,6 @@ import {
 	EntityOrigin,
 	EntityRecord,
 	EntityType,
-	FM,
 	PC_GROUP_ICON,
 	PC_GROUP_NAME,
 	PC_TAG,
@@ -15,12 +14,12 @@ import {
 	bySeq,
 	entityLabel,
 } from '../types';
-import { groupNameOf, serializeProjectConfig } from '../calendar';
+import { editProjectConfig, groupNameOf } from '../calendar';
 import { projectRoleType, projectTypes, roleOf, isInvolvableType } from '../project-kind';
-import { involveInFirstNote, setLoomKey, writeFmAt } from '../fm';
+import { involveInFirstNote, writeFmAt } from '../fm';
 import { createAction } from '../project';
 import { article, shortMonthNames, t } from '../i18n';
-import { entityMenu } from './entity-menu';
+import { entityMenu, toggleTag } from './entity-menu';
 import { LoomReactView } from './react-view';
 import {
 	AddButton,
@@ -157,14 +156,7 @@ function GroupPage({ view, projectRoot }: { view: GroupView; projectRoot: string
 	const commitGroupName = (entered: string) => {
 		const trimmed = entered.trim();
 		if (trimmed === groupName) return;
-		const file = plugin.app.vault.getFileByPath(project.loomPath);
-		if (!file) return;
-		void plugin.app.vault.process(file, () =>
-			serializeProjectConfig({
-				...project.config,
-				groupName: trimmed === PC_GROUP_NAME ? '' : trimmed,
-			})
-		);
+		void editProjectConfig(plugin.app, project, () => ({ groupName: trimmed === PC_GROUP_NAME ? '' : trimmed }));
 	};
 
 	// The player hub: one entry per note carrying a group snapshot or a
@@ -285,7 +277,7 @@ function GroupPage({ view, projectRoot }: { view: GroupView; projectRoot: string
 	const addToParty = (path: string) => {
 		const character = plugin.indexer.get(path);
 		if (!character) return;
-		void writeFmAt(plugin.app, path, (fm) => setLoomKey(fm, FM.tags, [...character.loomTags, PC_TAG]));
+		void toggleTag(plugin, character, PC_TAG);
 	};
 
 	/** What happened, to read here; it's written on the event's or the
@@ -364,7 +356,7 @@ function GroupPage({ view, projectRoot }: { view: GroupView; projectRoot: string
 	const beatType = projectRoleType(project.config, 'beat');
 	return (
 		<div className="loom-entity-row">
-			<TutorialSpotlight plugin={plugin} project={project} />
+			<TutorialSpotlight project={project} />
 			<NavRail navigator={view} project={project} active="group" tutorialPage="group" />
 			<div className="loom-entity">
 				<div className="loom-page">

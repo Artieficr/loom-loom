@@ -49,7 +49,10 @@ export function CommentPopover({
 		if (reply.trim() !== '') onAddEntry(reply);
 		setReply('');
 	};
+	const left = useRef(false);
 	const leave = () => {
+		if (left.current) return;
+		left.current = true;
 		save();
 		add();
 		onClose();
@@ -72,7 +75,11 @@ export function CommentPopover({
 		};
 		// Before the click itself, which may open another comment.
 		root.doc.addEventListener('mousedown', onDocMouseDown, true);
-		return () => root.doc.removeEventListener('mousedown', onDocMouseDown, true);
+		return () => {
+			root.doc.removeEventListener('mousedown', onDocMouseDown, true);
+			// Scrolled out of sight, or the tab was closed.
+			leaveRef.current();
+		};
 	}, []);
 
 	// Opened by a click, so the active window is the one it belongs in.

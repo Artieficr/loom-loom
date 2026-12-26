@@ -1032,13 +1032,20 @@ button.loom-rail-btn[aria-current]::before {
 	height: 100%;
 	width: 0;
 	overflow: hidden;
-	transition: width 200ms ease;
+	/* Once it has slid away, Tab doesn't stop in it either. */
+	visibility: hidden;
+	transition:
+		width 200ms ease,
+		visibility 0s 200ms;
 	z-index: 20;
 }
 
 .loom-qn-panel-wrap.loom-qn-panel-open {
 	width: calc(var(--loom-rail-w) + 28em);
 	max-width: 90vw;
+	/* At once, or it couldn't take the focus as it opens. */
+	visibility: visible;
+	transition: width 200ms ease;
 }
 
 /* Inset from the wrap's own top/bottom (which stay flush, `height: 100%`, so
@@ -1639,7 +1646,7 @@ button.loom-rail-btn[aria-current]::before {
 	}
 
 	/* In line with the name, which stands at the edge when nothing here folds. */
-	.loom-list:not(:has(.loom-row-caret, .loom-caret-btn)) .loom-row-rest {
+	.loom-list:not(:has(.loom-row-caret)) .loom-row-rest {
 		padding-left: 0;
 	}
 
@@ -2160,20 +2167,6 @@ button.loom-col-add {
 .loom-tooltip {
 	position: fixed;
 	transform: translate(-50%, var(--size-2-2));
-}
-
-/* Compact bullet list inside a setting description. */
-.loom-setting-list {
-	margin: var(--size-2-1) 0;
-	padding-left: var(--size-4-4);
-}
-
-/* Flipped above the chip when the drawer sits too close to the window bottom. */
-.loom-tooltip.loom-tooltip-above {
-	transform: translate(-50%, calc(-100% - var(--size-2-2)));
-}
-
-.loom-tooltip {
 	max-width: 280px;
 	background: var(--background-primary);
 	border: 1px solid var(--background-modifier-border);
@@ -2184,6 +2177,17 @@ button.loom-col-add {
 	padding: var(--size-2-3) var(--size-4-2);
 	pointer-events: none;
 	z-index: var(--layer-tooltip);
+}
+
+/* Flipped above the chip when the drawer sits too close to the window bottom. */
+.loom-tooltip.loom-tooltip-above {
+	transform: translate(-50%, calc(-100% - var(--size-2-2)));
+}
+
+/* Compact bullet list inside a setting description. */
+.loom-setting-list {
+	margin: var(--size-2-1) 0;
+	padding-left: var(--size-4-4);
 }
 
 /* ---- graph ---- */
@@ -2439,11 +2443,8 @@ button.loom-drawer-toggle:hover {
 	opacity: 1;
 }
 
-/* GM projects: a Locked event's own node — same fade as its incident edges
-   (`.loom-edge-locked`). Deliberately plain opacity, not a `color-mix` tint
-   on the node's own fill — a tint was judged not to read well visually; the
-   edges' own low opacity already keeps them unobtrusive enough that seeing
-   them faintly through the node isn't a real problem. */
+/* GM projects: a Locked event's own node fades as much as its edges do
+   (`.loom-edge-locked`), which are faint enough to show through it. */
 .loom-node-locked {
 	opacity: 0.3;
 }
@@ -2540,6 +2541,9 @@ button.loom-drawer-toggle:hover {
 /* The scrollable content lives one level in, so the resize grip spans the
    panel's full visible height regardless of scroll position. */
 .loom-sidepanel-scroll {
+	display: flex;
+	flex-direction: column;
+	gap: var(--size-4-3);
 	height: 100%;
 	overflow-y: auto;
 	padding: var(--size-4-3);
@@ -2559,12 +2563,6 @@ button.loom-drawer-toggle:hover {
 .loom-sidepanel-handle:hover {
 	background: var(--interactive-accent-hover);
 	opacity: 0.4;
-}
-
-.loom-sidepanel-scroll {
-	display: flex;
-	flex-direction: column;
-	gap: var(--size-4-3);
 }
 
 .loom-sidepanel-header {
@@ -3104,7 +3102,7 @@ button.loom-conn-toggle {
 .loom-cond-box {
 	display: flex;
 	flex-direction: column;
-	gap: var(--size-2-2);
+	gap: var(--size-4-2);
 	padding: var(--size-4-2);
 	border: 1px solid var(--background-modifier-border);
 	border-radius: var(--radius-m);
@@ -3116,10 +3114,17 @@ button.loom-conn-toggle {
 	text-align: center;
 }
 
+/* What must be true, and under it with whom or what: side by side, a name has
+   no room in the narrow column. */
 .loom-cond-row {
 	display: flex;
+	flex-wrap: wrap;
 	align-items: center;
-	gap: var(--size-2-2);
+	gap: 0 var(--size-2-2);
+}
+
+.loom-cond-row > .loom-none {
+	flex-basis: 100%;
 }
 
 .loom-cond-row > .loom-combo {
@@ -3700,11 +3705,10 @@ button.loom-conn-toggle {
 	cursor: pointer;
 }
 
-/* Interactive mini graph: square (height follows width), tools float at its
+/* Interactive mini graph: its height follows its width, tools float at its
    top-right corner. */
 .loom-minigraph-wrap {
 	position: relative;
-	/* 3/4 of the old square height — width : height = 4 : 3. */
 	aspect-ratio: 4 / 3;
 }
 
@@ -4243,13 +4247,8 @@ button.loom-map-grip:hover {
 	color: var(--text-muted);
 }
 
-/* NOT a fixed `width` — a translated label (Russian "Непрозрачность" for
-   "Opacity" is nearly double the English length) overlapped the slider/value
-   next to it once localized. `min-width` keeps short labels (English) aligned
-   to the old measurement while `white-space: nowrap` + letting the flex item
-   grow is what actually prevents a longer label from ever being clipped or
-   overlapping its sibling — same root cause as the native-dropdown width fix
-   elsewhere in this codebase, just for plain text instead of a `<select>`. */
+/* `min-width` lines short labels up; with a fixed width a longer translation
+   would run into the slider beside it. */
 .loom-map-palette-row > span {
 	min-width: 52px;
 	white-space: nowrap;
@@ -4306,18 +4305,20 @@ button.loom-map-grip:hover {
 	overflow: hidden;
 }
 
-/* No hover/focus outline (Obsidian's ring, drawn on the inner swatch, got
-   clipped inside the menu rows); a slight dim says it's clickable instead. */
+/* Obsidian's own ring would be clipped by the menu's rows. Hovering dims the
+   color a little; the ring of the keyboard's focus is drawn on the color. */
 .loom-view .loom-map-color:hover,
 .loom-view .loom-map-color:focus,
-.loom-view .loom-map-color:focus-visible,
 .loom-view .loom-map-color::-webkit-color-swatch,
 .loom-view .loom-map-color::-webkit-color-swatch:hover,
-.loom-view .loom-map-color:focus::-webkit-color-swatch,
-.loom-view .loom-map-color:focus-visible::-webkit-color-swatch {
+.loom-view .loom-map-color:focus::-webkit-color-swatch {
 	border: none !important;
 	box-shadow: none !important;
 	outline: none !important;
+}
+
+.loom-view .loom-map-color:focus-visible::-webkit-color-swatch {
+	box-shadow: var(--loom-ring) !important;
 }
 
 .loom-view .loom-map-color:hover {
@@ -4355,7 +4356,7 @@ button.loom-map-grip:hover {
 	box-shadow: none;
 }
 
-.loom-view .loom-map-size-btn:hover {
+.loom-view .loom-map-size-btn:is(:hover, :focus-within) {
 	background: var(--background-modifier-hover);
 }
 
@@ -4377,7 +4378,8 @@ button.loom-map-grip:hover {
 	text-align-last: center;
 }
 
-/* Opening the dropdown must not draw a bold focus ring/outline on the field. */
+/* Opening the dropdown must not draw a bold focus ring/outline on the field: the
+   tint of the box around it shows the focus. */
 .loom-view .loom-map-size:focus,
 .loom-view .loom-map-size:focus-visible,
 .loom-view .loom-map-size:active {
@@ -4458,6 +4460,10 @@ button.loom-map-grip:hover {
 
 .loom-view .loom-map-doors-open:hover {
 	background: var(--background-modifier-hover);
+}
+
+.loom-view .loom-map-doors-open:focus-visible {
+	box-shadow: var(--loom-ring);
 }
 
 .loom-map-doors-open span {
@@ -6110,14 +6116,6 @@ button.loom-paper-btn.is-active {
 .loom-sp-annotation-span-unresolved,
 .loom-md-annotation-span-unresolved {
 	background-color: color-mix(in srgb, var(--color-yellow, #d8b13c) 18%, transparent);
-}
-
-/* The one a search or the panel points at. */
-.loom-fountain-annotation-span-highlight,
-.loom-sp-annotation-span-highlight,
-.loom-md-annotation-span-highlight {
-	background-image: linear-gradient(var(--interactive-accent), var(--interactive-accent));
-	background-color: color-mix(in srgb, var(--interactive-accent) 15%, transparent);
 }
 
 /* The ends of the comment the cursor is in, to drag: a line with a knob, like

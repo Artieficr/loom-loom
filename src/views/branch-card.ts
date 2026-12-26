@@ -103,7 +103,7 @@ function buildCard(view: EditorView, nextNumber: (comboKey: string) => string): 
 		const line = view.state.doc.lineAt(open.pos).number - 1;
 		const current = view.state.doc.toString();
 		const branchValue = `${choice.value.trim()}-${part.value.trim()}-${number.value.trim() || free()}`;
-		const text = insertBranch(current, { line }, { title: title.value, branchValue });
+		const text = insertBranch(current, { line, name: branchValue }, title.value);
 		if (text === null) return;
 		view.dispatch({ changes: changesTo(current, text), effects: setCard.of(null), filter: false });
 		goToBranchText(view, text.split('\n').findIndex((l, i) => i > line && l.startsWith('###')));

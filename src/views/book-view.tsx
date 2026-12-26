@@ -1,4 +1,4 @@
-import { normalizePath, TFile } from 'obsidian';
+import { TFile } from 'obsidian';
 import { ComponentProps, ReactElement, useEffect, useMemo, useRef, useState } from 'react';
 import {
 	BOOK_EXTENSION,
@@ -28,14 +28,18 @@ import {
 } from '../prose';
 import { ProjectDef, linkTargetOf } from '../indexer';
 import { setEntityName, setLoomKey } from '../fm';
-import { editVaultFile } from '../write-queue';
+import { editVaultFile, readVaultFile } from '../write-queue';
 import {
 	CreateEntityModal,
 	createEntity,
 	deleteEntityNote,
+	renameManagedFile,
+	syncActNote,
+	syncNotes,
 } from '../project';
-import { managedEntityFileName, projectPath } from '../naming';
+import { projectPath } from '../naming';
 import { LoomFileReactView, LoomNavigator } from './react-view';
+import { FindBox, useChapterFind } from './find';
 import { MarkdownField } from './markdown-field';
 import {
 	Icon,
@@ -43,8 +47,6 @@ import {
 	buildEntityLinkNames,
 	buildLinkTargetLabels,
 	openEntityLink,
-	SearchNav,
-	MatchStat,
 	scrollIntoContainer,
 	EmptyPage,
 	StartCue,
@@ -54,7 +56,7 @@ import {
 	EntityChip,
 } from './common';
 import { IdeaBoard } from './idea-board';
-import { useIndexVersion, usePersistedChoice, useVaultFileText } from './hooks';
+import { useIndexVersion, usePersistedChoice, useVaultFileText, useWhenBack } from './hooks';
 import { t, tn } from '../i18n';
 import { advanceTutorial, currentTutorialStep } from '../tutorial';
 import { AnnotationSpan, cleanAnnotationMarkers, findAnnotationSpans } from '../fountain';
@@ -96,20 +98,11 @@ export async function createBookFile(plugin: LoomLoomPlugin, project: ProjectDef
 	return plugin.app.vault.create(bookFilePath(project), '');
 }
 
-/** Preview's right-click "Open this chapter" (`ActChapterBlocks`'s
- *  `onOpenChapter`, via `MarkdownField`'s own contextmenu handler) —
- *  resolves the chapter id to its backing note and hands off the clicked
- *  position through the exact `localStorage` key the Chapter page's own
- *  mount-time restore reads (`pendingChapterScrollLineRef`, entity-view.tsx
- *  — a character offset, not a line, since Chapter's field has no
- *  line-based `scrollToLine`), mirroring `PagesPreviewBody`'s own "Open
- *  this scene" (script-view.tsx). `offset` is already in the same space
- *  Chapter's own page's field uses — both render
- *  `chapterBookText(bookText, chapterId)` verbatim, with no further offset
- *  translation the way Fountain's heading-stripped excerpts need. Shared
- *  by `Book`'s own Preview here and Act's Prose section (entity-view.tsx)
- *  — byte-identical logic, extracted once found duplicated rather than
- *  left as two copies. */
+/** Opens the page of the chapter with this id at `offset`, a character offset in its
+ *  text: the right-click "Open this chapter" of the Book's and an act's Pages. The
+ *  place is handed over in the `localStorage` key the Chapter page reads when it mounts
+ *  (`pendingChapterScrollLineRef`, entity-view.tsx). Both fields show `chapterBookText`
+ *  as is, so the offset needs no translating. */
 export function openThisChapter(
 	plugin: LoomLoomPlugin,
 	project: ProjectDef | null | undefined,
@@ -138,7 +131,7 @@ export async function editBook(
 	plugin: LoomLoomPlugin,
 	project: ProjectDef,
 	apply: (text: string) => string | null
-): Promise<boolean> {
+): Promise<boolean | null> {
 	return editVaultFile(plugin.app, bookFilePath(project), apply, 'book');
 }
 
@@ -151,11 +144,21 @@ export async function editBook(
  * removed from the Book leaves its note behind as an orphan rather than
  * silently destroying whatever was written on it.
  */
-export async function syncActsChapters(
+export function syncActsChapters(
 	plugin: LoomLoomPlugin,
 	project: ProjectDef,
 	parsed: ParsedBook,
 	text: string
+): Promise<void> {
+	return syncNotes(plugin, project, (made) => syncActsChaptersNow(plugin, project, parsed, text, made));
+}
+
+async function syncActsChaptersNow(
+	plugin: LoomLoomPlugin,
+	project: ProjectDef,
+	parsed: ParsedBook,
+	text: string,
+	made: Map<string, string>
 ): Promise<void> {
 	// The book file itself is the resolve() source path for every chapter's
 	// own `[[...]]` mentions below — any real file in the vault works as
@@ -180,43 +183,7 @@ export async function syncActsChapters(
 		const seq = i + 1;
 		const found = existingActs.get(act.loomId);
 		if (found) {
-			// A chapter matched below (`actById`) links via `linkTargetOf`, which
-			// reads the record's own `.path` — so a rename here has to be
-			// reflected into what gets stored for THIS pass, not just written to
-			// disk, or a chapter renamed in the SAME sync as its act would link
-			// to the act's now-stale (already-renamed-away) file name. `found`
-			// itself is the indexer's own cached record; mutating it directly
-			// isn't this codebase's pattern (the "create a new act" branch below
-			// already builds a fresh object instead), so `synced` is a shallow
-			// copy carrying whatever actually landed.
-			let synced = found;
-			if (found.seq !== seq || found.name !== act.title) {
-				const file = plugin.app.vault.getFileByPath(found.path);
-				if (file) {
-					const renamed = found.name !== act.title;
-					await plugin.app.fileManager.processFrontMatter(file, (fm: Record<string, unknown>) => {
-						setLoomKey(fm, FM.seq, seq);
-						if (renamed) setEntityName(fm, found.name, act.title);
-					});
-					if (renamed) {
-						const base = managedEntityFileName(project.name, 'act', act.title);
-						const dir = file.parent?.path ?? '';
-						let newPath = normalizePath(dir === '' ? `${base}.md` : `${dir}/${base}.md`);
-						for (let n = 2; plugin.app.vault.getAbstractFileByPath(newPath) !== null; n++) {
-							newPath = normalizePath(dir === '' ? `${base} ${n}.md` : `${dir}/${base} ${n}.md`);
-						}
-						if (newPath !== file.path) {
-							try {
-								await plugin.app.fileManager.renameFile(file, newPath);
-							} catch (e) {
-								console.error('Loom Loom: act rename failed', e);
-							}
-						}
-						synced = { ...found, path: file.path, name: act.title };
-					}
-				}
-			}
-			actById.set(act.loomId, synced);
+			actById.set(act.loomId, await syncActNote(plugin, project, found, act.title, seq));
 			continue;
 		}
 		if (plugin.holdsNoteRecreate(project.root, act.loomId)) continue;
@@ -226,6 +193,7 @@ export async function syncActsChapters(
 			date: '',
 			notes: '',
 		});
+		made.set(created.path, act.loomId);
 		await plugin.app.fileManager.processFrontMatter(created, (fm: Record<string, unknown>) => {
 			setLoomKey(fm, FM.actId, act.loomId);
 			setLoomKey(fm, FM.seq, seq);
@@ -297,21 +265,7 @@ export async function syncActsChapters(
 				);
 				if (renamed) setEntityName(fm, found.name, chapter.title);
 			});
-			if (renamed) {
-				const base = managedEntityFileName(project.name, 'chapter', chapter.title);
-				const dir = file.parent?.path ?? '';
-				let newPath = normalizePath(dir === '' ? `${base}.md` : `${dir}/${base}.md`);
-				for (let n = 2; plugin.app.vault.getAbstractFileByPath(newPath) !== null; n++) {
-					newPath = normalizePath(dir === '' ? `${base} ${n}.md` : `${dir}/${base} ${n}.md`);
-				}
-				if (newPath !== file.path) {
-					try {
-						await plugin.app.fileManager.renameFile(file, newPath);
-					} catch (e) {
-						console.error('Loom Loom: chapter rename failed', e);
-					}
-				}
-			}
+			if (renamed) await renameManagedFile(plugin, project, file, 'chapter', chapter.title);
 			continue;
 		}
 		if (plugin.holdsNoteRecreate(project.root, chapter.loomId)) continue;
@@ -321,6 +275,7 @@ export async function syncActsChapters(
 			date: '',
 			notes: '',
 		});
+		made.set(created.path, chapter.loomId);
 		await plugin.app.fileManager.processFrontMatter(created, (fm: Record<string, unknown>) => {
 			setLoomKey(fm, FM.chapterId, chapter.loomId);
 			setLoomKey(fm, FM.chapterAct, act ? `[[${linkTargetOf(act)}]]` : '');
@@ -350,49 +305,48 @@ export async function syncActsChapters(
 }
 
 /**
- * Like `editBook`, but also re-syncs Act/Chapter notes from the result.
- * Mirrors `editScriptAndSync` — a structural edit made from the Chapter/Act
- * pages (move, reorder, retitle) needs the sync to happen immediately, or
- * the note silently disagrees with the Book until it's next opened.
+ * Like `editBook`, but also brings the act and chapter notes in line with the result
+ * at once: after a move or a new title they would otherwise go on naming the old act
+ * until the Book is opened.
+ *
+ * While a chapter's text is being typed in (`typing`), headings in it wait for their
+ * ids: see `pageEndLine` (prose.ts). They get them when it's left.
  */
 export async function editBookAndSync(
 	plugin: LoomLoomPlugin,
 	project: ProjectDef,
-	apply: (text: string) => string | null
-): Promise<boolean> {
+	apply: (text: string) => string | null,
+	typing = false
+): Promise<boolean | null> {
 	const changed = await editBook(plugin, project, (raw) => {
 		const applied = apply(raw);
 		if (applied === null) return null;
-		// Strips any LONE surviving comment/alt-text marker (a partial delete
-		// took out only one half of a pair) — mirrors `runCommit`'s identical
-		// step in script-view.tsx (fountain.ts's own `cleanAnnotationMarkers` is
-		// format-agnostic, so it applies here unchanged), run before the write
-		// so this write and the sidecar prune below both see the same text.
-		return cleanAnnotationMarkers(ensureBookIds(applied).text).text;
+		// A comment or alternative that lost one of its two marks loses the other,
+		// before both the write and the clean-up of its data.
+		const marked = typing ? applied : ensureBookIds(applied, t('project.createEntity.untitledChapter')).text;
+		const { text } = cleanAnnotationMarkers(marked);
+		if (typing) known.set(bookFilePath(project), { text, elsewhere: bookChangedElsewhere(project) });
+		return text;
 	});
-	if (changed) {
-		const file = findBookFile(plugin, project);
-		if (file) {
-			const raw = await plugin.app.vault.read(file);
-			await syncActsChapters(plugin, project, parseBook(raw), raw);
-			pruneScriptNotes(plugin.app, project, raw);
-		}
-	}
+	if (changed) await syncBook(plugin, project);
 	return changed;
 }
 
+/** Brings the notes and the comments file in line with the book as it's saved. */
+async function syncBook(plugin: LoomLoomPlugin, project: ProjectDef): Promise<void> {
+	const file = findBookFile(plugin, project);
+	if (!file) return;
+	const raw = await plugin.app.vault.read(file);
+	await syncActsChapters(plugin, project, parseBook(raw), raw);
+	pruneScriptNotes(plugin.app, project, raw);
+}
+
 /**
- * Trashes an Act or Chapter note AND removes its backing block from the
- * Book — mirrors `deleteScriptEntity` (script-view.tsx) exactly, one level
- * over for Prose: an Act/Chapter note IS its stretch of the `.loomprose`
- * file, so a note deleted without also removing that stretch left the raw
- * text behind (still shown in Editor mode, still absent from Preview/
- * Ctrl+click-to-open — those key off the now-gone indexed record, not the
- * text) instead of resurrecting cleanly as an orphan. Deleting an Act
- * cascades onto every Chapter note that pointed at it (`chapterAct`): the
- * act's own book block held their headings too, so once it's gone those
- * notes have nothing left to reflect and are trashed rather than left as
- * permanent orphans.
+ * Trashes an Act or Chapter note and removes its part of the book, like
+ * `deleteScriptEntity` (script-view.tsx) does for a script: the note stands for that
+ * stretch of the file, so one can't stay without the other: nothing goes when the book
+ * can't be written. Deleting an Act also trashes the notes of the chapters it held, since
+ * their text is gone with it.
  */
 export async function deleteBookEntity(
 	plugin: LoomLoomPlugin,
@@ -401,11 +355,11 @@ export async function deleteBookEntity(
 ): Promise<void> {
 	if (record.type === 'chapter' && record.chapterId !== '') {
 		const chapterId = record.chapterId;
-		await editBook(plugin, project, (raw) => removeBookChapter(raw, chapterId));
+		if ((await editBook(plugin, project, (raw) => removeBookChapter(raw, chapterId))) === null) return;
 	} else if (record.type === 'act' && record.actId !== '') {
 		const actId = record.actId;
 		const chapters = plugin.indexer.membersOfAct(record, 'chapter');
-		await editBook(plugin, project, (raw) => removeBookAct(raw, actId));
+		if ((await editBook(plugin, project, (raw) => removeBookAct(raw, actId))) === null) return;
 		for (const ch of chapters) await deleteEntityNote(plugin, ch);
 	}
 	await deleteEntityNote(plugin, record);
@@ -430,13 +384,21 @@ export function orphanedBookEntities(
 	};
 }
 
-/** Live-reads the project's Book file, re-reading on any vault touch to its
- *  path — the Prose equivalent of `script-buffer.ts`'s `useScriptBuffer`,
- *  without a shared in-memory buffer of its own.
- *  Shared by the Chapter/Act pages' own Editor sections and `BookView`
- *  itself. */
+/** Each book as it was last read, or left by typing in a chapter. A read that finds
+ *  something else found a change made elsewhere; `elsewhere` counts those. */
+const known = new Map<string, { text: string; elsewhere: number }>();
+
+/** `changedElsewhere` (script-buffer.ts) for a book. */
+export const bookChangedElsewhere = (project: ProjectDef): number => known.get(bookFilePath(project))?.elsewhere ?? 0;
+
+/** The text of the project's book, re-read whenever the file changes. Shared by the
+ *  Book and the Chapter and Act pages. */
 export function useBookText(plugin: LoomLoomPlugin, project: ProjectDef | null): string | null {
-	return useVaultFileText(plugin.app, project ? bookFilePath(project) : null);
+	const path = project ? bookFilePath(project) : null;
+	return useVaultFileText(plugin.app, path, (text) => {
+		const last = path === null ? undefined : known.get(path);
+		if (path !== null && last?.text !== text) known.set(path, { text, elsewhere: (last?.elsewhere ?? 0) + 1 });
+	});
 }
 
 /** Replaces an alt-text span's wrapped content, wherever in the Book it
@@ -464,13 +426,7 @@ async function replaceAltContentInBook(plugin: LoomLoomPlugin, project: ProjectD
  *  through — same reasoning `replaceAltContentInBook` above already
  *  documents — so this works the same way that one does: find the span
  *  across the WHOLE Book text via `editBookAndSync`, regardless of which
- *  chapter holds it. Safe to call from a caller whose relevant field has
- *  ALREADY lost focus by the time this runs (every call site here is
- *  triggered from `CommentPopover`/`AltTextModal`/a menu action — none of
- *  which can be clicked without first moving focus OFF the CM6 field, so its
- *  own "sync external value only while unfocused" effect picks the change up
- *  normally); calling it while the field is still actively focused and
- *  mid-edit is not something any current call site does. */
+ *  chapter holds it. */
 async function stripAnnotationMarkerInBook(plugin: LoomLoomPlugin, project: ProjectDef, id: string): Promise<void> {
 	await editBookAndSync(plugin, project, (raw) => {
 		const span = findAnnotationSpans(raw).find((s) => s.id === id);
@@ -484,15 +440,8 @@ async function stripAnnotationMarkerInBook(plugin: LoomLoomPlugin, project: Proj
 async function liveBookAltSpanText(plugin: LoomLoomPlugin, project: ProjectDef, id: string): Promise<string | null> {
 	const file = findBookFile(plugin, project);
 	if (!file) return null;
-	// `handleOpenAltMenu` awaits this before opening `AltTextModal`, so a
-	// transient read failure (the file vanishing mid-sync) returns `null`
-	// and the modal shows the sidecar's last-known text instead.
 	try {
-		// `vault.read`, not `cachedRead` — cheap insurance against the same
-		// staleness class as `useBookText`'s own fix, even though this
-		// particular read already had a documented "essentially never
-		// happens in practice" tolerance for it.
-		const raw = await plugin.app.vault.read(file);
+		const raw = await readVaultFile(plugin.app, file);
 		const span = findAnnotationSpans(raw).find((s) => s.kind === 'alt' && s.id === id);
 		return span ? raw.slice(span.contentFrom, span.contentTo) : null;
 	} catch (e) {
@@ -532,7 +481,7 @@ export function useBookAnnotations(plugin: LoomLoomPlugin, project: ProjectDef |
 		const ownerDoc = activeDocument;
 		const track = () => {
 			const icon = ownerDoc.querySelector(`[data-loom-annotation-id="${id}"]`);
-			if (!(icon instanceof HTMLElement)) {
+			if (!icon?.instanceOf(HTMLElement)) {
 				setOpenComment(null);
 				return;
 			}
@@ -551,9 +500,6 @@ export function useBookAnnotations(plugin: LoomLoomPlugin, project: ProjectDef |
 		...handlers,
 		comments: handlers.scriptNotes.comments,
 		altText: handlers.scriptNotes.altText,
-		/** `MarkdownField`'s `insertMarkerPair` opens the popover itself, and the
-		 *  first `CommentEntry` is created by the first reply — nothing to do. */
-		handleCreateComment: (_id: string) => {},
 		/** `ActChapterBlocks`' read-only fields never swap the document
 		 *  themselves, so the outgoing text they report is dropped and the
 		 *  hook writes the swap (`handleCycleAlt` with no `outgoing`). */
@@ -562,17 +508,9 @@ export function useBookAnnotations(plugin: LoomLoomPlugin, project: ProjectDef |
 }
 
 /**
- * Renders every chapter under one act as a stacked sequence of read-only
- * blocks — heading + a `chapterBookText`-scoped `MarkdownField` in `readOnly`
- * mode, instead of a separate paginated view (no pagination for prose — see
- * this feature's plan). Preview-only: the Editor side (whole-Book and Act
- * pages alike) is a single unified `MarkdownField` over the raw text instead
- * (see `Book`'s own doc comment) — chopping it into one field per chapter is
- * exactly the "reads like separate boxes, not one document" look that
- * approach was replaced for. Shared by the Act entity page's own Preview
- * section (`entity-view.tsx`) and `BookView` below (which calls this once
- * per act in the whole book) — the two differ only in how MANY acts' worth
- * of chapters they show.
+ * The Pages of one act: its chapters one after another, each a heading and a read-only
+ * `MarkdownField` over its text (prose isn't split into pages by length, only at page
+ * breaks). The Act page shows one act, the Book calls this for each.
  */
 export function ActChapterBlocks({
 	plugin,
@@ -582,7 +520,7 @@ export function ActChapterBlocks({
 	linkLabels,
 	onOpenLink,
 	annotations,
-	highlightedAnnotationId,
+	field,
 	onOpenChapter,
 }: {
 	plugin: LoomLoomPlugin;
@@ -598,11 +536,10 @@ export function ActChapterBlocks({
 	 *  committed the swap to disk — never true for these read-only
 	 *  fields). */
 	annotations?: ReturnType<typeof useBookAnnotations>;
-	highlightedAnnotationId?: string | null;
-	/** Right-click "Open this chapter" on a position within a chapter's own
-	 *  block — passed straight through to that chapter's `MarkdownField`
-	 *  (`onOpenChapter`'s own doc comment there). Optional: the Chapter
-	 *  page's own standalone Preview has nothing further to open FROM. */
+	/** Where each chapter's field reports itself, for the search. */
+	field: ReturnType<typeof useChapterFind>['field'];
+	/** Right-click "Open this chapter" somewhere in a chapter. Not passed on the
+	 *  Chapter page itself, which has nowhere further to go. */
 	onOpenChapter?: (chapterId: string, offset: number) => void;
 }): ReactElement {
 	return (
@@ -625,6 +562,7 @@ export function ActChapterBlocks({
 							{ch.name}
 						</h3>
 						<MarkdownField
+							ref={field(ch.chapterId)}
 							app={plugin.app}
 							value={excerpt}
 							names={names}
@@ -638,7 +576,6 @@ export function ActChapterBlocks({
 							onOpenComment={annotations?.handleOpenComment}
 							onCycleAlt={annotations?.handleCycleAltReadOnly}
 							onOpenAltMenu={annotations?.handleOpenAltMenu}
-							highlightedAnnotationId={highlightedAnnotationId}
 							annotationGutter
 							onOpenChapter={onOpenChapter ? (offset) => onOpenChapter(ch.chapterId, offset) : undefined}
 						/>
@@ -716,18 +653,9 @@ export function BookPanel({
 }
 
 /**
- * The whole-book view: Preview shows every Act in order with its own
- * Chapters (`ActChapterBlocks`, read-only) and Outline is a drag-reorder
- * tree — the only two panes; editing happens on the Chapter entity page's
- * own field (the one remaining live editor for Prose), never here.
- * `bookCommitQueueRef`/`queueBookEdit` still serializes Outline's own
- * reorders so two structural edits in flight at once can't land out of
- * order.
- *
- * Cross-act chapter dragging is deliberately NOT supported (Outline mode) —
- * same "v1 ships same-act reorder only" scope call as the Act page's own
- * Outline. Acts reorder at the top level; a chapter reorders within its own
- * act.
+ * The Book page: Pages (every act with its chapters, read-only), Outline (acts,
+ * chapters and page breaks, moved by dragging, chapters also into another act) and
+ * Ideas. Writing happens on a chapter's own page.
  */
 function Book({ view }: { view: BookView }): ReactElement {
 	const plugin = view.plugin;
@@ -742,29 +670,33 @@ function Book({ view }: { view: BookView }): ReactElement {
 	const bookText = pendingText ?? fileText;
 	const parsed = useMemo(() => (bookText !== null ? parseBook(bookText) : null), [bookText]);
 	const annotations = useBookAnnotations(plugin, project ?? null);
+	// One sync per open: a book changed outside Loom gets its ids and its notes.
+	// It waits for the index, or every chapter would look new and get a second
+	// note.
+	useEffect(() => {
+		if (!project) return;
+		void plugin.indexer
+			.rebuildNow()
+			.then(async () => (await editBookAndSync(plugin, project, (raw) => raw)) || syncBook(plugin, project));
+	}, [file?.path, project?.root]);
+	// A book worked on in another app while it's open here.
+	const waiting = parsed ? [...parsed.acts, ...parsed.chapters, ...parsed.pageBreaks].some((h) => h.loomId === null) : false;
+	useWhenBack(waiting && project !== undefined, view.contentEl, () => {
+		if (project) void editBookAndSync(plugin, project, (raw) => raw);
+	});
 
-	/** The whole-book unified editor's own commit plumbing — mirrors Script's
-	 *  `text`/`onBlur`/`commitQueue` (script-view.tsx): typing only updates the
-	 *  live CM6 buffer (via `MarkdownField`'s own "sync external value only
-	 *  while unfocused" effect) and this ref, never the vault; the actual
-	 *  write happens on blur (including the blur teardown fires on every
-	 *  Editor→Preview/Outline switch), queued so an overlapping structural
-	 *  edit (Outline reorder, "+ New act") lands in request order instead of
-	 *  racing a still-in-flight commit. */
+	/** Edits of the book, one after another: two moves in flight at once would each
+	 *  start from the same text and the later write would undo the earlier one. */
 	const bookCommitQueueRef = useRef<Promise<unknown>>(Promise.resolve());
-	/** Serializes Outline's reorders. A failed run's rejection is swallowed
-	 *  ON THE QUEUE ITSELF (same as script-view.tsx's `commit`): a rejected
-	 *  promise never runs a later `.then()`, so one throw would wedge every
-	 *  edit queued after it. */
 	const queueBookEdit = (apply: (text: string) => string | null) => {
 		if (!project) return;
 		const preview = bookText !== null ? apply(bookText) : null;
 		if (preview !== null) setPendingText(preview);
 		const run = bookCommitQueueRef.current.then(() => editBookAndSync(plugin, project, apply));
-		bookCommitQueueRef.current = run.catch((e) => {
-			console.error('Loom Loom: could not commit a book edit', e);
-			setPendingText(null);
-		});
+		bookCommitQueueRef.current = run
+			.catch((e) => console.error('Loom Loom: could not commit a book edit', e))
+			// Nothing was written, so no new text comes in to take its place.
+			.then((saved) => saved !== true && setPendingText(null));
 	};
 
 	const [mode, setMode] = usePersistedChoice(
@@ -773,20 +705,12 @@ function Book({ view }: { view: BookView }): ReactElement {
 		'pages'
 	);
 	const [query, setQuery] = useState('');
-	/** Comment/alt-text search, separate from the plain-text search above
-	 *  (`window.find()`, unchanged): that mechanism searches the RENDERED
-	 *  page, which never includes comment bodies or alt-text options (they
-	 *  live in the sidecar, not the document) — mirrors `ScriptSearchMatch`,
-	 *  minus the `text`-kind case, which has no single shared offset space
-	 *  to sort against here the way one Fountain buffer does (each chapter
-	 *  is its own document). */
-	const [matchIndex, setMatchIndex] = useState(0);
-	const [highlightedAnnotationId, setHighlightedAnnotationId] = useState<string | null>(null);
+	const find = useChapterFind(view.contentEl, annotations.handleOpenComment);
 	const contentRef = useRef<HTMLDivElement | null>(null);
 	/** The panel over the pages' left edge. */
 	const [sidePanel, setSidePanel] = useState<WriterPanelKind | null>(null);
 
-	/** Preview mode's own scroller — mirrors Script's `.loom-screenplay`. */
+	/** The box the Pages scroll in. */
 	const previewWrapperRef = useRef<HTMLDivElement | null>(null);
 
 	/** Scrolls the tabs row into view on every click — mirrors Script's own
@@ -877,7 +801,7 @@ function Book({ view }: { view: BookView }): ReactElement {
 			loomId === null ? [] : { line, id: loomId, pages: pageLabel(line + 1) }
 		),
 	].sort((a, b) => a.line - b.line);
-	/** The Preview's sheets: a new one after every page break. */
+	/** The sheets of the Pages: a new one after every page break. */
 	const previewPageGroups = rows
 		.reduce<EntityRecord[][]>(
 			(sheets, row) => {
@@ -891,71 +815,19 @@ function Book({ view }: { view: BookView }): ReactElement {
 	const moveChapter = (id: string, act: string, before: string | null) =>
 		queueBookEdit((raw) => moveBookChapterToAct(raw, id, act, before));
 
-	type BookAnnotationMatch = { kind: 'comment' | 'altOption'; id: string };
-	const bookMatches: BookAnnotationMatch[] = [];
-	if (query.trim() !== '' && bookText !== null) {
-		const needle = query.trim().toLowerCase();
-		for (const act of acts) {
-			for (const ch of chaptersOf(act)) {
-				if (ch.chapterId === '') continue;
-				const excerpt = chapterBookText(bookText, ch.chapterId);
-				if (excerpt === null) continue;
-				for (const span of findAnnotationSpans(excerpt)) {
-					if (span.kind === 'comment') {
-						const entries = annotations.comments[span.id] ?? [];
-						if (entries.some((e) => e.text.toLowerCase().includes(needle))) {
-							bookMatches.push({ kind: 'comment', id: span.id });
-						}
-					} else {
-						const entry = annotations.altText[span.id];
-						if (entry?.options.some((opt) => opt.toLowerCase().includes(needle))) {
-							bookMatches.push({ kind: 'altOption', id: span.id });
-						}
-					}
-				}
-			}
-		}
-	}
-	const gotoMatch = (index: number) => {
-		if (bookMatches.length === 0) return;
-		const next = ((index % bookMatches.length) + bookMatches.length) % bookMatches.length;
-		setMatchIndex(next);
-		const m = bookMatches[next];
-		setHighlightedAnnotationId(m.kind === 'altOption' ? m.id : null);
-		window.requestAnimationFrame(() => {
-			const el = contentRef.current?.querySelector(`[data-loom-annotation-content="${m.id}"]`);
-			if (!(el instanceof HTMLElement)) return;
-			el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-			if (m.kind === 'comment') annotations.handleOpenComment(m.id, el.getBoundingClientRect());
-		});
-	};
+	const readOrder = acts.flatMap((act) => chaptersOf(act).map((ch) => ch.chapterId));
+	const hits = find.hits(bookText, readOrder, annotations.scriptNotes, query, linkLabels);
 
-	// Comments/Alternatives browse-all panels' own row data — shared with
-	// Script's identical panels (script-notes.ts's `unresolvedCommentRows`/
-	// `undecidedAltRows`, rendered via `CommentsBrowserPanel`/
-	// `AlternativesBrowserPanel`, annotation-popover.tsx). Computed over the
-	// WHOLE book text — `findAnnotationSpans` doesn't need to be scoped to a
-	// chapter for this, ids are globally unique and the DOM lookup below
-	// resolves by id regardless of which chapter's own excerpt originally
-	// discovered it.
+	// Rows of the Comments and Alternatives panels (script-notes.ts), looked for in
+	// the whole book: ids are unique, so the page finds each by its id whichever
+	// chapter holds it.
 	const unresolvedCommentRowsList = bookText !== null ? unresolvedCommentRows(bookText, annotations.comments) : [];
 	const undecidedAltRowsList = bookText !== null ? undecidedAltRows(bookText, annotations.altText) : [];
 
-	/** Both browse-all panels' own "jump to this text" action — mirrors
-	 *  `gotoMatch` above exactly (same DOM lookup, same comment-popover
-	 *  open), just entered from a panel row instead of a search step. */
 	const jumpToAnnotation = (span: AnnotationSpan) => {
 		setSidePanel(null);
-		switchMode('pages');
-		setHighlightedAnnotationId(span.kind === 'alt' ? span.id : null);
-		window.requestAnimationFrame(() => {
-			const el = contentRef.current?.querySelector(`[data-loom-annotation-content="${span.id}"]`);
-			if (!(el instanceof HTMLElement)) return;
-			el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-			if (span.kind === 'comment') annotations.handleOpenComment(span.id, el.getBoundingClientRect());
-		});
+		find.jump(bookText, readOrder, span.id);
 	};
-
 
 	return (
 		<ViewShell
@@ -978,29 +850,13 @@ function Book({ view }: { view: BookView }): ReactElement {
 					{mode === 'pages' && !bookEmpty ? (
 						<>
 							<WriterPanelToggles open={sidePanel} onToggle={setSidePanel} nav />
-							<SearchNav
+							<FindBox
 								placeholder={t('view.script.searchBookPlaceholder')}
 								query={query}
-								onQuery={(q) => {
-									setQuery(q);
-									setMatchIndex(0);
-								}}
-								onEnter={(e) => {
-									// Plain page text (`window.find()`, unaffected by the
-									// comment/alt-text match list below — this searches the
-									// rendered page directly, which comment bodies/alt-text
-									// options never appear in). Shift+Enter searches backward.
-									(window as unknown as { find?: (s: string, _cs?: boolean, backwards?: boolean) => boolean }).find?.(
-										query,
-										false,
-										e.shiftKey
-									);
-								}}
-								matchCount={bookMatches.length}
-								onPrev={() => gotoMatch(matchIndex - 1)}
-								onNext={() => gotoMatch(matchIndex + 1)}
+								onQuery={setQuery}
+								count={() => hits.length}
+								onGo={(i, open) => find.show(i === null ? null : hits[i], open)}
 							/>
-							<MatchStat query={query} count={bookMatches.length} index={matchIndex} />
 						</>
 					) : null}
 					<div className="loom-shell-spacer" />
@@ -1080,7 +936,7 @@ function Book({ view }: { view: BookView }): ReactElement {
 												linkLabels={linkLabels}
 												onOpenLink={openLinkTarget}
 												annotations={annotations}
-												highlightedAnnotationId={highlightedAnnotationId}
+												field={find.field}
 												onOpenChapter={openThisChapterFromBook}
 											/>
 										</div>

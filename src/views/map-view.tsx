@@ -41,6 +41,7 @@ import {
 } from '../types';
 import { linkTargetOf, ProjectDef } from '../indexer';
 import { ConfirmModal, TextInputModal, createAction, ensureFolder } from '../project';
+import { roleOf } from '../project-kind';
 import { IconPickerModal } from './icon-picker';
 import type LoomLoomPlugin from '../main';
 import { LoomReactView } from './react-view';
@@ -60,7 +61,7 @@ import {
 } from './common';
 import { TutorialStep, advanceTutorial, currentTutorialStep } from '../tutorial';
 import { recordLabel } from '../display';
-import { resolveProject, useIndexVersion } from './hooks';
+import { PerProject, resolveProject, useIndexVersion, usePageKeys } from './hooks';
 import {
 	Displacement,
 	HOLD_MS,
@@ -388,13 +389,15 @@ function parseZones(raw: unknown): MapZone[] {
 		const kind: 'zone' | 'road' = z && z.kind === 'road' ? 'road' : 'zone';
 		// Roads need only 2 points (an open line); zones need a closed polygon.
 		const minPts = kind === 'road' ? 2 : 3;
-		if (!z || !Array.isArray(z.points) || z.points.length < minPts) continue;
+		if (!z || !Array.isArray(z.points)) continue;
+		const points = z.points
+			.filter((p) => p && Number.isFinite(p.x) && Number.isFinite(p.y))
+			.map((p) => ({ x: p.x, y: p.y }));
+		if (points.length < minPts) continue;
 		zones.push({
 			id: typeof z.id === 'string' ? z.id : newId(),
 			kind,
-			points: z.points
-				.filter((p) => p && Number.isFinite(p.x) && Number.isFinite(p.y))
-				.map((p) => ({ x: p.x, y: p.y })),
+			points,
 			startLoc: typeof z.startLoc === 'string' ? z.startLoc : null,
 			endLoc: typeof z.endLoc === 'string' ? z.endLoc : null,
 			width: typeof z.width === 'number' && Number.isFinite(z.width) && z.width > 0 ? z.width : DEFAULT_ROAD_WIDTH,
@@ -438,6 +441,10 @@ function parseZones(raw: unknown): MapZone[] {
 					: null,
 		});
 	}
+	// A sub-zone answers clicks through its parent: without one on the map it
+	// becomes a zone of its own.
+	const ids = new Set(zones.map((z) => z.id));
+	for (const z of zones) if (z.parentZone && !ids.has(z.parentZone)) z.parentZone = null;
 	return zones;
 }
 
@@ -593,6 +600,27 @@ export async function relinkInMapsFile(app: App, project: ProjectRef, from: stri
 	});
 }
 
+/** Whether any map of the project shows a location `isIt` accepts (by link target). */
+export async function onAnyMap(app: App, project: ProjectRef, isIt: (location: string) => boolean): Promise<boolean> {
+	const f = findMapsFile(app, project);
+	const file = f && (await app.vault.read(f).then(parseMapsFile).catch(() => null));
+	return !!file && file.maps.some((m) => m.zones.some((z) => !!z.location && isIt(z.location)));
+}
+
+/** Takes a location's zones off every map of the project. */
+export async function removeFromMaps(app: App, project: ProjectRef, isIt: (location: string) => boolean): Promise<void> {
+	const f = findMapsFile(app, project);
+	if (!f) return;
+	await app.vault.process(f, (text) => {
+		const file = parseMapsFile(text);
+		if (!file) return text;
+		const maps = file.maps.map((m) => ({ ...m, zones: m.zones.filter((z) => !z.location || !isIt(z.location)) }));
+		return maps.some((m, i) => m.zones.length !== file.maps[i].zones.length)
+			? JSON.stringify({ ...file, maps }, null, '\t')
+			: text;
+	});
+}
+
 /** How many map pages a Maps file's text holds — the count on the home
  *  wheel's Maps entry. 0 for no file (null) or an unreadable one. */
 export function mapPageCount(text: string | null): number {
@@ -614,11 +642,10 @@ function defaultPages(): MapPage[] {
  * for the session.
  *
  * A 28px `<img src={resourcePath}>` still makes the browser decode the WHOLE
- * image: a 4620×7840 map photo is 36 MP, i.e. ~145 MB of bitmap each, so a folder
- * of 32 of them asked for ~4.6 GB of decoding at once and the panel crawled.
- * Instead each file is read once and decoded straight to `THUMB_PX` wide via
- * `createImageBitmap`'s resize (so the full-size bitmap is never retained), then
- * kept as a tiny data URL.
+ * image: a 4620×7840 map photo is 36 MP, i.e. ~145 MB of bitmap each, ~4.6 GB for
+ * a folder of 32 of them. So each file is read once and decoded straight to
+ * `THUMB_PX` wide via `createImageBitmap`'s resize (the full-size bitmap is never
+ * retained), then kept as a tiny data URL.
  */
 const THUMB_PX = 192;
 const thumbCache = new Map<string, string>();
@@ -1216,8 +1243,17 @@ function scaleAbout(c: Pt, f: number): (p: Pt) => Pt {
 	return (p) => ({ x: c.x + (p.x - c.x) * f, y: c.y + (p.y - c.y) * f });
 }
 
-/** Moves the zone's every point (outline, node, pins) through `shiftPt` — a
- *  translate, rotate or scale. If it's a location polygon, the matching endpoint
+/** A zone and every sub-zone drawn in it, at any depth, each after its parent. */
+function zoneFamily(list: MapZone[], id: string): Set<MapZone> {
+	const family = new Set(list.filter((z) => z.id === id));
+	// Walking a set also visits what's added on the way.
+	for (const at of family) for (const z of list) if (z.parentZone === at.id) family.add(z);
+	return family;
+}
+
+/** Moves the zone's every point (outline, node, pins), and those of every
+ *  sub-zone in it, through `shiftPt` — a translate, rotate or scale. If it's a
+ *  location polygon, the matching endpoint
  *  of every road attached to that location goes through it too, so roads stay
  *  connected (a road stores its own endpoints, which otherwise stay frozen and
  *  detach). Roads are matched by location link target. */
@@ -1228,8 +1264,9 @@ function transformZoneWithRoads(list: MapZone[], movedId: string, shiftPt: (p: P
 	const movedLoc = moved.kind !== 'road' ? moved.location : null;
 	const zoneIdForLoc = (lp: string | null | undefined): string | null =>
 		lp ? list.find((z) => z.kind === 'zone' && z.location === lp)?.id ?? null : null;
+	const family = zoneFamily(list, movedId);
 	return list.map((z) => {
-		if (z.parentZone === movedId)
+		if (z.id !== movedId && family.has(z))
 			return {
 				...z,
 				points: z.points.map(shiftPt),
@@ -1666,7 +1703,11 @@ export class MapView extends LoomReactView {
 	}
 
 	protected renderReact(): ReactElement {
-		return <MapCanvas key={this.projectRoot ?? ''} view={this} projectRoot={this.projectRoot} />;
+		return (
+			<PerProject indexer={this.plugin.indexer} root={this.projectRoot}>
+				<MapCanvas view={this} projectRoot={this.projectRoot} />
+			</PerProject>
+		);
 	}
 }
 
@@ -2007,6 +2048,9 @@ function MapCanvas({ view, projectRoot }: { view: MapView; projectRoot: string |
 	/** The Maps file's text as this view last read or wrote it — a modify event
 	 *  carrying anything else came from outside. */
 	const lastText = useRef<string | null>(null);
+	/** The Maps file is there but can't be read (half synced, edited by hand):
+	 *  the page says so, and the file stays as it is. */
+	const [unreadable, setUnreadable] = useState(false);
 
 	/** Writes the whole Maps file: `pages` with the active page's zones replaced
 	 *  by `activeZones` (the live working copy). */
@@ -2015,7 +2059,8 @@ function MapCanvas({ view, projectRoot }: { view: MapView; projectRoot: string |
 			// Looked up at each save: one can still be waiting when the project
 			// gets a new name, and the file with it, or is deleted.
 			const now = root === undefined ? undefined : plugin.indexer.getProjectByRoot(root);
-			if (!now) return;
+			// No pages: nothing was loaded, so there's nothing to save either.
+			if (!now || pagesRef.current.length === 0) return;
 			const path = mapsFilePath(now);
 			const data: MapsFile = {
 				version: 2,
@@ -2037,7 +2082,19 @@ function MapCanvas({ view, projectRoot }: { view: MapView; projectRoot: string |
 		},
 		[root, plugin]
 	);
-	const saveLater = useMemo(() => debounce((next: MapZone[]) => void writeMaps(next), 500, true), [writeMaps]);
+	const saveLater = useMemo(
+		() =>
+			debounce(
+				(next: MapZone[]) =>
+					void writeMaps(next).catch((e) => {
+						console.error('Loom Loom: could not save the maps', e);
+						new Notice(t('view.entity.common.saveFailed'));
+					}),
+				500,
+				true
+			),
+		[writeMaps]
+	);
 	/** Shows a read Maps file: stays on page `keep` when it still exists (and on
 	 *  its camera), else the file's own active page, framed afresh. */
 	const showMaps = useCallback(
@@ -2052,6 +2109,7 @@ function MapCanvas({ view, projectRoot }: { view: MapView; projectRoot: string |
 			zonesRef.current = page?.zones ?? [];
 			setZones(zonesRef.current);
 			if (!kept) restoreCamera(active, page);
+			setUnreadable(false);
 		},
 		[restoreCamera]
 	);
@@ -2063,18 +2121,19 @@ function MapCanvas({ view, projectRoot }: { view: MapView; projectRoot: string |
 		if (!mapsPath) return;
 		let cancelled = false;
 		void (async () => {
-			let file: MapsFile | null = null;
 			const existing = plugin.app.vault.getFileByPath(mapsPath);
-			if (existing) {
-				try {
-					const text = await plugin.app.vault.cachedRead(existing);
-					lastText.current = text;
-					file = parseMapsFile(text);
-				} catch {
-					file = null;
-				}
+			// No file yet, or an empty one: a fresh map.
+			const text = existing ? await plugin.app.vault.cachedRead(existing).catch(() => null) : '';
+			if (cancelled) return;
+			lastText.current = text;
+			const file = text === null ? null : parseMapsFile(text);
+			if (file || text?.trim() === '') {
+				showMaps(file ?? { version: 2, activeId: null, maps: defaultPages() }, activeIdRef.current);
+				return;
 			}
-			if (!cancelled) showMaps(file ?? { version: 2, activeId: null, maps: defaultPages() }, activeIdRef.current);
+			pagesRef.current = [];
+			setPages([]);
+			setUnreadable(true);
 		})();
 		return () => {
 			cancelled = true;
@@ -2422,6 +2481,12 @@ function MapCanvas({ view, projectRoot }: { view: MapView; projectRoot: string |
 	const deleteMap = useCallback(
 		(id: string) => {
 			const deleted = pagesRef.current.find((p) => p.id === id);
+			// The doors to it on the other maps would lead nowhere.
+			editAllZones((zs) =>
+				zs.some((z) => z.doors.some((d) => d.page === id))
+					? zs.map((z) => ({ ...z, doors: z.doors.filter((d) => d.page !== id) }))
+					: zs
+			);
 			// Re-parent the deleted map's children to its parent (don't orphan them).
 			const next = pagesRef.current
 				.filter((p) => p.id !== id)
@@ -2433,7 +2498,7 @@ function MapCanvas({ view, projectRoot }: { view: MapView; projectRoot: string |
 				commitPages(pages2);
 			}
 		},
-		[activatePage, commitPages]
+		[activatePage, commitPages, editAllZones]
 	);
 	/** Nests `dragId` under `targetId` (null = top level), guarding cycles. */
 	const nestMap = useCallback(
@@ -2667,7 +2732,7 @@ function MapCanvas({ view, projectRoot }: { view: MapView; projectRoot: string |
 										.filter((z) => z.points.some((p) => Math.hypot(p.x - here.x, p.y - here.y) < 1e-9))
 										.map((z) => z.id)
 								);
-								for (const z of zoneFamily(zz)) d.skip.add(z.id);
+								for (const z of zoneFamily(zonesRef.current, zz.id)) d.skip.add(z.id);
 								for (const id of sharedZones(zonesRef.current, d.id)) d.skip.add(id);
 							}
 							at = snapPoint(at, d.skip) ?? at;
@@ -3543,84 +3608,61 @@ function MapCanvas({ view, projectRoot }: { view: MapView; projectRoot: string |
 		];
 	};
 
-	useEffect(() => {
-		const onKey = (e: KeyboardEvent) => {
-			// Ignore keys while typing in a field (search box, inputs, etc.).
-			const focusEl = e.target as HTMLElement | null;
-			if (focusEl && (focusEl.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(focusEl.tagName))) return;
-			// Undo / redo (map-local).
-			// By physical key (`code`), so undo works whatever the keyboard layout —
-			// with a Russian layout, Ctrl+Z reports `key` 'я'.
-			if ((e.ctrlKey || e.metaKey) && e.code === 'KeyZ') {
-				e.preventDefault();
-				if (e.shiftKey) redo();
-				else undo();
+	usePageKeys(view, (e) => {
+		// Undo / redo (map-local).
+		// By physical key (`code`), so undo works whatever the keyboard layout —
+		// with a Russian layout, Ctrl+Z reports `key` 'я'.
+		if ((e.ctrlKey || e.metaKey) && e.code === 'KeyZ') {
+			e.preventDefault();
+			if (e.shiftKey) redo();
+			else undo();
+			return;
+		}
+		if ((e.ctrlKey || e.metaKey) && e.code === 'KeyY') {
+			e.preventDefault();
+			redo();
+			return;
+		}
+		if ((e.key === 'Delete' || e.key === 'Backspace') && draft.length === 0 && !roadDraft) {
+			if (selectedLabel) {
+				snapshot();
+				putLabels(activeLabels().filter((l) => l.id !== selectedLabel));
+				setSelectedLabel(null);
+				setMenu(null);
 				return;
 			}
-			if ((e.ctrlKey || e.metaKey) && e.code === 'KeyY') {
-				e.preventDefault();
-				redo();
+			if (selectedZone) {
+				deleteZone(selectedZone);
 				return;
 			}
-			if ((e.key === 'Delete' || e.key === 'Backspace') && draft.length === 0 && !roadDraft) {
-				if (selectedLabel) {
-					snapshot();
-					putLabels(activeLabels().filter((l) => l.id !== selectedLabel));
-					setSelectedLabel(null);
-					setMenu(null);
-					return;
-				}
-				if (selectedZone) {
-					deleteZone(selectedZone);
-					return;
-				}
-				if (selectedImageObj) {
-					snapshot();
-					setSelectedImage(null);
-					putImages(activeImages().filter((im) => im.id !== selectedImageObj.id));
-					return;
-				}
-			}
-			if (e.key === 'Enter' && roadDraft && draft.length >= 2) {
-				finishRoad(roadDraft.startLoc, null, draft);
+			if (selectedImageObj) {
+				snapshot();
+				setSelectedImage(null);
+				putImages(activeImages().filter((im) => im.id !== selectedImageObj.id));
 				return;
 			}
-			if (e.key !== 'Escape') return;
-			if (roadDraft || draft.length > 0) cancelDraft();
-			else if (subGraph) closeFocus();
-			else if (menu) setMenu(null);
-			else if (selectedVertsRef.current.size > 0) setSelectedVerts(new Set());
-			else if (selectedNode) setSelectedNode(null);
-			else if (selectedZone) setSelectedZone(null);
-			else if (selectedImage) setSelectedImage(null);
-			else if (selectedLabel) setSelectedLabel(null);
-			else if (tool !== 'select') setTool('select');
-		};
-		const ownerDoc = wrapRef.current?.doc ?? activeDocument;
-		ownerDoc.addEventListener('keydown', onKey);
-		return () => ownerDoc.removeEventListener('keydown', onKey);
-	}, [
-		draft.length,
-		menu,
-		selectedZone,
-		selectedNode,
-		selectedImage,
-		selectedImageObj,
-		selectedLabel,
-		subGraph,
-		tool,
-		roadDraft,
-		activeImages,
-		putImages,
-		activeLabels,
-		putLabels,
-		snapshot,
-	]);
+		}
+		if (e.key === 'Enter' && roadDraft && draft.length >= 2) {
+			finishRoad(roadDraft.startLoc, null, draft);
+			return;
+		}
+		if (e.key !== 'Escape') return;
+		if (roadDraft || draft.length > 0) cancelDraft();
+		else if (subGraph) closeFocus();
+		else if (menu) setMenu(null);
+		else if (selectedVertsRef.current.size > 0) setSelectedVerts(new Set());
+		else if (selectedNode) setSelectedNode(null);
+		else if (selectedZone) setSelectedZone(null);
+		else if (selectedImage) setSelectedImage(null);
+		else if (selectedLabel) setSelectedLabel(null);
+		else if (tool !== 'select') setTool('select');
+	});
 
 	// --- Zone / node actions -------------------------------------------------
 	const deleteZone = (id: string) => {
 		snapshot();
-		commit(zonesRef.current.filter((z) => z.id !== id && z.parentZone !== id));
+		const family = zoneFamily(zonesRef.current, id);
+		commit(zonesRef.current.filter((z) => !family.has(z)));
 		setMenu(null);
 		setSelectedZone(null);
 	};
@@ -4044,12 +4086,8 @@ function MapCanvas({ view, projectRoot }: { view: MapView; projectRoot: string |
 		}
 		return cur;
 	};
-	/** A zone and every sub-zone drawn inside it, at any depth. */
-	const zoneFamily = (root: MapZone): MapZone[] => {
-		const out = [root];
-		for (let i = 0; i < out.length; i++) out.push(...zonesRef.current.filter((z) => z.parentZone === out[i].id));
-		return out;
-	};
+	/** The whole family a zone belongs to: its top zone and all sub-zones in it. */
+	const wholeFamily = (z: MapZone): MapZone[] => [...zoneFamily(zonesRef.current, rootZoneOf(z).id)];
 	/** Where sublocation `loc`'s node goes in `zone`'s family: inside the
 	 *  innermost sub-zone drawn for one of its parent locations, else the top
 	 *  zone. */
@@ -4074,7 +4112,7 @@ function MapCanvas({ view, projectRoot }: { view: MapView; projectRoot: string |
 	/** Every sublocation shown as a node anywhere in `zone`'s family — what its
 	 *  sublocation checklist shows as ticked. */
 	const familySubPins = (zone: MapZone): Set<string> =>
-		new Set(zoneFamily(rootZoneOf(zone)).flatMap((z) => z.subPins.map((sp) => sp.loc)));
+		new Set(wholeFamily(zone).flatMap((z) => z.subPins.map((sp) => sp.loc)));
 	/** `zones` with `loc`'s node removed from every zone of `family`. */
 	const withoutSubPin = (zones: MapZone[], family: Set<string>, loc: string): MapZone[] =>
 		zones.map((z) =>
@@ -4084,7 +4122,7 @@ function MapCanvas({ view, projectRoot }: { view: MapView; projectRoot: string |
 		);
 	const toggleSubPin = (zone: MapZone, locTarget: string) => {
 		snapshot();
-		const family = new Set(zoneFamily(rootZoneOf(zone)).map((z) => z.id));
+		const family = new Set(wholeFamily(zone).map((z) => z.id));
 		if (familySubPins(zone).has(locTarget)) {
 			commit(withoutSubPin(zonesRef.current, family, locTarget));
 			return;
@@ -4103,7 +4141,7 @@ function MapCanvas({ view, projectRoot }: { view: MapView; projectRoot: string |
 		snapshot();
 		const home = pinHome(zone, loc);
 		const clamped = clampPin(pos, home);
-		const family = new Set(zoneFamily(rootZoneOf(zone)).map((z) => z.id));
+		const family = new Set(wholeFamily(zone).map((z) => z.id));
 		const kept = home.subPins.find((sp) => sp.loc === loc);
 		commit(
 			withoutSubPin(zonesRef.current, family, loc).map((z) =>
@@ -4355,6 +4393,14 @@ function MapCanvas({ view, projectRoot }: { view: MapView; projectRoot: string |
 		return (
 			<ViewShell view={view} project={null} title={mapsLabel()}>
 				{noProjectMessage()}
+			</ViewShell>
+		);
+	}
+
+	if (unreadable) {
+		return (
+			<ViewShell view={view} project={project} title={mapsLabel()}>
+				<div className="loom-empty">{t('view.map.unreadable', { path: mapsFilePath(project) })}</div>
 			</ViewShell>
 		);
 	}
@@ -4993,13 +5039,8 @@ function MapCanvas({ view, projectRoot }: { view: MapView; projectRoot: string |
 										</g>
 									);
 								})}
-							{/* Vertex handles on their own layer, above every zone/road body —
-							    so a road drawn over a location zone can't cover (or block
-							    clicks on) that zone's handles. */}
-							{zones.map((z) => renderHandles(z))}
-							{/* Selected image's outline + resize grips — same top layer as the
-							    vertex handles, because a backdrop's grips would otherwise sit
-							    under the zones drawn on top of it. */}
+							{/* Selected image's outline + resize grips, above every zone: a
+							    backdrop's grips would otherwise sit under the ones drawn on it. */}
 							{selImage ? (
 								<g
 									className={
@@ -5221,6 +5262,9 @@ function MapCanvas({ view, projectRoot }: { view: MapView; projectRoot: string |
 								</text>
 							);
 						})}
+						{/* Vertex handles, above the zones, roads and labels: what lies over a
+						    zone can't cover the corners it's grabbed by. */}
+						{zones.map((z) => renderHandles(z))}
 						{/* Region wraps: a padded hull around each cluster of a region's
 						    location nodes (far-apart members wrap separately). Drawn from the
 						    eased DISPLAY ring (see the hull-morph loop) so a cluster split
@@ -5788,7 +5832,6 @@ function MapCanvas({ view, projectRoot }: { view: MapView; projectRoot: string |
 						usedLocations={usedLocations}
 						createLocation={(onCreated) => createAction(plugin, 'location', project, { onCreated })}
 						mapPageOptions={mapPageOptions}
-						pageName={pageName}
 						doorPinned={new Set(menuZone.doors.map((d) => d.page))}
 						onToggleDoor={(pageId) => toggleDoor(menuZone, pageId)}
 						onOpenPage={(pageId) => switchMap(pageId)}
@@ -5883,11 +5926,17 @@ function MapCanvas({ view, projectRoot }: { view: MapView; projectRoot: string |
 						}}
 						onFront={() => {
 							snapshot();
-							commit([...zonesRef.current.filter((z) => z.id !== menuZone.id), menuZone]);
+							// Sub-zones stay on top of the zone they're in, or it would take their clicks.
+							const family = zoneFamily(zonesRef.current, menuZone.id);
+							commit([...zonesRef.current.filter((z) => !family.has(z)), ...family]);
 						}}
 						onBack={() => {
 							snapshot();
-							commit([menuZone, ...zonesRef.current.filter((z) => z.id !== menuZone.id)]);
+							const family = zoneFamily(zonesRef.current, menuZone.id);
+							const rest = zonesRef.current.filter((z) => !family.has(z));
+							// Behind everything, or for a sub-zone right on top of its parent.
+							const at = rest.findIndex((z) => z.id === menuZone.parentZone) + 1;
+							commit([...rest.slice(0, at), ...family, ...rest.slice(at)]);
 						}}
 						onToggleLock={() => {
 							snapshot();
@@ -5900,10 +5949,20 @@ function MapCanvas({ view, projectRoot }: { view: MapView; projectRoot: string |
 							if (!parent || !loc) return;
 							snapshot();
 							const at = clampToZone(zoneCenter(menuZone), parent);
+							// What was in it stays where it is, in the parent.
 							commit(
 								zonesRef.current
 									.filter((z) => z.id !== menuZone.id)
-									.map((z) => (z.id === parent.id ? { ...z, subPins: [...z.subPins, { loc, x: at.x, y: at.y }] } : z))
+									.map((z) => {
+										if (z.parentZone === menuZone.id) return { ...z, parentZone: parent.id };
+										if (z.id !== parent.id) return z;
+										return {
+											...z,
+											doors: [...z.doors, ...menuZone.doors.filter((d) => !z.doors.some((o) => o.page === d.page))],
+											itemPins: [...z.itemPins, ...menuZone.itemPins.filter((d) => !z.itemPins.some((o) => o.item === d.item))],
+											subPins: [...z.subPins, ...menuZone.subPins, { loc, x: at.x, y: at.y }],
+										};
+									})
 							);
 							setMenu(null);
 							setSelectedZone(null);
@@ -5945,7 +6004,11 @@ function MapCanvas({ view, projectRoot }: { view: MapView; projectRoot: string |
 						pendingImageAt.current = null;
 						// Clear the value so re-picking the same file fires onChange again.
 						e.target.value = '';
-						if (file) void importImageFile(file, at);
+						if (file)
+							void importImageFile(file, at).catch((err) => {
+								console.error('Loom Loom: could not import', file.name, err);
+								new Notice(t('view.entity.common.saveFailed'));
+							});
 					}}
 				/>
 
@@ -6128,7 +6191,7 @@ function ScrubNumber({
 				onChange={(e) => {
 					setDraft(e.target.value);
 					const v = parseFloat(e.target.value.replace(',', '.'));
-					if (v > 0) onChange(clamp(v));
+					if (v > 0 || v === min) onChange(clamp(v));
 				}}
 				onBlur={() => {
 					setDraft(null);
@@ -6220,7 +6283,6 @@ function ZonePanel({
 	usedLocations,
 	createLocation,
 	mapPageOptions,
-	pageName,
 	doorPinned,
 	onToggleDoor,
 	onOpenPage,
@@ -6266,7 +6328,6 @@ function ZonePanel({
 	/** The location picker's "New location". */
 	createLocation: (onCreated: (file: TFile) => void) => ReturnType<typeof createAction>;
 	mapPageOptions: { value: string; label: string }[];
-	pageName: (id: string) => string;
 	doorPinned: Set<string>;
 	onToggleDoor: (pageId: string) => void;
 	onOpenPage: (pageId: string) => void;
@@ -6843,6 +6904,7 @@ function MapsPanel({
 	const [query, setQuery] = useState('');
 	const [renaming, setRenaming] = useState<string | null>(null);
 	const [renameText, setRenameText] = useState('');
+	const renameField = useRef<HTMLInputElement>(null);
 	const [dragId, setDragId] = useState<string | null>(null);
 	// A page id, the sentinel 'root', or null (nothing hovered).
 	const [dropTarget, setDropTarget] = useState<string | null>(null);
@@ -6906,7 +6968,9 @@ function MapsPanel({
 				t('view.map.createNamed', { name: suggestion }),
 				undefined,
 				false
-			).open();
+			)
+				.setCloseCallback(() => renameField.current?.focus())
+				.open();
 			return;
 		}
 		onRename(id, text);
@@ -7009,6 +7073,7 @@ function MapsPanel({
 					) : null}
 					{renaming === p.id ? (
 						<input
+							ref={renameField}
 							className="loom-map-page-rename"
 							type="text"
 							placeholder={t('view.map.newMap')}
@@ -7017,7 +7082,14 @@ function MapsPanel({
 							onChange={(e) => setRenameText(e.target.value)}
 							onBlur={commitRename}
 							onKeyDown={(e) => {
-								if (e.key === 'Enter') commitRename();
+								if (e.key === 'Enter') {
+									// Leaving the field commits, once this key press is over: the
+									// question about a taken name would be answered by the same Enter.
+									e.preventDefault();
+									e.stopPropagation();
+									const input = e.currentTarget;
+									input.win.setTimeout(() => input.blur(), 0);
+								}
 								if (e.key === 'Escape') cancelRename();
 							}}
 							onClick={(e) => e.stopPropagation()}
@@ -7100,14 +7172,10 @@ function focusLayerOf(rec: EntityRecord): number {
 			return 4;
 		case 'faction':
 			return 5;
-		case 'event':
-		case 'scene':
-			return 6;
-		case 'session':
-		case 'act':
-			return 7;
-		default:
-			return 4;
+		default: {
+			const role = roleOf(rec.type);
+			return role === 'beat' ? 6 : role === 'anchor' ? 7 : 4;
+		}
 	}
 }
 const FG_STAGGER = 0.06; // per-layer delay fraction for the web-growth ripple
@@ -7258,7 +7326,7 @@ function FocusGraphLayer({
 		};
 		raf = window.requestAnimationFrame(step);
 		return () => window.cancelAnimationFrame(raf);
-	}, [closing, focusPath, version]);
+	}, [closing, focusPath]);
 
 	// Layout is a set of layer-relative OFFSETS from the focus in unit space
 	// (independent of both the clicked world point and the current scale — the

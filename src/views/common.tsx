@@ -59,7 +59,7 @@ import {
 import { CUE_ARROW, startSpotlight } from '../tutorial-spotlight';
 import { preventOrphans } from '../fountain';
 import type LoomLoomPlugin from '../main';
-import { AddButton, Icon, IconButton, MoreButton, NameLink, SearchField, Tabs, Tag, Truncated, cx, wantsNewTab } from './ui';
+import { AddButton, Icon, IconButton, MoreButton, NameLink, Tabs, Tag, Truncated, cx, wantsNewTab } from './ui';
 
 export * from './ui';
 
@@ -399,66 +399,8 @@ export function dealOrder(plugin: LoomLoomPlugin, reordered: EntityRecord[]): vo
 		const seq = stamps[i];
 		if (seqKey(r) === seq) return;
 		plugin.indexer.patchRecord(r.path, { seq });
-		writeFmAt(plugin.app, r.path, (fm) => setLoomKey(fm, FM.seq, seq)).catch((e) => {
-			console.error('Loom Loom: failed to save order', e);
-			new Notice(t('view.entity.common.orderSaveFailed'));
-		});
+		void writeFmAt(plugin.app, r.path, (fm) => setLoomKey(fm, FM.seq, seq), t('view.entity.common.orderSaveFailed'));
 	});
-}
-
-/** The writer views' search box + previous/next match buttons. */
-export function SearchNav({
-	placeholder,
-	query,
-	onQuery,
-	onEnter,
-	matchCount,
-	onPrev,
-	onNext,
-}: {
-	placeholder: string;
-	query: string;
-	onQuery: (q: string) => void;
-	onEnter: (e: ReactKeyboardEvent<HTMLInputElement>) => void;
-	/** Left out when the search can't count its matches. */
-	matchCount?: number;
-	onPrev: () => void;
-	onNext: () => void;
-}) {
-	return (
-		<>
-			<SearchField placeholder={placeholder} value={query} onChange={onQuery} onEnter={onEnter} />
-			{query.trim() !== '' ? (
-				<>
-					<IconButton
-						icon="chevron-up"
-						label={t('view.entity.script.previousMatch')}
-						disabled={matchCount === 0}
-						onClick={onPrev}
-					/>
-					<IconButton
-						icon="chevron-down"
-						label={t('view.entity.script.nextMatch')}
-						disabled={matchCount === 0}
-						onClick={onNext}
-					/>
-				</>
-			) : null}
-		</>
-	);
-}
-
-/** "3 of 7" / "No matches" beside a `SearchNav`; empty while there's no query. */
-export function MatchStat({ query, count, index }: { query: string; count: number; index: number }) {
-	return (
-		<span className="loom-writer-stat">
-			{query.trim() === ''
-				? ''
-				: count === 0
-					? t('view.entity.script.noMatches')
-					: t('view.entity.script.matchCount', { current: (index % count) + 1, total: count })}
-		</span>
-	);
 }
 
 /** Calls `close` on any press outside `inside` while `open` — a ref'd
@@ -801,6 +743,8 @@ export function SearchableSelect({
 			setOpen(true);
 			if (open) setActive(Math.max(first, Math.min(filtered.length - 1, at + (e.key === 'ArrowDown' ? 1 : -1))));
 		} else if (e.key === 'Enter') {
+			// Or the rest of this key press goes to a dialog the choice opens, and clicks its first button.
+			e.preventDefault();
 			if (open) choose(at);
 			else setOpen(true);
 		} else if (e.key === 'Escape') setOpen(false);
@@ -1496,7 +1440,7 @@ export function ViewShell({
 }) {
 	return (
 		<div className="loom-shell-row">
-			<TutorialSpotlight plugin={view.plugin} project={project} />
+			<TutorialSpotlight project={project} />
 			{project ? <NavRail navigator={view} project={project} active={railActive} tutorialPage={tutorialPage} /> : null}
 			<div className="loom-shell">
 				<div className="loom-shell-header">
@@ -1700,7 +1644,7 @@ export function PageNav({
  * on the view's root row, mounted as its first child, while a step runs.
  * (Pausing is the side rail's own button.)
  */
-export function TutorialSpotlight({ plugin, project }: { plugin: LoomLoomPlugin; project: ProjectDef | null }): ReactNode {
+export function TutorialSpotlight({ project }: { project: ProjectDef | null }): ReactNode {
 	const step = currentTutorialStep(project?.config);
 	const markerRef = useRef<HTMLSpanElement>(null);
 	useEffect(() => {
@@ -1711,10 +1655,8 @@ export function TutorialSpotlight({ plugin, project }: { plugin: LoomLoomPlugin;
 	return step && project ? <span ref={markerRef} hidden /> : null;
 }
 
-/** An act's empty scene/chapter list in an Outline: says so, with a button
- *  that creates one already placed in this act — the script/book have no
- *  free-text editor to type a heading into any more. Not shown in the
- *  previews, which read as the printed page. */
+/** An act's empty list of scenes or chapters in an Outline: says so, with a button that
+ *  makes one already placed in this act. Not shown on Pages, which read as print. */
 export function EmptyActMessage({
 	view,
 	project,
@@ -1750,14 +1692,9 @@ export function noProjectMessage(): ReactNode {
 }
 
 /**
- * Scrolls `target` into view within `container` ONLY — never `Element.
- * scrollIntoView`, which cascades through every scrollable ancestor by
- * default. A small self-scrolling box (a Scene/Act Script section's own
- * preview, the main Script view's Pages scroller) nested inside the page's
- * own much bigger outer scroll would otherwise drag that outer scroll along
- * too on every jump — a search next/previous match, a nav click — which
- * could scroll the whole page far enough to carry the surrounding UI (tabs,
- * toolbar) off-screen along with it.
+ * Scrolls `target` into view within `container` only. `Element.scrollIntoView` moves
+ * every scrollable box around it too, which would carry the page's tabs and toolbar
+ * out of sight on every jump.
  */
 export function scrollIntoContainer(
 	container: HTMLElement,

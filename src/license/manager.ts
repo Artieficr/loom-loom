@@ -58,7 +58,7 @@ export class LicenseManager {
 						: Platform.isAndroidApp
 							? 'Android'
 							: 'unknown OS';
-		return `${this.app.vault.getName()} (${os})`;
+		return `Obsidian on ${os}`;
 	}
 
 	/** Activates `key` for this device. Always makes a network call — driven by
@@ -141,8 +141,11 @@ export class LicenseManager {
 	private async doRevalidate(key: string): Promise<void> {
 		const activation = this.cache.activation;
 		if (!activation) return;
+		// The user can deactivate or switch keys while the check is on its way.
+		const outdated = () => this.cache.activation?.activationId !== activation.activationId;
 		try {
 			const result = await this.provider.validate(key, activation.activationId, this.cache.deviceId);
+			if (outdated()) return;
 			this.cache.lastCheckAt = Date.now();
 			if (result.ok) {
 				this.cache.activation = { ...activation, verifiedAt: Date.now() };
@@ -156,6 +159,7 @@ export class LicenseManager {
 				this.cache.lastError = result.reason ?? t('settings.license.invalid');
 			}
 		} catch (e) {
+			if (outdated()) return;
 			// Couldn't reach the provider at all: leave the cached activation as-is
 			// so grace.ts keeps counting down from its last successful check.
 			this.cache.lastCheckAt = Date.now();

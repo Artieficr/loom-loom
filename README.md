@@ -6,7 +6,7 @@ Worldbuilding inside Obsidian for your writing or TTRPG games. `Loom Loom!` trac
 
 ## Features
 
-- **Project scaffolding** — pick a folder; the plugin creates the entity and timeline structure inside it. Multiple projects can coexist in one vault, each a **Player**, **Game Master**, or **Writer** project. See [Project Kinds](https://github.com/Artieficr/loom-loom/wiki/Project-Kinds).
+- **Project scaffolding** — name your project and the plugin makes its folders. Multiple projects can coexist in one vault, each a **Player**, **Game Master**, or **Writer** project. See [Project Kinds](https://github.com/Artieficr/loom-loom/wiki/Project-Kinds).
 - **Entities as plain notes** — every entity is a normal `.md` file with YAML frontmatter. Native `[[wikilinks]]` everywhere, so Obsidian's backlinks and graph keep working. No plugin lock-in: delete the plugin and your notes are still just notes. See [Entities & Relationships](https://github.com/Artieficr/loom-loom/wiki/Entities-and-Relationships).
 - **Timeline & story graph** — sessions/acts and their events/scenes in chronological order, plus a custom layered graph pulling every other entity toward what it connects to. See [Timeline & Graph](https://github.com/Artieficr/loom-loom/wiki/Timeline-and-Graph).
 - **Maps** — a spatial drawing canvas: zones, roads, multi-page maps, background images, and an in-map connections graph. See [Maps](https://github.com/Artieficr/loom-loom/wiki/Maps).
@@ -17,7 +17,7 @@ Worldbuilding inside Obsidian for your writing or TTRPG games. `Loom Loom!` trac
 
 See [Getting Started](https://github.com/Artieficr/loom-loom/wiki/Getting-Started) on the wiki for installation and setting up your first project.
 
-All your worldbuilding data stays local in your vault, in plain `.md` files — your notes, entities, and relationships are never transmitted anywhere. The plugin makes a network request only when checking an entered license key against the licensing provider (see Pricing below); nothing else in the plugin calls out to the network.
+All your worldbuilding data stays local in your vault, in plain `.md` files — your notes, entities, and relationships are never transmitted anywhere. The plugin goes online only if you use a license key: it sends the key and your system's name ("Obsidian on Windows") to the licensing provider, Polar.sh, and checks the key again from time to time (see Pricing below). Nothing else in the plugin calls out to the network.
 
 ## Disclaimer
 

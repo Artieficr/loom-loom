@@ -1,10 +1,9 @@
 import type { ProjectConfig } from './calendar';
 import { PROJECT_FORM_META, ProjectForm, projectForm } from './project-kind';
-import { parseProjectConfig, serializeProjectConfig } from './calendar';
+import { editProjectConfig } from './calendar';
 import { t } from './i18n';
 import type { ProjectDef } from './indexer';
 import type LoomLoomPlugin from './main';
-import { editVaultFile } from './write-queue';
 
 /**
  * The guided tutorial: an ordered chain of steps per project kind, its
@@ -275,18 +274,11 @@ function writeTutorial(
 	plugin: LoomLoomPlugin,
 	project: ProjectDef,
 	next: (config: ProjectConfig) => TutorialState | null | undefined
-): Promise<boolean> {
-	return editVaultFile(
-		plugin.app,
-		project.loomPath,
-		(text) => {
-			const config = parseProjectConfig(text);
-			const tutorial = next(config);
-			if (tutorial === undefined) return null;
-			return serializeProjectConfig({ ...config, tutorial });
-		},
-		'project file'
-	);
+): Promise<boolean | null> {
+	return editProjectConfig(plugin.app, project, (config) => {
+		const tutorial = next(config);
+		return tutorial === undefined ? null : { tutorial };
+	});
 }
 
 /**
@@ -304,8 +296,8 @@ export function advanceTutorial(plugin: LoomLoomPlugin, project: ProjectDef, fro
 		if (next) return { ...config.tutorial, step: next, paused: false };
 		Object.assign(done, { finished: true, openAfter: config.tutorial?.openAfter });
 		return null;
-	}).then(() => {
-		if (done.finished) plugin.tutorialFinished(done.openAfter);
+	}).then((saved) => {
+		if (saved && done.finished) plugin.tutorialFinished(done.openAfter);
 	});
 }
 

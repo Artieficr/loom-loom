@@ -177,7 +177,13 @@ export async function restoreSnapshot(
 	if (findScriptFile(plugin, project)) await flushScriptBufferNow(plugin, project);
 	if (saveCurrentFirst) await takeSnapshot(app, project, 'restore');
 	const entries = JSON.parse(await gunzip(await app.vault.adapter.readBinary(snap.path))) as [string, string][];
-	const wanted = new Map(entries.map(([rel, text]) => [normalizePath(`${project.root}/${rel}`), text]));
+	// A snapshot can come from a shared or synced folder: only plain paths inside
+	// the project are written, never `..` or a hidden folder.
+	const wanted = new Map(
+		entries
+			.filter(([rel]) => !rel.split(/[\\/]/).some((part) => part.startsWith('.')))
+			.map(([rel, text]) => [normalizePath(`${project.root}/${rel}`), text])
+	);
 	let failed = 0;
 	// The restored script/book is consistent with the restored notes, so the
 	// notes trashed here must not ask to remove their text.
@@ -313,8 +319,14 @@ export class SnapshotsModal extends Modal {
 							t('snapshots.restore.title'),
 							t('snapshots.restore.body', { name: this.project.name, when }),
 							async () => {
-								const { failed } = await restoreSnapshot(this.plugin, this.project, snap, option.value);
-								new Notice(failed > 0 ? tn('snapshots.restore.failed', failed) : t('snapshots.restore.done'));
+								try {
+									const { failed } = await restoreSnapshot(this.plugin, this.project, snap, option.value);
+									new Notice(failed > 0 ? tn('snapshots.restore.failed', failed) : t('snapshots.restore.done'));
+								} catch (e) {
+									// Only before the first file is touched: later errors are counted in `failed`.
+									console.error(`Loom Loom: could not restore ${snap.path}`, e);
+									new Notice(t('snapshots.restore.unreadable'));
+								}
 								await this.render();
 							},
 							t('snapshots.restore.button'),

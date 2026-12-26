@@ -1,9 +1,10 @@
-import { TFile, debounce } from 'obsidian';
+import { TFile } from 'obsidian';
 import { Dispatch, SetStateAction, useEffect, useMemo, useRef, useState } from 'react';
 import { ProjectDef } from '../indexer';
 import { LoomNavigator } from './react-view';
 import { IconButton, buildEntityLinkNames, buildLinkTargetLabels, openCreateLinkEntity, openEntityLink } from './common';
-import { MarkdownField, MarkdownFieldHandle } from './markdown-field';
+import { SavedText, saveText } from './connections';
+import { MarkdownFieldHandle } from './markdown-field';
 import { useIndexVersion } from './hooks';
 import { t } from '../i18n';
 import type LoomLoomPlugin from '../main';
@@ -30,8 +31,8 @@ let lastExternalFocus: HTMLElement | null = null;
 const focusTracking = new Map<Document, number>();
 
 function onFocusIn(e: FocusEvent): void {
-	const target = e.target;
-	if (!(target instanceof HTMLElement)) return;
+	const target = e.targetNode;
+	if (!target?.instanceOf(HTMLElement)) return;
 	if (target === target.doc.body || target === target.doc.documentElement) return;
 	if (target.closest('.loom-qn-panel-wrap, .loom-qn-trigger-wrap')) return;
 	lastExternalFocus = target;
@@ -193,18 +194,13 @@ export function QuickNotesPanel({
 		fieldRef.current?.focusEnd();
 	}, [open, value]);
 
-	const save = useMemo(
-		() =>
-			debounce(
-				(v: string) => {
-					const file = fileRef.current;
-					if (file) void plugin.app.vault.process(file, () => v);
-				},
-				600,
-				true
-			),
-		[plugin]
-	);
+	// A change from elsewhere (another tab, a sync).
+	useEffect(() => {
+		const ref = plugin.app.vault.on('modify', (f) => {
+			if (f === fileRef.current) void plugin.app.vault.cachedRead(fileRef.current).then(setValue);
+		});
+		return () => plugin.app.vault.offref(ref);
+	}, [plugin]);
 
 	const version = useIndexVersion(plugin.indexer);
 	const names = useMemo(() => buildEntityLinkNames(plugin, project), [plugin, project, version]);
@@ -221,21 +217,21 @@ export function QuickNotesPanel({
 				</div>
 				<div className="loom-qn-body">
 					{value === null ? null : (
-						<MarkdownField
-							ref={fieldRef}
-							app={plugin.app}
-							value={value}
-							onChange={(v) => {
-								setValue(v);
-								save(v);
+						<SavedText
+							field={fieldRef}
+							stored={value}
+							onSave={(text) => {
+								if (fileRef.current) void saveText(plugin.app.vault.process(fileRef.current, () => text));
 							}}
-							names={names}
-						linkLabels={linkLabels}
-						ambientSuggestDismissMs={plugin.settings.ambientLinkSuggestDismissMs}
-							onOpenLink={(target, newTab) =>
-								openEntityLink(plugin, view, fileRef.current?.path ?? quickNotesFilePath(project), target, newTab)
-							}
-							onCreateEntity={(entered, insert) => openCreateLinkEntity(plugin, project, entered, insert)}
+							linking={{
+								app: plugin.app,
+								names,
+								linkLabels,
+								ambientSuggestDismissMs: plugin.settings.ambientLinkSuggestDismissMs,
+								onOpenLink: (target, newTab) =>
+									openEntityLink(plugin, view, fileRef.current?.path ?? quickNotesFilePath(project), target, newTab),
+								onCreateEntity: (entered, insert) => openCreateLinkEntity(plugin, project, entered, insert),
+							}}
 							placeholder={t('view.quickNotes.placeholder')}
 						/>
 					)}

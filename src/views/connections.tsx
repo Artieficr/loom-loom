@@ -1,5 +1,5 @@
 import { Notice, debounce } from 'obsidian';
-import { ComponentProps, useEffect, useMemo, useRef, useState } from 'react';
+import { ComponentProps, Ref, useEffect, useMemo, useRef, useState } from 'react';
 import {
 	ENTITY_TYPES,
 	EntityRecord,
@@ -28,7 +28,7 @@ import {
 	Truncated,
 	TypeFilter,
 } from './common';
-import { MarkdownField } from './markdown-field';
+import { MarkdownField, MarkdownFieldHandle } from './markdown-field';
 import { LoomNavigator } from './react-view';
 
 /** What a text field needs to link and open a project's notes. */
@@ -37,9 +37,80 @@ export type Linking = Pick<
 	'app' | 'names' | 'linkLabels' | 'ambientSuggestDismissMs' | 'onOpenLink' | 'onCreateEntity'
 >;
 
+/** A text of a note's, typed over where it's shown. It's saved 600 ms after the
+ *  typing stops and when the field is left: whatever is clicked next already
+ *  has it. A change from elsewhere (another tab, a sync) comes in unless
+ *  something typed still waits to be saved. */
+export function SavedText({
+	linking,
+	exclude,
+	stored,
+	placeholder,
+	onSave,
+	field,
+}: {
+	linking: Linking;
+	/** The page's own note, which is never suggested as a link. */
+	exclude?: string;
+	stored: string;
+	placeholder?: string;
+	onSave: (text: string) => void;
+	field?: Ref<MarkdownFieldHandle>;
+}) {
+	const [shown, setShown] = useState({ text: stored, elsewhere: 0 });
+	const waiting = useRef(false);
+	/** The last texts this field had: one of those coming back is no news. */
+	const had = useRef([stored.trim()]);
+	const saveRef = useRef(onSave);
+	saveRef.current = onSave;
+	const save = useMemo(
+		() =>
+			debounce(
+				(text: string) => {
+					waiting.current = false;
+					had.current = [...had.current.slice(-20), text.trim()];
+					saveRef.current(text);
+				},
+				600,
+				true
+			),
+		[]
+	);
+	useEffect(() => {
+		if (waiting.current) return;
+		const news = !had.current.includes(stored.trim());
+		if (news) had.current.push(stored.trim());
+		setShown((shown) => ({ text: stored, elsewhere: shown.elsewhere + Number(news) }));
+	}, [stored]);
+	return (
+		<MarkdownField
+			{...linking}
+			ref={field}
+			value={shown.text}
+			elsewhere={shown.elsewhere}
+			placeholder={placeholder}
+			ambientExcludeTarget={exclude}
+			onChange={(text) => {
+				waiting.current = true;
+				setShown((shown) => ({ ...shown, text }));
+				save(text);
+			}}
+			onBlur={() => save.run()}
+		/>
+	);
+}
+
+/** Waits for a text to be written, and says so when it couldn't be. */
+export const saveText = (written: Promise<unknown>): Promise<unknown> =>
+	written.catch((e) => {
+		console.error('Loom Loom: could not save the Notes', e);
+		new Notice(t('view.entity.common.saveFailed'));
+	});
+
 /** A note's text, its Notes, written to it 600ms after typing stops. */
 export function NoteText({ plugin, path, linking }: { plugin: LoomLoomPlugin; path: string; linking: Linking }) {
 	const file = plugin.app.vault.getFileByPath(path);
+	const record = plugin.indexer.get(path);
 	const [text, setText] = useState<string | null>(null);
 	useEffect(() => {
 		if (!file) return;
@@ -56,29 +127,17 @@ export function NoteText({ plugin, path, linking }: { plugin: LoomLoomPlugin; pa
 		return () => {
 			cancelled = true;
 		};
-	}, [plugin, file]);
-	const save = useMemo(
-		() =>
-			debounce(
-				(value: string) => {
-					if (file) void writeNoteBody(plugin.app, file, value);
-				},
-				600,
-				true
-			),
-		[plugin, file]
-	);
-	const record = plugin.indexer.get(path);
-	return (
-		<MarkdownField
-			{...linking}
-			value={text ?? ''}
-			ambientExcludeTarget={record ? linkTargetOf(record) : undefined}
+		// `notes` is the index's copy of this text: a new one means the note
+		// changed, here or anywhere else.
+	}, [plugin, file, record?.notes]);
+	// Nothing to type in before the text is there: it would be written over.
+	return text === null || !file ? null : (
+		<SavedText
+			linking={linking}
+			exclude={record ? linkTargetOf(record) : undefined}
 			placeholder={t('view.entity.common.notesPlaceholder')}
-			onChange={(value) => {
-				setText(value);
-				save(value);
-			}}
+			stored={text}
+			onSave={(value) => void saveText(writeNoteBody(plugin.app, file, value))}
 		/>
 	);
 }
@@ -209,10 +268,7 @@ export function Connections({
 	});
 
 	const edit = (apply: (list: unknown[]) => unknown[] | void) => {
-		writeFmAt(plugin.app, record.path, (fm) => editLoomList(fm, FM.relationships, apply)).catch((e) => {
-			console.error('Loom Loom: failed to update connections', e);
-			new Notice(t('view.entity.common.saveFailed'));
-		});
+		void writeFmAt(plugin.app, record.path, (fm) => editLoomList(fm, FM.relationships, apply));
 	};
 	const add = (type: EntityType, targets: readonly { path: string; link: string }[]) => {
 		if (targets.length === 0) return;

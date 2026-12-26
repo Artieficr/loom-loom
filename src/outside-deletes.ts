@@ -274,15 +274,21 @@ async function ensureChecked(plugin: LoomLoomPlugin, root: string): Promise<void
 		state.checkDone = true;
 		return;
 	}
-	if ((await findMissingNotes(plugin, project)).length > 0) {
-		state.checking = true;
+	try {
+		if ((await findMissingNotes(plugin, project)).length > 0) {
+			state.checking = true;
+			refreshAll(plugin);
+		}
+		await plugin.vaultReady;
+		await addRows(plugin, await findMissingNotes(plugin, project));
+	} catch (e) {
+		console.error('Loom Loom: the check for deleted notes failed', e);
+	} finally {
+		// The window has no close button, so it must never outlive the check.
+		state.checking = false;
+		state.checkDone = true;
 		refreshAll(plugin);
 	}
-	await plugin.vaultReady;
-	await addRows(plugin, await findMissingNotes(plugin, project));
-	state.checking = false;
-	state.checkDone = true;
-	refreshAll(plugin);
 }
 
 /**
@@ -573,17 +579,20 @@ async function run(plugin: LoomLoomPlugin, state: ProjectState, work: () => Prom
 	} catch (e) {
 		console.error('Loom Loom: outside-delete action failed', e);
 	}
-	// Other rows may have been settled by this action too (removing an act
-	// takes its scenes along) — judge them once the cache has caught up.
-	await metadataSettled(plugin);
-	for (const [path, entry] of [...state.rows]) {
-		const conflict =
-			state.settled.has(path) || plugin.app.vault.getAbstractFileByPath(path) ? null : await conflictOf(plugin, entry.row);
-		if (conflict) entry.conflict = conflict;
-		else state.rows.delete(path);
+	try {
+		// Other rows may have been settled by this action too (removing an act
+		// takes its scenes along) — judge them once the cache has caught up.
+		await metadataSettled(plugin);
+		for (const [path, entry] of [...state.rows]) {
+			const conflict =
+				state.settled.has(path) || plugin.app.vault.getAbstractFileByPath(path) ? null : await conflictOf(plugin, entry.row);
+			if (conflict) entry.conflict = conflict;
+			else state.rows.delete(path);
+		}
+	} finally {
+		state.busy = false;
+		refreshAll(plugin);
 	}
-	state.busy = false;
-	refreshAll(plugin);
 }
 
 async function apply(plugin: LoomLoomPlugin, state: ProjectState, action: Action, row: Row): Promise<void> {

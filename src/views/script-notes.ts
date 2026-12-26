@@ -70,10 +70,12 @@ export interface ScriptNotesFile {
 	version: number;
 	comments: Record<string, CommentEntry[]>;
 	altText: Record<string, AltTextEntry>;
+	/** Marks that are gone from the text, and since when (`pruneScriptNotes`). */
+	removed: Record<string, number>;
 	ideas: IdeaCard[];
 }
 
-const EMPTY: ScriptNotesFile = { version: 1, comments: {}, altText: {}, ideas: [] };
+const EMPTY: ScriptNotesFile = { version: 1, comments: {}, altText: {}, removed: {}, ideas: [] };
 
 type ProjectRef = { root: string; name: string };
 
@@ -123,7 +125,10 @@ function parseScriptNotesFile(text: string): ScriptNotesFile {
 				altText[id] = { id: typeof e.id === 'string' ? e.id : id, options, activeIndex, acceptedIndex };
 			}
 		}
-		return { version: 1, comments, altText, ideas: parseIdeas(raw.ideas) };
+		const removed = Object.fromEntries(
+			Object.entries(raw.removed ?? {}).filter((entry): entry is [string, number] => typeof entry[1] === 'number')
+		);
+		return { version: 1, comments, altText, removed, ideas: parseIdeas(raw.ideas) };
 	} catch {
 		return EMPTY;
 	}
@@ -196,15 +201,8 @@ export interface UnresolvedCommentRow {
 	unresolvedEntries: CommentEntry[];
 }
 
-/** Comment spans with at least one still-unresolved reply — the same "needs
- *  attention" filter driving the persistent span highlight (fountain-field.tsx/
- *  markdown-field.tsx/fountain.ts), surfaced as a browsable list instead of a
- *  passive color. A fully-resolved thread (or an id with no sidecar entry at
- *  all yet) is left out — the whole point of this list is finding what's NOT
- *  done. Shared by the Script view's own Comments browser panel and Book's
- *  (script-view.tsx / book-view.tsx, both via `annotation-popover.tsx`'s
- *  `CommentsBrowserPanel`) — pulled out here once Book needed the identical
- *  logic, rather than a second copy. */
+/** Every passage whose comment still has something open, for the side panel (writer-
+ *  panel.tsx) of all writing pages. */
 export function unresolvedCommentRows(text: string, comments: Record<string, CommentEntry[]>): UnresolvedCommentRow[] {
 	return findAnnotationSpans(text)
 		.filter((s) => s.kind === 'comment')
@@ -232,20 +230,20 @@ export function undecidedAltRows(text: string, altText: Record<string, AltTextEn
 		.map((s) => ({ span: s, excerpt: annotationExcerpt(text, s) }));
 }
 
-/** Drops every comment/alt-text entry whose marker id is no longer live in
- *  `text` — deleting a marked span needs no handling of its own; this clears
- *  the orphaned sidecar data afterwards. */
+const KEEP_REMOVED_MS = 30 * 24 * 60 * 60 * 1000;
+
+/** Drops the comments and wordings whose marks have been gone from `text` for a month.
+ *  Until then an undo, or the passage pasted somewhere else, finds them as they were. */
 export function pruneScriptNotes(app: App, project: ProjectRef, text: string): void {
-	const liveIds = liveAnnotationIds(text);
-	const live = <T>(entries: Record<string, T>): Record<string, T> =>
-		Object.fromEntries(Object.entries(entries).filter(([id]) => liveIds.has(id)));
+	const live = liveAnnotationIds(text);
 	void mutateScriptNotes(app, project, (notes) => {
-		const comments = live(notes.comments);
-		const altText = live(notes.altText);
-		const touched =
-			Object.keys(comments).length !== Object.keys(notes.comments).length ||
-			Object.keys(altText).length !== Object.keys(notes.altText).length;
-		return touched ? { ...notes, comments, altText } : notes;
+		const now = Date.now();
+		const gone = [...Object.keys(notes.comments), ...Object.keys(notes.altText)].filter((id) => !live.has(id));
+		const since = Object.fromEntries(gone.map((id) => [id, notes.removed[id] ?? now]));
+		const kept = <T>(entries: Record<string, T>): Record<string, T> =>
+			Object.fromEntries(Object.entries(entries).filter(([id]) => !(now - since[id] > KEEP_REMOVED_MS)));
+		const next = { ...notes, comments: kept(notes.comments), altText: kept(notes.altText), removed: kept(since) };
+		return JSON.stringify(next) === JSON.stringify(notes) ? notes : next;
 	});
 }
 
@@ -280,16 +278,12 @@ export function toggleCommentResolved(notes: ScriptNotesFile, id: string, index:
 	});
 }
 
-/** Removes one reply; an emptied thread drops its whole `comments[id]` key. */
+/** Removes one reply, never the last: that one goes with the comment's marks, which an undo
+ *  can bring back (`pruneScriptNotes`). */
 export function removeCommentEntry(notes: ScriptNotesFile, id: string, index: number): ScriptNotesFile {
 	const list = notes.comments[id];
-	if (!list || index < 0 || index >= list.length) return notes;
-	const next = list.filter((_, i) => i !== index);
-	if (next.length === 0) {
-		const { [id]: _dropped, ...rest } = notes.comments;
-		return { ...notes, comments: rest };
-	}
-	return { ...notes, comments: { ...notes.comments, [id]: next } };
+	if (!list || list.length < 2) return notes;
+	return { ...notes, comments: { ...notes.comments, [id]: list.filter((_, i) => i !== index) } };
 }
 
 /** Appends a new, unresolved reply to the thread. */
@@ -353,16 +347,20 @@ export function cycleAltOption(notes: ScriptNotesFile, id: string): ScriptNotesF
 /** Copies `live` (the span's current document text) into the active option
  *  when it differs. The active option is normally edited by hand right in
  *  the document, and the sidecar only learns of it here — so every swap
- *  away from the active option runs this first, or the edit is lost. */
+ *  away from the active option runs this first, or the edit is lost.
+ *  Another option's words mean that one stands there: a swap was undone. */
 export function syncActiveAltOption(notes: ScriptNotesFile, id: string, live: string | null): ScriptNotesFile {
 	const cur = notes.altText[id];
 	if (!cur || live === null || live === cur.options[cur.activeIndex]) return notes;
-	return setAltOptionText(notes, id, cur.activeIndex, live);
+	const back = cur.options.indexOf(live);
+	return back < 0
+		? setAltOptionText(notes, id, cur.activeIndex, live)
+		: pickAltOption(notes, id, back, cur.acceptedIndex === back);
 }
 
 /** Deletes one option, renumbering `activeIndex`/`acceptedIndex` past it.
- *  Deleting down to one survivor drops the entry and returns that survivor's
- *  text as `strippedTo` — the caller unwraps the span to it. */
+ *  With only one left the entry stays as it was and that one's text comes back as
+ *  `strippedTo`: the caller unwraps the span to it, and an undo has both again. */
 export function deleteAltOption(
 	notes: ScriptNotesFile,
 	id: string,
@@ -372,7 +370,7 @@ export function deleteAltOption(
 	if (!cur || cur.options.length <= 1 || index < 0 || index >= cur.options.length) return { notes, strippedTo: null };
 	const options = cur.options.slice();
 	options.splice(index, 1);
-	if (options.length <= 1) return { notes: dropAltText(notes, id), strippedTo: options[0] ?? '' };
+	if (options.length <= 1) return { notes, strippedTo: options[0] ?? '' };
 	let activeIndex = cur.activeIndex;
 	if (index === activeIndex) activeIndex = Math.min(index, options.length - 1);
 	else if (index < activeIndex) activeIndex -= 1;
@@ -408,10 +406,8 @@ export interface AnnotationIO {
 export function useAnnotationHandlers(plugin: LoomLoomPlugin, project: ProjectRef | null, io: AnnotationIO) {
 	const scriptNotes = useScriptNotes(plugin, project);
 	const [openComment, setOpenComment] = useState<{ id: string; rect: DOMRect } | null>(null);
-	/** Threads that got a reply this session — `scriptNotes` only catches up
-	 *  after the sidecar's write + file-watch round trip, so closing the
-	 *  popover right after replying must not read the thread as empty. */
-	const commentsWithNewEntryRef = useRef<Set<string>>(new Set());
+	/** Comments marked here that have no words yet. */
+	const wordless = useRef(new Set<string>());
 	const altQueue = useRef<Promise<unknown>>(Promise.resolve());
 
 	const mutate = (fn: (notes: ScriptNotesFile) => ScriptNotesFile) =>
@@ -433,28 +429,33 @@ export function useAnnotationHandlers(plugin: LoomLoomPlugin, project: ProjectRe
 		});
 
 	const handleOpenComment = (id: string, rect: DOMRect) => setOpenComment({ id, rect });
-	/** Closing a thread nothing was ever added to abandons the comment: its
-	 *  freshly inserted markers come back out of the document. */
+	const handleCommentMarked = (id: string) => void wordless.current.add(id);
+	/** A new comment closed with nothing written in it is abandoned: its marks come back
+	 *  out of the text. Others without words stay, since those may still be on their way
+	 *  from another machine. */
 	const handleCloseComment = () => {
-		if (openComment && !commentsWithNewEntryRef.current.has(openComment.id) && !scriptNotes.comments[openComment.id]) {
-			void io.stripMarkers(openComment.id);
-		}
+		if (openComment && wordless.current.delete(openComment.id)) void io.stripMarkers(openComment.id);
 		setOpenComment(null);
 	};
 	const handleSaveCommentEntry = (id: string, index: number, text: string) =>
 		void mutate((notes) => setCommentText(notes, id, index, text));
 	const handleToggleCommentResolved = (id: string, index: number) =>
 		void mutate((notes) => toggleCommentResolved(notes, id, index));
-	/** Deleting a thread's last reply strips its markers too, and closes the
-	 *  popover — there's nothing left in the document to reply to. */
-	const handleDeleteCommentEntry = (id: string, index: number) =>
-		void mutate((notes) => removeCommentEntry(notes, id, index)).then((next) => {
-			if (next.comments[id]) return;
+	/** Deleting a thread's last reply takes the comment's marks out of the text, and
+	 *  closes the popover. */
+	const handleDeleteCommentEntry = (id: string, index: number) => {
+		let last = false;
+		void mutate((notes) => {
+			last = (notes.comments[id]?.length ?? 0) < 2;
+			return removeCommentEntry(notes, id, index);
+		}).then(() => {
+			if (!last) return;
 			void io.stripMarkers(id);
 			setOpenComment((prev) => (prev && prev.id === id ? null : prev));
 		});
+	};
 	const handleAddCommentReply = (id: string, text: string) => {
-		commentsWithNewEntryRef.current.add(id);
+		wordless.current.delete(id);
 		void mutate((notes) => addCommentReply(notes, id, text));
 	};
 
@@ -473,20 +474,18 @@ export function useAnnotationHandlers(plugin: LoomLoomPlugin, project: ProjectRe
 	};
 	/** Left-click cycle. `outgoing` is passed only by a field that already
 	 *  swapped its own document (Book's editable `MarkdownField`). */
-	const handleCycleAlt = (id: string, outgoing?: string) =>
-		void swapAlt(id, (notes) => cycleAltOption(notes, id), outgoing);
+	const handleCycleAlt = (id: string, outgoing?: string) => {
+		// A single wording has no next one; the dialog can add it.
+		if ((scriptNotes.altText[id]?.options.length ?? 0) < 2) handleOpenAltMenu(id);
+		else void swapAlt(id, (notes) => cycleAltOption(notes, id), outgoing);
+	};
+	/** An undo or redo put another of the wordings into the text. */
+	const handleAltUndone = (id: string, live: string) =>
+		void runAlt(() => mutate((notes) => syncActiveAltOption(notes, id, live)));
 	const handleDraftAlt = (id: string, index: number) =>
 		void swapAlt(id, (notes) => pickAltOption(notes, id, index, false));
 	const handleAcceptAlt = (id: string, index: number) =>
 		void swapAlt(id, (notes) => pickAltOption(notes, id, index, true));
-	/** An option's wording edited in `AltTextModal` — the document follows
-	 *  when it's the active one. */
-	const handleEditAltOption = (id: string, index: number, text: string) =>
-		void runAlt(async () => {
-			const next = await mutate((notes) => setAltOptionText(notes, id, index, text));
-			if (next.altText[id]?.activeIndex === index) await io.replaceAlt(id, text);
-		});
-	const handleAddAltOption = (id: string, text: string) => void mutate((notes) => addAltOption(notes, id, text));
 	/** Deleting down to one option unwraps the span to the survivor's wording
 	 *  and drops the entry; `undefined` tells `AltTextModal` to close. */
 	const handleDeleteAltOption = (id: string, index: number) =>
@@ -513,16 +512,24 @@ export function useAnnotationHandlers(plugin: LoomLoomPlugin, project: ProjectRe
 	const handleOpenAltMenu = (id: string) =>
 		void runAlt(async () => {
 			const live = await io.liveAltText(id);
-			const entry = syncActiveAltOption(scriptNotes, id, live).altText[id];
-			if (!entry) return;
+			if (live === null) return;
+			// Marks whose wordings aren't here (on their way from another machine, or lost)
+			// have the one in the text, saved once anything is done with it.
+			const saved = (notes: ScriptNotesFile) => (notes.altText[id] ? notes : startAltText(notes, id, live));
+			const entry = syncActiveAltOption(saved(await mutate((notes) => notes)), id, live).altText[id];
 			new AltTextModal(plugin.app, {
 				options: entry.options,
 				activeIndex: entry.activeIndex,
 				acceptedIndex: entry.acceptedIndex,
 				onDraft: (index) => handleDraftAlt(id, index),
 				onAccept: (index) => handleAcceptAlt(id, index),
-				onEditOption: (index, text) => handleEditAltOption(id, index, text),
-				onAddOption: (text) => handleAddAltOption(id, text),
+				// The text follows when it's the wording shown there.
+				onEditOption: (index, text) =>
+					void runAlt(async () => {
+						const next = await mutate((notes) => setAltOptionText(saved(notes), id, index, text));
+						if (next.altText[id].activeIndex === index) await io.replaceAlt(id, text);
+					}),
+				onAddOption: (text) => void mutate((notes) => addAltOption(saved(notes), id, text)),
 				onDeleteOption: (index) => handleDeleteAltOption(id, index),
 			}).open();
 		});
@@ -532,6 +539,7 @@ export function useAnnotationHandlers(plugin: LoomLoomPlugin, project: ProjectRe
 		openComment,
 		setOpenComment,
 		handleOpenComment,
+		handleCommentMarked,
 		handleCloseComment,
 		handleSaveCommentEntry,
 		handleToggleCommentResolved,
@@ -539,11 +547,7 @@ export function useAnnotationHandlers(plugin: LoomLoomPlugin, project: ProjectRe
 		handleAddCommentReply,
 		handleCreateAlt,
 		handleCycleAlt,
-		handleDraftAlt,
-		handleAcceptAlt,
-		handleEditAltOption,
-		handleAddAltOption,
-		handleDeleteAltOption,
+		handleAltUndone,
 		handleOpenAltMenu,
 	};
 }

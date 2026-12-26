@@ -1,4 +1,4 @@
-import { Menu, Notice, ViewStateResult, debounce, setTooltip } from 'obsidian';
+import { Menu, ViewStateResult, debounce, setTooltip } from 'obsidian';
 import {
 	CSSProperties,
 	MouseEvent as ReactMouseEvent,
@@ -45,10 +45,10 @@ import {
 	entityPlural,
 } from '../types';
 import type { LoomTextSize, SavedGraphView } from '../settings';
-import { ConfirmModal, CreateEntityModal, TextInputModal, createMenu, deleteEntityNote } from '../project';
+import { ConfirmModal, CreateEntityModal, TextInputModal, createMenu, deleteEntityNote, setLink } from '../project';
 import { deleteEntity, deleteEntityMessage } from './script-view';
 import { extractLinkpath, linkTargetOf } from '../indexer';
-import { appendLoomList, fmValue, involveInFirstNote, newNoteEntry, setLoomKey, withoutRelationships, writeFmAt } from '../fm';
+import { appendLoomList, editLoomList, fmValue, involveInFirstNote, newNoteEntry, setLoomKey, withoutRelationships, writeFmAt } from '../fm';
 import { GraphLayout, LayoutNode, computeGraphLayout } from '../graph/layout';
 import { EdgeRoute, Pt, edgeEndDirs, edgePath, edgeXRange } from '../graph/routing';
 import { GraphSidePanel, PANEL_MAX, PANEL_MIN } from '../graph/side-panel';
@@ -77,8 +77,9 @@ import {
 import { TutorialStep, advanceTutorial, currentTutorialStep } from '../tutorial';
 import { recordLabel } from '../display';
 import { GhostCursor, TimelineMode, TimelineStrip } from './timeline-strip';
-import { resolveProject, useIndexVersion } from './hooks';
-import { features, projectRoleType, projectTypes, roleOf } from '../project-kind';
+import { makeSublocation } from './entity-menu';
+import { PerProject, resolveProject, useIndexVersion, usePageKeys } from './hooks';
+import { features, isInvolvableType, projectRoleType, projectTypes, questAnchorType } from '../project-kind';
 import { t, tn } from '../i18n';
 
 type Camera = GraphCamera;
@@ -131,7 +132,11 @@ export class GraphView extends LoomReactView {
 	}
 
 	protected renderReact(): ReactElement {
-		return <Graph key={this.projectRoot ?? ''} view={this} projectRoot={this.projectRoot} />;
+		return (
+			<PerProject indexer={this.plugin.indexer} root={this.projectRoot}>
+				<Graph view={this} projectRoot={this.projectRoot} />
+			</PerProject>
+		);
 	}
 }
 
@@ -557,6 +562,10 @@ const GraphNode = memo(function GraphNode({
 	);
 });
 
+/** Pinned notes by path, each with its place in the world. */
+type Pins = Readonly<Record<string, Pt>>;
+const NO_PINS: Pins = {};
+
 function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | null }) {
 	const plugin = view.plugin;
 	const version = useIndexVersion(plugin.indexer);
@@ -591,7 +600,7 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 		// layerKey stands in for the order array (mutated in place by settings).
 		[
 			plugin.indexer,
-			version,
+			plugin.indexer.shapeVersion,
 			project,
 			layerKey,
 			plugin.settings.graphLineGap,
@@ -614,7 +623,7 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 			seen.add(p);
 			for (const n of fullLayout.neighbors.get(p) ?? []) seen.add(n);
 		}
-		return seen;
+		return seen.size > 0 ? seen : null;
 	}, [pickedPaths, fullLayout, plugin]);
 
 	// In "separate graph" mode the picked subgraph is laid out on its own;
@@ -631,51 +640,56 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 		plugin.settings.nodeSizes[n.record.type] ?? RADII[n.kind];
 
 	const [selected, setSelected] = useState<string | null>(null);
-	// Pinned nodes: id → the WORLD position they're locked at. A pinned node holds
-	// that spot on the canvas (scrolling with the camera like any node, so it can
-	// go off-screen — an edge indicator then points to it) instead of following
-	// the force layout. Because the world position is fixed, its edges route with
-	// the normal fan geometry (diagonal tips, no home-anchored arch). Right-click
-	// toggles a pin (also mid-drag — see the drag contextmenu handler).
-	const [pinned, setPinned] = useState<Map<string, { wx: number; wy: number }>>(() => {
-		const stored = project ? plugin.settings.graphPins[project.root] : undefined;
-		const m = new Map<string, { wx: number; wy: number }>();
-		if (stored) for (const [path, p] of Object.entries(stored)) m.set(path, { wx: p.x, wy: p.y });
-		return m;
-	});
-	const pinnedRef = useRef(pinned);
-	pinnedRef.current = pinned;
-	// Persist pins per project so they survive restarts (discrete changes only —
-	// pin/unpin/reposition — never per-frame, so a plain save is fine).
-	useEffect(() => {
+	/** Saves what this graph keeps in the settings (null = nothing). It's read from
+	 *  there on every draw: the settings follow renamed notes, and other tabs of
+	 *  this graph write there too. */
+	const keep = <T,>(store: Record<string, T>, value: T | null) => {
 		if (!project) return;
-		if (pinned.size === 0) delete plugin.settings.graphPins[project.root];
-		else
-			plugin.settings.graphPins[project.root] = Object.fromEntries(
-				[...pinned].map(([id, p]) => [id, { x: p.wx, y: p.wy }])
-			);
+		if (value === null) delete store[project.root];
+		else store[project.root] = value;
 		void plugin.saveSettings();
-	}, [pinned, project, plugin]);
+		setTick((n) => n + 1);
+	};
+	/** Pinned nodes and the place in the world each is locked at. A pinned node
+	 *  holds that spot on the canvas (scrolling with the camera like any node, so it
+	 *  can go off-screen — an edge indicator then points to it) instead of following
+	 *  the force layout. Because the world position is fixed, its edges route with
+	 *  the normal fan geometry (diagonal tips, no home-anchored arch). Right-click
+	 *  toggles a pin (also mid-drag — see the drag contextmenu handler). */
+	const pinsNow = (): Pins => (project && plugin.settings.graphPins[project.root]) ?? NO_PINS;
+	const pinned = pinsNow();
+	const pinCount = Object.keys(pinned).length;
+	const setPins = (next: Pins) => keep(plugin.settings.graphPins, Object.keys(next).length > 0 ? next : null);
+	// What's selected and in focus follows a renamed note and lets a deleted one go.
+	useEffect(() => {
+		const { vault } = plugin.app;
+		const follow = (from: string, to: string | null) => {
+			setSelected((cur) => (cur === from ? to : cur));
+			setPickedPaths((cur) =>
+				cur.has(from) ? new Set([...cur].flatMap((p) => (p !== from ? [p] : to !== null ? [to] : []))) : cur
+			);
+		};
+		const refs = [
+			vault.on('rename', (file, oldPath) => follow(oldPath, file.path)),
+			vault.on('delete', (file) => follow(file.path, null)),
+		];
+		return () => refs.forEach((ref) => vault.offref(ref));
+	}, [plugin]);
 	/** Render order: pinned nodes last, so they sit on top of the graph.
 	 *  `layout.nodes`/`pinned` only change on an actual layout/pin update, not
 	 *  on every drag/spring/animation-tick re-render, so sorting here (instead
 	 *  of inline in the JSX) skips re-sorting on every one of those frames. */
 	const renderNodes = useMemo(
-		() => [...layout.nodes].sort((a, b) => (pinned.has(a.id) ? 1 : 0) - (pinned.has(b.id) ? 1 : 0)),
+		() => [...layout.nodes].sort((a, b) => (a.id in pinned ? 1 : 0) - (b.id in pinned ? 1 : 0)),
 		[layout.nodes, pinned]
 	);
 	// Esc clears the selection, then (on a second press) any pins. Right-click
 	// focus otherwise needs an empty-space click to dismiss.
-	useEffect(() => {
-		const onKey = (e: KeyboardEvent) => {
-			if (e.key !== 'Escape') return;
-			if (selected) setSelected(null);
-			else unpinAllRef.current();
-		};
-		const ownerDoc = wrapRef.current?.doc ?? activeDocument;
-		ownerDoc.addEventListener('keydown', onKey);
-		return () => ownerDoc.removeEventListener('keydown', onKey);
-	}, [selected]);
+	usePageKeys(view, (e) => {
+		if (e.key !== 'Escape') return;
+		if (selected) setSelected(null);
+		else unpinAllRef.current();
+	});
 	/** Graph search: matching nodes highlight, everything else dims. */
 	const [search, setSearch] = useState('');
 	/** Graph filter: unticked types are dimmed or hidden per the eye mode. */
@@ -697,19 +711,12 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 	// Custom views: named snapshots of filter + focus + pins the user flips
 	// between. The list lives per project in settings; the popover switcher is
 	// in the header.
-	const [views, setViews] = useState<SavedGraphView[]>(() =>
-		project ? plugin.settings.graphViews[project.root] ?? [] : []
-	);
+	const viewsNow = (): SavedGraphView[] => (project && plugin.settings.graphViews[project.root]) ?? [];
+	const views = viewsNow();
+	const setViews = (next: SavedGraphView[]) => keep(plugin.settings.graphViews, next.length > 0 ? next : null);
 	const [viewsOpen, setViewsOpen] = useState(false);
 	const viewsRef = useRef<HTMLDivElement>(null);
 	useCloseOnOutsideClick(viewsRef, viewsOpen, () => setViewsOpen(false));
-	const persistViews = (next: SavedGraphView[]) => {
-		setViews(next);
-		if (!project) return;
-		if (next.length === 0) delete plugin.settings.graphViews[project.root];
-		else plugin.settings.graphViews[project.root] = next;
-		void plugin.saveSettings();
-	};
 	/** Applies a saved view: restores its filter, focus and pins in one shot. */
 	const applyView = (v: SavedGraphView) => {
 		setFilterTypes(new Set(v.filterTypes));
@@ -717,11 +724,16 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 		setSelected(null);
 		setPickedPaths(new Set(v.focus.filter((p) => plugin.indexer.get(p))));
 		setPickSeparate(v.focusSeparate);
-		const m = new Map<string, { wx: number; wy: number }>();
-		for (const [path, p] of Object.entries(v.pins)) m.set(path, { wx: p.x, wy: p.y });
-		setPinned(m);
+		setPins({ ...v.pins });
 		setViewsOpen(false);
 	};
+	const currentView = () => ({
+		filterTypes: [...filterTypes],
+		filterMode,
+		focus: [...pickedPaths],
+		focusSeparate: pickSeparate,
+		pins: { ...pinsNow() },
+	});
 	/** Snapshots the current filter/focus/pins into a new named view. */
 	const saveCurrentAsView = () => {
 		new TextInputModal(plugin.app, {
@@ -729,16 +741,8 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 			placeholder: t('view.graph.viewNamePlaceholder'),
 			cta: t('project.common.save'),
 			onSubmit: (name) => {
-				const snapshot: SavedGraphView = {
-					id: `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`,
-					name,
-					filterTypes: [...filterTypes],
-					filterMode,
-					focus: [...pickedPaths],
-					focusSeparate: pickSeparate,
-					pins: Object.fromEntries([...pinned].map(([id, p]) => [id, { x: p.wx, y: p.wy }])),
-				};
-				persistViews([...views, snapshot]);
+				const id = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+				setViews([...viewsNow(), { id, name, ...currentView() }]);
 			},
 		}).open();
 	};
@@ -747,7 +751,7 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 			title: t('view.graph.renameViewTitle'),
 			initial: v.name,
 			cta: t('view.list.rename'),
-			onSubmit: (name) => persistViews(views.map((x) => (x.id === v.id ? { ...x, name } : x))),
+			onSubmit: (name) => setViews(viewsNow().map((x) => (x.id === v.id ? { ...x, name } : x))),
 		}).open();
 	};
 	const deleteView = (v: SavedGraphView) => {
@@ -755,27 +759,13 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 			plugin.app,
 			t('view.graph.deleteViewTitle'),
 			t('view.graph.deleteViewConfirm', { name: v.name }),
-			() => persistViews(views.filter((x) => x.id !== v.id)),
+			() => setViews(viewsNow().filter((x) => x.id !== v.id)),
 			t('project.common.delete')
 		).open();
 	};
 	/** Overwrites an existing view with the current graph state. */
-	const updateView = (v: SavedGraphView) => {
-		persistViews(
-			views.map((x) =>
-				x.id === v.id
-					? {
-							...x,
-							filterTypes: [...filterTypes],
-							filterMode,
-							focus: [...pickedPaths],
-							focusSeparate: pickSeparate,
-							pins: Object.fromEntries([...pinned].map(([id, p]) => [id, { x: p.wx, y: p.wy }])),
-						}
-					: x
-			)
-		);
-	};
+	const updateView = (v: SavedGraphView) =>
+		setViews(viewsNow().map((x) => (x.id === v.id ? { ...x, ...currentView() } : x)));
 
 	// "Animate graph": replay node-creation history — nodes pop in (scale spring)
 	// in `loomCreated` order while the force layout re-runs on the growing subset
@@ -864,6 +854,8 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 	const panRef = useRef<PanState | null>(null);
 	const springRaf = useRef(0);
 	const cameraAnim = useCameraAnimation(cameraRef, setCamera);
+	/** A fit was asked for while the page had no size to fit anything into. */
+	const fitOwed = useRef(false);
 
 	// Track the viewport size (also fires when the side panel mounts/unmounts).
 	useEffect(() => {
@@ -900,7 +892,9 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 
 	const fitPoints = (pts: { x: number; y: number }[]) => {
 		const el = wrapRef.current;
-		const cam = el ? fitCamera(pts, el.clientWidth, el.clientHeight, MIN_ZOOM) : null;
+		fitOwed.current = !hasRoom(el);
+		if (!hasRoom(el)) return;
+		const cam = fitCamera(pts, el.clientWidth, el.clientHeight, MIN_ZOOM);
 		if (cam) animateCamera(cam);
 	};
 	const fitNodes = (nodes: LayoutNode[]) => fitPoints(nodes.map((n) => ({ x: n.x, y: n.y })));
@@ -1038,44 +1032,28 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 		const drag = dragRef.current;
 		if (drag && drag.moved && drag.id === n.id) return { x: drag.worldX, y: drag.worldY };
 		// A pinned node holds a fixed WORLD position (locked on the canvas).
-		const pin = pinned.get(n.id);
-		if (pin) return { x: pin.wx, y: pin.wy };
+		const pin = pinned[n.id];
+		if (pin) return pin;
 		const d = dispRef.current.get(n.id);
 		return { x: n.x + (d?.dx ?? 0), y: n.y + (d?.dy ?? 0) };
 	};
 
 	/** Locks a node at a world position. */
-	const pinNodeAt = (id: string, wx: number, wy: number) =>
-		setPinned((cur) => {
-			const next = new Map(cur);
-			next.set(id, { wx, wy });
-			return next;
-		});
+	const pinNodeAt = (id: string, x: number, y: number) => setPins({ ...pinsNow(), [id]: { x, y } });
 	/** Unpins `node` and eases it back to its force-layout home — seeds the
 	 *  drag/pin spot as a displacement so it springs from there instead of
 	 *  jumping; without this, a just-dismissed pin sits frozen in place until
 	 *  some unrelated interaction happens to wake the spring loop. */
 	const unpinNode = (node: LayoutNode) => {
-		const pin = pinnedRef.current.get(node.id);
-		if (pin) {
-			dispRef.current.set(node.id, {
-				dx: pin.wx - node.x,
-				dy: pin.wy - node.y,
-				vx: 0,
-				vy: 0,
-				dragging: false,
-			});
-			startSpring();
-		}
-		setPinned((cur) => {
-			const next = new Map(cur);
-			next.delete(node.id);
-			return next;
-		});
+		const { [node.id]: pin, ...rest } = pinsNow();
+		if (!pin) return;
+		dispRef.current.set(node.id, { dx: pin.x - node.x, dy: pin.y - node.y, vx: 0, vy: 0, dragging: false });
+		startSpring();
+		setPins(rest);
 	};
 	/** Right-click toggles a node's pin: off if pinned, else locked where it is. */
 	const togglePin = (node: LayoutNode) => {
-		if (pinnedRef.current.has(node.id)) {
+		if (node.id in pinsNow()) {
 			unpinNode(node);
 			return;
 		}
@@ -1085,22 +1063,16 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 	/** Clears every pin, easing each node back to its force home (same seed +
 	 *  spring as a single unpin, so cleared nodes don't stick at the pinned spot). */
 	const unpinAll = () => {
-		const pins = pinnedRef.current;
-		if (pins.size === 0) return;
+		const pins = Object.entries(pinsNow());
+		if (pins.length === 0) return;
 		for (const [id, pin] of pins) {
 			const node = nodeById.get(id);
 			if (node) {
-				dispRef.current.set(id, {
-					dx: pin.wx - node.x,
-					dy: pin.wy - node.y,
-					vx: 0,
-					vy: 0,
-					dragging: false,
-				});
+				dispRef.current.set(id, { dx: pin.x - node.x, dy: pin.y - node.y, vx: 0, vy: 0, dragging: false });
 			}
 		}
 		startSpring();
-		setPinned(new Map());
+		setPins({});
 	};
 	const unpinAllRef = useRef(unpinAll);
 	unpinAllRef.current = unpinAll;
@@ -1177,7 +1149,7 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 			const drag = dragRef.current;
 			if (!drag || drag.id !== node.id || drag.moved) return;
 			drag.held = true;
-			if (drag.touch && pinnedRef.current.has(node.id)) {
+			if (drag.touch && node.id in pinsNow()) {
 				unpinNode(node);
 				return;
 			}
@@ -1332,7 +1304,7 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 			if (target) {
 				startSpring();
 				onNodeDrop(drag.node, target, { x: e.clientX, y: e.clientY });
-			} else if (pinnedRef.current.has(drag.id)) {
+			} else if (drag.id in pinsNow()) {
 				// A pinned node just gets re-pinned at its new world spot (no
 				// spring-back, no reorder-persist) — dragging repositions the pin.
 				pinNodeAt(drag.id, drag.worldX, drag.worldY);
@@ -1445,22 +1417,10 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 		return from.record.relationships.some((r) => hits(r.linkpath));
 	};
 
-	/** Writes to a node's frontmatter with error reporting. */
-	const writeNodeFm = (node: LayoutNode, apply: (fm: Record<string, unknown>) => void) => {
-		writeFmAt(plugin.app, node.id, apply).catch((err) => {
-			console.error('Loom Loom: failed to update frontmatter', err);
-			new Notice(t('view.entity.common.saveFailed'));
-		});
-	};
-
-	/** Appends a `[[link]]` to `target` onto a link-list key of `node` (a single
-	 *  stored string counts as a one-entry list). */
+	const writeNodeFm = (node: LayoutNode, apply: (fm: Record<string, unknown>) => void) =>
+		void writeFmAt(plugin.app, node.id, apply);
 	const appendLinkTo = (node: LayoutNode, key: string, target: EntityRecord) =>
-		writeNodeFm(node, (fm) => {
-			const raw = fmValue(fm, key);
-			const list: unknown[] = Array.isArray(raw) ? raw : typeof raw === 'string' && raw !== '' ? [raw] : [];
-			setLoomKey(fm, key, [...list, `[[${linkTargetOf(target)}]]`]);
-		});
+		void setLink(plugin, node.id, key, linkTargetOf(target), true);
 
 	/** Involves `other` in the event's first session note (mirrors the entity
 	 *  page's "Add an event" behaviour). */
@@ -1528,7 +1488,8 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 			});
 		}
 
-		const questSession = pair('quest', anchorType);
+		const moment = questAnchorType(project?.config);
+		const questSession = pair('quest', moment);
 		if (questSession) {
 			const { a: quest, b: session } = questSession;
 			const resolve = resolvesFrom(quest);
@@ -1538,7 +1499,7 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 				resolve(quest.record.questReceived) !== session.id
 			) {
 				options.push({
-					title: t('view.graph.setAsReceivedSession'),
+					title: t('view.graph.setAsReceivedSession', { anchor: entityLabel(moment).toLowerCase() }),
 					action: () =>
 						writeNodeFm(quest, (fm) => {
 							setLoomKey(fm, FM.questReceived, link);
@@ -1554,6 +1515,7 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 				options.push({
 					title: t('view.graph.outcomeInSession', {
 						outcome: questOutcomeLabel(outcome),
+						anchor: entityLabel(moment).toLowerCase(),
 					}),
 					action: () =>
 						writeNodeFm(quest, (fm) => {
@@ -1587,66 +1549,51 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 		// (creating one if the event has none). Locations can be BOTH involved
 		// (a place discussed in the event) and a `places` entry (where it
 		// happened, surfaced on the location page), so a location offers both.
-		const eventOther =
-			roleOf(from.record.type) === 'beat' && roleOf(to.record.type) === null
-				? { event: from, other: to }
-				: roleOf(to.record.type) === 'beat' && roleOf(from.record.type) === null
-					? { event: to, other: from }
-					: null;
-		if (eventOther) {
-			const { event, other } = eventOther;
+		const [event, guest] = from.record.type === 'event' ? [from, to] : [to, from];
+		if (event.record.type === 'event' && isInvolvableType(guest.record.type)) {
 			const onNote = (key: 'involved' | 'places') =>
 				event.record.sessionNotes.some((n) =>
 					(key === 'places' ? n.places : [...n.involved, ...n.group]).some(
-						(lp) => plugin.indexer.resolve(lp, event.id)?.path === other.id
+						(lp) => plugin.indexer.resolve(lp, event.id)?.path === guest.id
 					)
 				);
 			if (!onNote('involved')) {
 				options.push({
 					title: t('view.graph.involveInEvent'),
-					action: () => addToEventNote(event, other, 'involved'),
+					action: () => addToEventNote(event, guest, 'involved'),
 				});
 			}
-			if (other.record.type === 'location' && !onNote('places')) {
+			if (guest.record.type === 'location' && !onNote('places')) {
 				options.push({
 					title: t('view.graph.addAsPlace'),
-					action: () => addToEventNote(event, other, 'places'),
+					action: () => addToEventNote(event, guest, 'places'),
 				});
 			}
 		}
 
-		// Any node ↔ session: offer a session note on the non-session side
-		// (empty text, filled in on its page) alongside the generic relationship;
-		// a PC also gets "Mark as attending" (the session's attendance list).
-		const sessionPair =
-			roleOf(from.record.type) === 'anchor' && roleOf(to.record.type) !== 'anchor'
-				? { session: from, other: to }
-				: roleOf(to.record.type) === 'anchor' && roleOf(from.record.type) !== 'anchor'
-					? { session: to, other: from }
-					: null;
-		if (sessionPair) {
-			const { session, other } = sessionPair;
-			if (
-				other.record.type === 'character' &&
-				other.record.loomTags.includes(PC_TAG) &&
-				!session.record.attendance.some(
-					(lp) => plugin.indexer.resolve(lp, session.id)?.path === other.id
-				)
-			) {
+		const pcSession = pair('character', 'session');
+		if (pcSession) {
+			const { a: pc, b: session } = pcSession;
+			const resolve = resolvesFrom(session);
+			if (pc.record.loomTags.includes(PC_TAG) && !session.record.attendance.some((lp) => resolve(lp) === pc.id)) {
 				options.push({
 					title: t('view.graph.markAsAttending'),
-					action: () =>
-						appendLinkTo(session, FM.attendance, other.record),
+					action: () => appendLinkTo(session, FM.attendance, pc.record),
 				});
 			}
-			const has = other.record.sessionNotes.some(
-				(n) => n.session !== null && plugin.indexer.resolve(n.session, other.id)?.path === session.id
-			);
-			if (!has) {
+		}
+
+		// Event ↔ session: a session note on the event (empty, filled in on its
+		// page) puts it there. Only events show session notes of their own.
+		const eventSession = pair('event', 'session');
+		if (eventSession) {
+			const { a: held, b: session } = eventSession;
+			const resolve = resolvesFrom(held);
+			if (!held.record.sessionNotes.some((n) => n.session !== null && resolve(n.session) === session.id)) {
 				options.push({
 					title: t('view.graph.addSessionNote'),
 					action: () =>
-						writeNodeFm(other, (fm) =>
+						writeNodeFm(held, (fm) =>
 							appendLoomList(fm, FM.sessionNotes, newNoteEntry(`[[${linkTargetOf(session.record)}]]`))
 						),
 				});
@@ -1657,7 +1604,7 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 		// the target (its whole child hierarchy moves along), unless that's
 		// already its parent or it would create a cycle; the generic
 		// relationship below stays the alternative.
-		if (from.record.type === 'location' && to.record.type === 'location') {
+		if (project && from.record.type === 'location' && to.record.type === 'location') {
 			const parentPathOf = (r: EntityRecord): string | undefined =>
 				r.parentLocation !== null
 					? plugin.indexer.resolve(r.parentLocation, r.path)?.path
@@ -1670,9 +1617,7 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 				options.push({
 					title: t('view.graph.makeSublocationOf', { name: toLabel }),
 					action: () =>
-						writeNodeFm(from, (fm) => {
-							setLoomKey(fm, FM.parentLocation, `[[${linkTargetOf(to.record)}]]`);
-						}),
+						void makeSublocation(plugin, project, from.record, linkTargetOf(to.record)),
 				});
 			}
 		}
@@ -1732,23 +1677,18 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 	const removeConnection = async (node: LayoutNode, other: LayoutNode) => {
 		const resolvesToOther = (linkpath: string) =>
 			plugin.indexer.resolve(linkpath, node.id)?.path === other.id;
-		try {
-			await writeFmAt(plugin.app, node.id, (fm) => {
-				const cur = fmValue(fm, FM.relationships);
-				if (!Array.isArray(cur)) return;
-				setLoomKey(
-					fm,
-					FM.relationships,
-					withoutRelationships(cur, (target) => {
+		await writeFmAt(
+			plugin.app,
+			node.id,
+			(fm) =>
+				editLoomList(fm, FM.relationships, (list) =>
+					withoutRelationships(list, (target) => {
 						const linkpath = extractLinkpath(target);
 						return linkpath !== null && resolvesToOther(linkpath);
 					})
-				);
-			});
-		} catch (err) {
-			console.error('Loom Loom: failed to remove connection', err);
-			new Notice(t('view.graph.couldNotRemoveConnection'));
-		}
+				),
+			t('view.graph.couldNotRemoveConnection')
+		);
 	};
 
 	// --- Background pan (any mouse button) ------------------------------------
@@ -1902,11 +1842,12 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 	);
 
 	// Opens on the whole graph when there's no camera to come back to, or the
-	// remembered one looks at empty space (notes added or removed since).
+	// remembered one looks at empty space (notes added or removed since). The same
+	// when it comes back from the background, where a replay had nothing to fit into.
 	const opened = useRef(false);
 	useEffect(() => {
 		const el = wrapRef.current;
-		if (opened.current || !hasRoom(el) || layout.nodes.length === 0) return;
+		if ((opened.current && !fitOwed.current) || !hasRoom(el) || layout.nodes.length === 0) return;
 		opened.current = true;
 		const c = cameraRef.current;
 		const inView = (n: LayoutNode) => {
@@ -1915,7 +1856,7 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 			return x > 0 && x < el.clientWidth && y > 0 && y < el.clientHeight;
 		};
 		const neverMoved = c.k === 1 && c.tx === 0 && c.ty === 0;
-		if (neverMoved || !layout.nodes.some(inView)) fitAll();
+		if (fitOwed.current || neverMoved || !layout.nodes.some(inView)) fitAll();
 	}, [layout, size]);
 
 	// When selecting shrinks the viewport (side panel mounts) or the node sits
@@ -2100,7 +2041,7 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 	};
 	const ghostNode =
 		!ghostOff && tutorialStep === 'graphPin'
-			? layout.nodes.find((n) => (layout.neighbors.get(n.id)?.size ?? 0) > 0 && !pinned.has(n.id) && onScreen(n))
+			? layout.nodes.find((n) => (layout.neighbors.get(n.id)?.size ?? 0) > 0 && !(n.id in pinned) && onScreen(n))
 			: undefined;
 
 	const nothingYet = fullLayout.nodes.length === 0;
@@ -2232,10 +2173,10 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 						/>
 						{tutorialStep === 'graphAnimate' ? <StartCue text={t('tutorial.graphAnimate')} /> : null}
 					</div>
-					{pinned.size > 0 ? (
+					{pinCount > 0 ? (
 						<IconButton
 							icon="pin-off"
-							label={tn('view.graph.clearPinnedNodes', pinned.size)}
+							label={tn('view.graph.clearPinnedNodes', pinCount)}
 							name={t('view.graph.unpinName')}
 							onClick={unpinAll}
 						/>
@@ -2448,7 +2389,7 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 								// indicator (below) points to it — but stays exempt from filter/
 								// pick hiding so pinning keeps it visible when it's on screen.
 								const isDragged = dragRef.current?.id === node.id;
-								const isPinned = pinned.has(node.id);
+								const isPinned = node.id in pinned;
 								const p = pos(node);
 								// Cull on the ACTUAL position, not the layout home: a pinned or
 								// dragged node lives away from its home, so a home-based test
@@ -2543,15 +2484,15 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 						    the viewport (so it never overlaps a still-visible node), a
 						    node-colored dot with a pulsing halo clamps to the screen edge
 						    and its arrow points at the node; clicking pans to center it. */}
-						{!animActive && pinned.size > 0
+						{!animActive && pinCount > 0
 							? (() => {
 									// One shared clock-derived delay so every halo pulses in unison.
 									const haloDelay = -(Date.now() % PIN_PULSE_MS);
-									return [...pinned.entries()].map(([id, pin]) => {
+									return Object.entries(pinned).map(([id, pin]) => {
 									const node = nodeById.get(id);
 									if (!node) return null;
-									const sx = camera.tx + pin.wx * camera.k;
-									const sy = camera.ty + pin.wy * camera.k;
+									const sx = camera.tx + pin.x * camera.k;
+									const sy = camera.ty + pin.y * camera.k;
 									const rk = radiusOf(node) * camera.k;
 									const fullyOff =
 										sx + rk < 0 || sx - rk > size.w || sy + rk < 0 || sy - rk > size.h;
@@ -2577,8 +2518,8 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 												const h = el?.clientHeight ?? size.h;
 												animateCamera({
 													k: camera.k,
-													tx: w / 2 - pin.wx * camera.k,
-													ty: h / 2 - pin.wy * camera.k,
+													tx: w / 2 - pin.x * camera.k,
+													ty: h / 2 - pin.y * camera.k,
 												});
 											}}
 											onContextMenu={(e) => {
@@ -2619,7 +2560,7 @@ function Graph({ view, projectRoot }: { view: GraphView; projectRoot: string | n
 						onOpen={panelOnOpen}
 						onClose={panelOnClose}
 						onCreate={panelOnCreate}
-						pinned={pinned.has(selectedRecord.path)}
+						pinned={selectedRecord.path in pinned}
 						onPin={panelOnPin}
 						tutorialTarget={tutorialStep === 'graphPanel'}
 					/>

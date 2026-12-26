@@ -55,7 +55,7 @@ import {
 } from './types';
 import { showUnder } from './views/ui';
 import type { ProjectConfig } from './calendar';
-import { defaultProjectConfig, groupNameOf, isValidDateInput, parseProjectConfig, serializeProjectConfig, todayRaw } from './calendar';
+import { defaultProjectConfig, editProjectConfig, groupNameOf, isValidDateInput, serializeProjectConfig, todayRaw } from './calendar';
 import {
 	DEFAULT_PROJECT_KIND,
 	DEFAULT_WRITER_MODE,
@@ -71,17 +71,18 @@ import {
 	projectKindLabel,
 	projectRoleType,
 	projectTypes,
+	questAnchorType,
 	roleOf,
 	roleType,
 	typesFor,
 	isInvolvableType,
 } from './project-kind';
-import { managedEntityFileName, managedSessionFileName, projectPath, sanitizeFileName } from './naming';
+import { managedEntityFileName, managedSessionFileName, projectFileName, projectPath } from './naming';
 import { autoGrowTextarea, chipLook, locationLabel, mainLocationFirst, recordLabel } from './display';
-import { ProjectDef, extractLinkpath, isSyncConflictPath, linkTargetOf } from './indexer';
-import { FRONTMATTER_RE, appendLoomList, newNoteEntry, setEntityName, setLoomKey, writeFmAt, writeNoteBody } from './fm';
-import { editVaultFile, queueWrite } from './write-queue';
-import { recomputeEventLocks, waitForMetadataSync } from './gm-lock';
+import { ProjectDef, extractLinkpath, isSyncConflictPath, linkTargetOf, managedNotePath } from './indexer';
+import { FRONTMATTER_RE, appendLoomList, editLoomList, newNoteEntry, setEntityName, setLoomKey, writeFmAt, writeNoteBody } from './fm';
+import { queueWrite, tellNotSaved } from './write-queue';
+import { recheckLocks, recomputeEventLocks, waitForMetadataSync } from './gm-lock';
 import { SessionConflict, cascadeDecisionPointSession, setEventSession } from './gm-decision-point';
 import { canCreateProjectOfKind } from './license/gating';
 import { LocaleKey, SUPPORTED_LOCALES, activeLocale, article, t } from './i18n';
@@ -89,6 +90,7 @@ import {
 	appendAct,
 	appendScene,
 	applyDisplayTitles,
+	firstInText,
 	joinLocationSub,
 	moveSceneToSection,
 	parseFountain,
@@ -97,6 +99,7 @@ import {
 	renameMentionAlias,
 	reorderTopSections,
 	setSceneHeadingParts,
+	splitLocationSub,
 	unlinkEntityMentions,
 	HEADING_PREFIX_KEYS,
 	SCRIPT_LANGUAGES,
@@ -240,6 +243,8 @@ export interface NewEntityFields {
 	relationship?: { type: string; target: string };
 	/** Location only: parent location name — the new location is its sublocation. */
 	parentLocation?: string;
+	/** That parent's own name, when it was made only just now: the index may not know it yet. */
+	parentName?: string;
 	/** Location only: region name — the new location is part of this region. */
 	region?: string;
 	/** Event only (GM projects): decision point name — the new event is part
@@ -402,15 +407,6 @@ export function buildEntityContent(type: EntityType, fields: NewEntityFields): s
 	return `---\n${stringifyYaml(fm)}---\n\n${notesToSessionNote ? '' : (fields.notes ?? '')}`;
 }
 
-/**
- * Removes every frontmatter reference to a deleted entity from other notes in
- * the project — relationships, members, involved/group/places on session notes,
- * item/quest-giver/attendance/sublocation-order lists, objective finish
- * sessions, and the scalar link fields (parentLocation, deathSession, quest
- * received/outcome sessions, item origin/owner). Body-text `[[links]]` are left
- * alone — only structured fields are cleared. Run BEFORE trashing the note so
- * links still resolve.
- */
 /** Whether `link` (a linkpath, read from note `from`) points at `targetPath`:
  *  by resolution while that note exists, or — once it's deleted — by still
  *  naming its old file (basename or path) and resolving to nothing. */
@@ -538,6 +534,15 @@ export async function followRenamesInLinks(plugin: LoomLoomPlugin, renamed: Map<
 	);
 }
 
+/**
+ * Removes every frontmatter reference to a deleted entity from other notes in
+ * the project — relationships, members, involved/group/places on session notes,
+ * item/quest-giver/attendance/sublocation-order lists, objective finish
+ * sessions, and the scalar link fields (parentLocation, deathSession, quest
+ * received/outcome sessions, item origin/owner). Links in longer text and in
+ * note bodies are `unlinkDeletedNote`'s job. Works before and after the note's
+ * file is gone.
+ */
 export async function purgeEntityReferences(
 	plugin: LoomLoomPlugin,
 	deletedPath: string,
@@ -666,6 +671,21 @@ function waitForRecord(
 	});
 }
 
+/** Runs one sync of a script's or book's notes, after the one before it. Each waits until
+ *  the index knows the notes it made (`made`: path and loom id), or the next one would
+ *  find none for their headings and make them again. */
+export function syncNotes(
+	plugin: LoomLoomPlugin,
+	project: ProjectDef,
+	run: (made: Map<string, string>) => Promise<void>
+): Promise<void> {
+	return queueWrite(`notes of ${project.root}`, async () => {
+		const made = new Map<string, string>();
+		await run(made);
+		for (const [path, id] of made) await waitForRecord(plugin, path, (r) => [r.sceneId, r.actId, r.chapterId].includes(id));
+	});
+}
+
 /** Entity types a script's `@[Name]` mention can point at (`syncScenes`). */
 export const MENTIONABLE_TYPES: EntityType[] = ['character', 'faction', 'location', 'item'];
 
@@ -686,7 +706,6 @@ async function editScriptMentions(
 		.getAll(undefined, project.root)
 		.some((r) => r.path !== record.path && MENTIONABLE_TYPES.includes(r.type) && r.name.trim().toLowerCase() === key);
 	if (shared) return;
-	await ensureScriptBufferLoaded(plugin, project);
 	await mutateScriptBufferAndFlush(plugin, project, apply);
 }
 
@@ -730,7 +749,19 @@ export async function unlinkDeletedNote(
 	});
 	if (project) {
 		await editScriptMentions(plugin, project, record, record.name, (raw) => unlinkEntityMentions(raw, record.name));
+		await recheckLocksWithout(plugin, project, record.path);
 	}
+}
+
+/** Locks after a note is gone, once the index has read the conditions that named it. */
+async function recheckLocksWithout(plugin: LoomLoomPlugin, project: ProjectDef, deletedPath: string): Promise<void> {
+	if (!featuresOf(project.config.kind, project.config.writerMode).eventPlanning) return;
+	const namesIt = (r: EntityRecord) =>
+		r.specialConditions.some((g) => g.conditions.some((c) => linkPointsAt(plugin, c.target, r.path, deletedPath)));
+	for (const event of plugin.indexer.getAll('event', project.root)) {
+		if (namesIt(event)) await waitForRecord(plugin, event.path, (r) => !namesIt(r));
+	}
+	await recomputeEventLocks(plugin.app, plugin.indexer, project.root);
 }
 
 /** Points every reference to a deleted note at `target` instead — for a note
@@ -750,6 +781,7 @@ export async function relinkDeletedNote(
 		await editScriptMentions(plugin, project, record, record.name, (raw) =>
 			renameEntityMentions(raw, record.name, target.name)
 		);
+		await recheckLocksWithout(plugin, project, record.path);
 	}
 }
 
@@ -1013,12 +1045,54 @@ export async function renameEntityRecord(
 		new Notice(t('project.common.nameExists'));
 		return false;
 	}
-	await plugin.app.fileManager.processFrontMatter(file, (fm: Record<string, unknown>) =>
-		setEntityName(fm, record.name, entered)
-	);
+	if (!(await writeFmAt(plugin.app, file.path, (fm) => setEntityName(fm, record.name, entered)))) return false;
 	if (newPath !== file.path) await plugin.app.fileManager.renameFile(file, newPath);
 	await followRenameInScript(plugin, project, { ...record, path: file.path }, record.name, entered);
 	return true;
+}
+
+/** Renames a note's file after its name, or for a place under another one after
+ *  both. Names may repeat, so a taken file name gets a number. */
+export async function renameManagedFile(
+	plugin: LoomLoomPlugin,
+	project: ProjectDef,
+	file: TFile,
+	type: EntityType,
+	name: string,
+	parentName?: string
+): Promise<void> {
+	const base = managedEntityFileName(project.name, type, name, parentName);
+	let path = managedNotePath(file, base);
+	for (let i = 2; path !== file.path && plugin.app.vault.getAbstractFileByPath(path) !== null; i++) {
+		path = managedNotePath(file, `${base} ${i}`);
+	}
+	if (path === file.path) return;
+	try {
+		await plugin.app.fileManager.renameFile(file, path);
+	} catch (e) {
+		console.error(`Loom Loom: could not rename ${file.path}`, e);
+	}
+}
+
+/** Brings an act's note in line with its heading (title and place in the
+ *  text). Returns the record with the path the file has now: the scenes and
+ *  chapters synced next link to it by that. */
+export async function syncActNote(
+	plugin: LoomLoomPlugin,
+	project: ProjectDef,
+	act: EntityRecord,
+	title: string,
+	seq: number
+): Promise<EntityRecord> {
+	const file = plugin.app.vault.getFileByPath(act.path);
+	if (!file || (act.seq === seq && act.name === title)) return act;
+	const renamed = act.name !== title;
+	await plugin.app.fileManager.processFrontMatter(file, (fm: Record<string, unknown>) => {
+		setLoomKey(fm, FM.seq, seq);
+		if (renamed) setEntityName(fm, act.name, title);
+	});
+	if (renamed) await renameManagedFile(plugin, project, file, 'act', title);
+	return { ...act, path: file.path, name: title };
 }
 
 /**
@@ -1057,6 +1131,7 @@ export async function copyEntityRecord(
 	const created = await plugin.app.vault.create(pathFor(base, i), content);
 	await plugin.app.fileManager.processFrontMatter(created, (fm: Record<string, unknown>) => {
 		setLoomKey(fm, FM.name, newName);
+		setLoomKey(fm, FM.created, formatTimestamp(Date.now()));
 		fm.aliases = [newName];
 	});
 	return created;
@@ -1067,6 +1142,7 @@ export async function copyEntityRecord(
 export class AddRelationshipModal extends Modal {
 	private relType = '';
 	private target: EntityRecord | null = null;
+	private once = oneAtATime();
 
 	constructor(
 		private plugin: LoomLoomPlugin,
@@ -1128,7 +1204,7 @@ export class AddRelationshipModal extends Modal {
 			b
 				.setButtonText(t('project.common.add'))
 				.setCta()
-				.onClick(() => void this.submit())
+				.onClick(() => this.once(() => this.submit()))
 		);
 	}
 
@@ -1148,6 +1224,24 @@ export class AddRelationshipModal extends Modal {
 	onClose(): void {
 		this.contentEl.empty();
 	}
+}
+
+/** Puts a link to `target` (what the note is linked by) into a list of links on
+ *  the note at `path`, or takes it out. The list is edited as it's stored: a
+ *  link to a note that isn't there (yet) stays. */
+export async function setLink(plugin: LoomLoomPlugin, path: string, key: string, target: string, on: boolean): Promise<void> {
+	const wanted = plugin.indexer.resolve(target, path)?.path;
+	const isIt = (x: unknown): boolean => {
+		const link = typeof x === 'string' ? extractLinkpath(x) : null;
+		return link === target || (link !== null && wanted !== undefined && plugin.indexer.resolve(link, path)?.path === wanted);
+	};
+	const saved = await writeFmAt(plugin.app, path, (fm) =>
+		editLoomList(fm, key, (arr) => {
+			if (!on) return arr.filter((x) => !isIt(x));
+			if (!arr.some(isIt)) arr.push(`[[${target}]]`);
+		})
+	);
+	if (saved && key === FM.items) await recheckLocks(plugin.app, plugin.indexer, path);
 }
 
 /** Multi-pick search adding an item to several characters/locations at once —
@@ -1229,16 +1323,26 @@ export class AddToHoldersModal extends Modal {
 			new Notice(t('project.addToHolders.pickAtLeastOne', { label: entityLabel(this.holderType).toLowerCase() }));
 			return;
 		}
-		const link = `[[${linkTargetOf(this.item)}]]`;
-		for (const holder of this.picked) {
-			await writeFmAt(this.app, holder.path, (fm) => appendLoomList(fm, FM.items, link));
-		}
 		this.close();
+		for (const holder of this.picked) {
+			await setLink(this.plugin, holder.path, FM.items, linkTargetOf(this.item), true);
+		}
 	}
 
 	onClose(): void {
 		this.contentEl.empty();
 	}
+}
+
+/** Runs one thing at a time: what's asked for while it's still at work is dropped. A dialog
+ *  closes once its note is made, and a second click until then would make another. */
+function oneAtATime(): (work: () => Promise<void>) => void {
+	let busy = false;
+	return (work) => {
+		if (busy) return;
+		busy = true;
+		void work().finally(() => (busy = false));
+	};
 }
 
 /** The dialogs' copy of the views' `EntityChip` (common.tsx): same markup,
@@ -1443,6 +1547,7 @@ export async function findOrCreateSublocation(
 		date: '',
 		notes: '',
 		parentLocation,
+		parentName: main.name,
 	});
 	return { ...pcGroupStub(project.root), path: created.path, name: name.trim(), type: 'location', parentLocation };
 }
@@ -1457,7 +1562,7 @@ export function newEntityPath(plugin: LoomLoomPlugin, project: ProjectDef, type:
 	// A new sublocation embeds its parent's name in the file name.
 	const parentName =
 		type === 'location' && fields.parentLocation && fields.parentLocation !== ''
-			? plugin.indexer.resolve(fields.parentLocation, '')?.name
+			? (fields.parentName ?? plugin.indexer.resolve(fields.parentLocation, '')?.name)
 			: undefined;
 	const base =
 		type === 'session'
@@ -1504,21 +1609,21 @@ export async function createEntity(
  * `editBookAndSync`, so a chapter/act created through a modal is normalized
  * at creation time, not on the next edit. Serialized on the same per-path
  * queue as `editBook` (`queueWrite`, write-queue.ts), so the two can't race
- * on the file.
+ * on the file. Null when the book can't be written, which it tells the user.
  */
 async function editBookFile(
 	plugin: LoomLoomPlugin,
 	project: ProjectDef,
 	apply: (text: string) => string
-): Promise<string> {
+): Promise<string | null> {
 	const fullPath = projectPath(project, `${project.name}.${BOOK_EXTENSION}`);
 	return queueWrite(fullPath, async () => {
 		let file = plugin.app.vault.getFileByPath(fullPath);
 		if (!file) file = await plugin.app.vault.create(fullPath, '');
-		const raw = await plugin.app.vault.read(file);
-		const next = ensureBookIds(apply(raw)).text;
-		if (next !== raw) await plugin.app.vault.modify(file, next);
-		return next;
+		return plugin.app.vault.process(file, (raw) => ensureBookIds(apply(raw), t('project.createEntity.untitledChapter')).text);
+	}).catch((e: unknown) => {
+		tellNotSaved('book', e);
+		return null;
 	});
 }
 
@@ -1629,9 +1734,9 @@ export interface CreateEntityOptions {
 	 *  added from there lands in THIS act without making the user pick it
 	 *  again. Still changeable; just a starting pick, not a lock. */
 	defaultAct?: EntityRecord;
-	/** Scenes/Chapters only: how many of `defaultAct`'s come before the new
-	 *  one. Without it, the new one goes at the act's end. */
-	insertIndex?: number;
+	/** Scenes/Chapters only: the loom id of the one in `defaultAct` that the new
+	 *  one goes in front of. Without it, the new one goes at the act's end. */
+	insertBefore?: string;
 	/** Scenes/Chapters only: prefills the Notes field. */
 	notes?: string;
 }
@@ -1693,6 +1798,7 @@ export class CreateEntityModal extends Modal {
 	/** The primary button; its label flips to "Add" once an existing
 	 *  event/quest is picked (it will be pinned, not created). */
 	private submitBtn: ButtonComponent | null = null;
+	private once = oneAtATime();
 
 	constructor(
 		private plugin: LoomLoomPlugin,
@@ -2051,7 +2157,9 @@ export class CreateEntityModal extends Modal {
 					);
 				}
 				text.inputEl.addEventListener('keydown', (e) => {
-					if (e.key === 'Enter') void this.submit();
+					if (e.key !== 'Enter') return;
+					e.preventDefault();
+					this.once(() => this.submit());
 				});
 				window.setTimeout(() => text.inputEl.focus());
 			});
@@ -2063,14 +2171,9 @@ export class CreateEntityModal extends Modal {
 
 		if (this.type === 'quest') {
 			// New quests are always active — no outcome fields here; they live
-			// on the quest page once the quest actually ends. A quest is received
-			// in a session (Player/GM, newest first) or, in a writer project, in a
-			// scene (script order) — the same rule as the quest page's own
-			// `questAnchorRole`.
-			const receivedType = projectRoleType(
-				this.project.config,
-				this.project.config.kind === 'writer' ? 'beat' : 'anchor'
-			);
+			// on the quest page once the quest actually ends. Sessions come newest
+			// first, scenes in the order of the script.
+			const receivedType = questAnchorType(this.project.config);
 			const receivedLabel = entityLabel(receivedType).toLowerCase();
 			const sessions = this.plugin.indexer
 				.getAll(receivedType, this.project.root)
@@ -2160,20 +2263,10 @@ export class CreateEntityModal extends Modal {
 				const sessions = this.plugin.indexer
 					.getAll(projectRoleType(this.project.config, 'anchor'), this.project.root)
 					.sort((a, b) => (b.date?.sortKey ?? 0) - (a.date?.sortKey ?? 0));
-				// A scene MUST have an act — that's where its writing lives, so
-				// an actless scene has nowhere to belong. An event may be a
-				// session-less lore event, so there the pick stays optional.
 				const anchorType = projectRoleType(this.project.config, 'anchor');
 				const sessionSetting = new Setting(this.contentEl)
 					.setName(entityLabel(anchorType))
-					.setDesc(
-						this.anchorRequired()
-							? t('project.createEntity.anchorDescRequired', {
-									anchor: entityLabel(anchorType).toLowerCase(),
-									type: entityLabel(this.type).toLowerCase(),
-								})
-							: t('project.createEntity.anchorDescOptional')
-					);
+					.setDesc(t('project.createEntity.anchorDescOptional'));
 				const sessionEl = sessionSetting.controlEl.createDiv({ cls: 'loom-modal-pick' });
 				const refreshSession = () => {
 					sessionEl.empty();
@@ -2515,7 +2608,7 @@ export class CreateEntityModal extends Modal {
 			btn
 				.setButtonText(t('project.createEntity.createButton'))
 				.setCta()
-				.onClick(() => void this.submit());
+				.onClick(() => this.once(() => this.submit()));
 			this.refreshSubmitLabel();
 		});
 	}
@@ -2526,22 +2619,11 @@ export class CreateEntityModal extends Modal {
 		this.submitBtn?.setButtonText(this.pickedExisting ? t('project.common.add') : t('project.createEntity.createButton'));
 	}
 
-	/**
-	 * Whether this entity cannot be created without an anchor. A Scene's writing
-	 * lives inside its Act's section of the script, so an actless scene
-	 * has nowhere to be stored; an Event, by contrast, may legitimately be a
-	 * session-less lore event.
-	 */
-	private anchorRequired(): boolean {
-		return this.type === 'scene';
-	}
-
 	private async submit(): Promise<void> {
-		// Name search matched an existing event/quest: pin it to the session
-		// rather than creating a duplicate — or, with no session in context
-		// (opened from the plain entity list), just open the existing one.
-		if (this.pickedExisting) {
-			await this.pinExisting(this.pickedExisting, this.options.noteSession ?? null);
+		// The name was found among the project's events or quests: that one goes
+		// into the session, rather than a second one like it being made.
+		if (this.pickedExisting && this.options.noteSession) {
+			await this.pinExisting(this.pickedExisting, this.options.noteSession);
 			return;
 		}
 		if (this.type !== 'session' && this.fields.name === '') {
@@ -2554,11 +2636,6 @@ export class CreateEntityModal extends Modal {
 		}
 		if (!isValidDateInput(this.fields.date)) {
 			new Notice(t('common.invalidDate', { example: todayRaw() }));
-			return;
-		}
-		if (this.anchorRequired() && !this.options.noteSession && !this.pickedSession) {
-			const anchorType = projectRoleType(this.project.config, 'anchor');
-			new Notice(t('project.createEntity.anchorRequiredNotice', { anchor: entityLabel(anchorType) }));
 			return;
 		}
 		const connectTo = this.options.connectTo;
@@ -2624,25 +2701,15 @@ export class CreateEntityModal extends Modal {
 				if (m.location !== '') o.location = `[[${m.location}]]`;
 				entry = o;
 			}
-			await this.plugin.app.fileManager.processFrontMatter(factionFile, (fm: Record<string, unknown>) =>
-				appendLoomList(fm, FM.members, entry)
-			);
+			await writeFmAt(this.app, factionFile.path, (fm) => appendLoomList(fm, FM.members, entry));
 		}
 	}
 
 	/** Pins an existing entity to `session` via a session note (skips if it's
 	 *  already there), then closes — the session-page hub picks it up. */
-	private async pinExisting(entity: EntityRecord, session: EntityRecord | null): Promise<void> {
+	private async pinExisting(entity: EntityRecord, session: EntityRecord): Promise<void> {
 		const f = this.plugin.app.vault.getFileByPath(entity.path);
 		if (!f) return;
-		// No session in context (opened from the plain entity list, not a
-		// session page) — nothing to pin, just open what already exists
-		// instead of creating a same-named duplicate.
-		if (session === null) {
-			this.close();
-			if (this.options.onCreated) this.options.onCreated(f);
-			return;
-		}
 		const already = entity.sessionNotes.some(
 			(n) => n.session !== null && this.plugin.indexer.resolve(n.session, entity.path)?.path === session.path
 		);
@@ -2651,24 +2718,18 @@ export class CreateEntityModal extends Modal {
 			this.close();
 			return;
 		}
-		try {
-			// This session note carries whatever was picked in the modal — an
-			// existing event's involved list is per-session-note, so the same
-			// event can involve different entities in different sessions.
-			const note = newNoteEntry(`[[${linkTargetOf(session)}]]`);
-			const links = (names?: string[]) => (names ?? []).map((n) => `[[${n}]]`);
-			if ((this.fields.involved ?? []).length > 0) note.involved = links(this.fields.involved);
-			if ((this.fields.group ?? []).length > 0) note.group = links(this.fields.group);
-			if ((this.fields.places ?? []).length > 0) note.places = links(this.fields.places);
-			await this.plugin.app.fileManager.processFrontMatter(f, (fm: Record<string, unknown>) =>
-				appendLoomList(fm, FM.sessionNotes, note)
-			);
-			this.close();
-			if (this.options.onCreated) this.options.onCreated(f);
-		} catch (e) {
-			console.error('Loom Loom: failed to pin existing entity', e);
-			new Notice(t('project.createEntity.addToSessionFailed'));
-		}
+		// This session note carries whatever was picked in the modal — an
+		// existing event's involved list is per-session-note, so the same
+		// event can involve different entities in different sessions.
+		const note = newNoteEntry(`[[${linkTargetOf(session)}]]`);
+		const links = (names?: string[]) => (names ?? []).map((n) => `[[${n}]]`);
+		if ((this.fields.involved ?? []).length > 0) note.involved = links(this.fields.involved);
+		if ((this.fields.group ?? []).length > 0) note.group = links(this.fields.group);
+		if ((this.fields.places ?? []).length > 0) note.places = links(this.fields.places);
+		const failed = t('project.createEntity.addToSessionFailed');
+		if (!(await writeFmAt(this.app, f.path, (fm) => appendLoomList(fm, FM.sessionNotes, note), failed))) return;
+		this.close();
+		if (this.options.onCreated) this.options.onCreated(f);
 	}
 
 	/**
@@ -2788,12 +2849,14 @@ export class CreateEntityModal extends Modal {
 
 		const act = this.actField('scene', () => refreshSceneOrderItems());
 		const sceneOrderPicker = this.appendOrOrder(t('project.createEntity.appendToEndAct.name'), t('project.createEntity.appendToEndAct.desc'), t('project.createEntity.newSceneTitle'), (v) => (sceneAppendToEnd = v));
-		const refreshSceneOrderItems = (at?: number) => {
+		let sceneIds: string[] = [];
+		const refreshSceneOrderItems = (before?: string) => {
 			const picked = act.picked();
 			const actScenes = picked ? this.plugin.indexer.membersOfAct(picked, 'scene').sort(bySeq) : [];
-			sceneOrderPicker.setItems(actScenes.map((sc) => sc.name), at);
+			sceneIds = actScenes.map((sc) => sc.sceneId);
+			sceneOrderPicker.setItems(actScenes.map((sc) => sc.name), before ? sceneIds.indexOf(before) : -1);
 		};
-		refreshSceneOrderItems(this.options.insertIndex);
+		refreshSceneOrderItems(this.options.insertBefore);
 
 		this.notesField((v) => (notes = v), notes);
 
@@ -2804,16 +2867,15 @@ export class CreateEntityModal extends Modal {
 				.setButtonText(t('project.createEntity.createButton'))
 				.setCta()
 				.onClick(() =>
-					void this.submitScene({
+					this.once(() => this.submitScene({
 						intExt,
 						mainLoc,
 						subLoc,
 						timeOfDay,
 						act: act.take,
-						sceneAppendToEnd,
-						insertIndex: sceneOrderPicker.getIndex(),
+						after: sceneAppendToEnd ? [] : sceneIds.slice(sceneOrderPicker.getIndex()),
 						notes,
-					})
+					}))
 				);
 		});
 
@@ -2847,8 +2909,8 @@ export class CreateEntityModal extends Modal {
 		subLoc: string;
 		timeOfDay: string;
 		act: () => Promise<EntityRecord | null>;
-		sceneAppendToEnd: boolean;
-		insertIndex: number;
+		/** The act's scenes it goes in front of, in their order. */
+		after: string[];
 		notes: string;
 	}): Promise<void> {
 		const mainLoc = fields.mainLoc.trim();
@@ -2858,13 +2920,6 @@ export class CreateEntityModal extends Modal {
 		}
 		const act = await fields.act();
 		if (!act) return;
-		// Read before the script write below — the same query the position
-		// picker's list was built from, so its index lines up with this order.
-		const existingSceneIds =
-			act.actId !== ''
-				? this.plugin.indexer.membersOfAct(act, 'scene').sort(bySeq)
-						.map((sc) => sc.sceneId)
-				: [];
 
 		let newId: string | null = null;
 		let nextText: string | null = null;
@@ -2876,7 +2931,7 @@ export class CreateEntityModal extends Modal {
 			newId = created?.loomId ?? null;
 			if (!newId) return t;
 			if (act.actId !== '') {
-				t = moveSceneToSection(t, newId, act.actId, fields.sceneAppendToEnd ? null : existingSceneIds[fields.insertIndex]) ?? t;
+				t = moveSceneToSection(t, newId, act.actId, firstInText(t, fields.after)) ?? t;
 			}
 			t =
 				setSceneHeadingParts(t, newId, {
@@ -2892,7 +2947,6 @@ export class CreateEntityModal extends Modal {
 			return;
 		}
 
-		const location = await this.resolveModalLocation(mainLoc, fields.subLoc);
 		const scene = parseFountain(nextText).scenes.find((sc) => sc.loomId === newId);
 		if (!scene) {
 			new Notice(t('project.createEntity.sceneCreateFailed'));
@@ -2901,6 +2955,10 @@ export class CreateEntityModal extends Modal {
 		const place = scene.location.trim() === '' ? t('project.createEntity.untitledScene') : scene.location.trim();
 		const name = scene.timeOfDay.trim() === '' ? place : `${place} — ${scene.timeOfDay.trim()}`;
 		try {
+			// "House - Kitchen" typed as the place is a place and its sublocation
+			// in the script, and so it is here.
+			const { main, sub } = splitLocationSub(joinLocationSub(mainLoc, fields.subLoc));
+			const location = await this.resolveModalLocation(main, sub);
 			const created = await createEntity(this.plugin, this.project, 'scene', {
 				name,
 				tag: '',
@@ -3041,13 +3099,13 @@ export class CreateEntityModal extends Modal {
 		return {
 			...picker,
 			/** `at`: start with the new entry there rather than at the end. */
-			setItems: (labels: string[], at?: number) => {
-				picker.setItems(labels, at);
+			setItems: (labels: string[], at = -1) => {
+				picker.setItems(labels, Math.max(0, at));
 				const none = labels.length === 0;
 				setting.settingEl.toggle(!none);
 				// setValue fires onChange, which shows or hides the order list too.
 				if (none) toggle?.setValue(true);
-				else if (at !== undefined && at < labels.length) toggle?.setValue(false);
+				else if (at >= 0) toggle?.setValue(false);
 			},
 		};
 	}
@@ -3213,12 +3271,12 @@ export class CreateEntityModal extends Modal {
 				.setButtonText(t('project.createEntity.createButton'))
 				.setCta()
 				.onClick(() =>
-					void this.submitAct({
+					this.once(() => this.submitAct({
 						title,
 						displayTitle: prose ? '' : displayTitle,
 						at: appendToEnd ? undefined : { index: orderPicker.getIndex(), acts: existingActs },
 						notes,
-					})
+					}))
 				)
 		);
 	}
@@ -3270,6 +3328,7 @@ export class CreateEntityModal extends Modal {
 		let nextText: string | null = null;
 		if (prose) {
 			nextText = await editBookFile(this.plugin, this.project, place);
+			if (nextText === null) return null;
 		} else {
 			await ensureScriptBufferLoaded(this.plugin, this.project);
 			const applied = mutateScriptBuffer(this.plugin, this.project, (raw) => (nextText = place(raw)));
@@ -3342,12 +3401,14 @@ export class CreateEntityModal extends Modal {
 
 		const act = this.actField('chapter', () => refreshChapterOrderItems());
 		const chapterOrderPicker = this.appendOrOrder(t('project.createEntity.appendToEndActChapter.name'), t('project.createEntity.appendToEndActChapter.desc'), newEntityTitle('chapter'), (v) => (chapterAppendToEnd = v));
-		const refreshChapterOrderItems = (at?: number) => {
+		let chapterIds: string[] = [];
+		const refreshChapterOrderItems = (before?: string) => {
 			const picked = act.picked();
 			const actChapters = picked ? this.plugin.indexer.membersOfAct(picked, 'chapter').sort(bySeq) : [];
-			chapterOrderPicker.setItems(actChapters.map((ch) => ch.name), at);
+			chapterIds = actChapters.map((ch) => ch.chapterId);
+			chapterOrderPicker.setItems(actChapters.map((ch) => ch.name), before ? chapterIds.indexOf(before) : -1);
 		};
-		refreshChapterOrderItems(this.options.insertIndex);
+		refreshChapterOrderItems(this.options.insertBefore);
 
 		this.notesField((v) => (notes = v), notes);
 
@@ -3356,13 +3417,12 @@ export class CreateEntityModal extends Modal {
 				.setButtonText(t('project.createEntity.createButton'))
 				.setCta()
 				.onClick(() =>
-					void this.submitChapter({
+					this.once(() => this.submitChapter({
 						name,
 						act: act.take,
-						chapterAppendToEnd,
-						insertIndex: chapterOrderPicker.getIndex(),
+						after: chapterAppendToEnd ? [] : chapterIds.slice(chapterOrderPicker.getIndex()),
 						notes,
-					})
+					}))
 				)
 		);
 	}
@@ -3370,8 +3430,8 @@ export class CreateEntityModal extends Modal {
 	private async submitChapter(fields: {
 		name: string;
 		act: () => Promise<EntityRecord | null>;
-		chapterAppendToEnd: boolean;
-		insertIndex: number;
+		/** The act's chapters it goes in front of, in their order. */
+		after: string[];
 		notes: string;
 	}): Promise<void> {
 		const name = fields.name.trim();
@@ -3381,13 +3441,6 @@ export class CreateEntityModal extends Modal {
 		}
 		const act = await fields.act();
 		if (!act) return;
-		// Read before the Book write below — the same query the position
-		// picker's list was built from, so its index lines up with this order.
-		const existingChapterIds =
-			act.actId !== ''
-				? this.plugin.indexer.membersOfAct(act, 'chapter').sort(bySeq)
-						.map((ch) => ch.chapterId)
-				: [];
 
 		let newId: string | null = null;
 		const nextText = await editBookFile(this.plugin, this.project, (raw) => {
@@ -3397,20 +3450,11 @@ export class CreateEntityModal extends Modal {
 			newId = created?.loomId ?? null;
 			if (!newId) return text;
 			if (act.actId !== '') {
-				text =
-					moveBookChapterToAct(
-						text,
-						newId,
-						act.actId,
-						fields.chapterAppendToEnd ? null : existingChapterIds[fields.insertIndex]
-					) ?? text;
+				text = moveBookChapterToAct(text, newId, act.actId, firstInText(text, fields.after)) ?? text;
 			}
 			return text;
 		});
-		if (!newId) {
-			new Notice(t('project.createEntity.actWriteFailed'));
-			return;
-		}
+		if (nextText === null || !newId) return;
 		const chapters = parseBook(nextText)
 			.chapters.filter((c) => c.loomId !== null)
 			.sort((a, b) => a.line - b.line);
@@ -3481,13 +3525,8 @@ export function scriptLanguageName(lang: ScriptLanguage): string {
 }
 
 /** Switches a Writer/Script project's script language in its .loom file. */
-export function setScriptLanguage(plugin: LoomLoomPlugin, project: ProjectDef, lang: ScriptLanguage): Promise<boolean> {
-	return editVaultFile(
-		plugin.app,
-		project.loomPath,
-		(text) => serializeProjectConfig({ ...parseProjectConfig(text), scriptLanguage: lang }),
-		'project file'
-	);
+export function setScriptLanguage(plugin: LoomLoomPlugin, project: ProjectDef, lang: ScriptLanguage): Promise<unknown> {
+	return editProjectConfig(plugin.app, project, () => ({ scriptLanguage: lang }));
 }
 
 /** The tutorial's heading-prefix hint, listing the project's own keys. */
@@ -3504,6 +3543,7 @@ export class SetupProjectModal extends Modal {
 	/** The tutorial switch once the user has set it; until then on only for a
 	 *  newcomer to this kind of project (`tutorialDefault`). */
 	private tutorial: boolean | null = null;
+	private once = oneAtATime();
 
 	/** `form` preselects what the project is. */
 	constructor(private plugin: LoomLoomPlugin, private form: ProjectForm = 'player') {
@@ -3519,7 +3559,9 @@ export class SetupProjectModal extends Modal {
 		new Setting(this.contentEl).setName(t('project.setup.projectName')).addText((text) => {
 			text.setPlaceholder(t('project.setup.projectNamePlaceholder')).onChange((v) => (this.name = v.trim()));
 			text.inputEl.addEventListener('keydown', (e) => {
-				if (e.key === 'Enter') void this.submit();
+				if (e.key !== 'Enter') return;
+				e.preventDefault();
+				this.once(() => this.submit());
 			});
 			window.setTimeout(() => text.inputEl.focus());
 		});
@@ -3600,7 +3642,7 @@ export class SetupProjectModal extends Modal {
 					.setButtonText(t('project.setup.createProjectButton'))
 					.setCta()
 					.setDisabled(blocked)
-					.onClick(() => void this.submit())
+					.onClick(() => this.once(() => this.submit()))
 			);
 	}
 
@@ -3609,7 +3651,7 @@ export class SetupProjectModal extends Modal {
 	}
 
 	private async submit(): Promise<void> {
-		const name = sanitizeFileName(this.name);
+		const name = projectFileName(this.name);
 		if (name === '') {
 			new Notice(t('project.setup.projectNameRequired'));
 			return;
@@ -3649,11 +3691,7 @@ export class SetupProjectModal extends Modal {
 	}
 }
 
-/**
- * Prompts for a relationship identifier when connecting two existing entities
- * (graph node-on-node drop). Empty input falls back to 'related', matching
- * the entity page's relationships editor.
- */
+/** Asks before something that can't be taken back, or that does more than it looks like. */
 export class ConfirmModal extends Modal {
 	constructor(
 		app: App,

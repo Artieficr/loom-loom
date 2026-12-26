@@ -6,12 +6,22 @@
  * decoration/gutter code for its grammar stays in that field.
  */
 
-import { ChangeSpec, EditorSelection, EditorState, Extension, Prec, StateEffect, StateField, Text } from '@codemirror/state';
+import {
+	ChangeSpec,
+	EditorSelection,
+	EditorState,
+	Extension,
+	Prec,
+	StateEffect,
+	StateField,
+	Text,
+	TransactionSpec,
+} from '@codemirror/state';
 import { Decoration, DecorationSet, EditorView, GutterMarker, RectangleMarker, gutter, keymap, layer } from '@codemirror/view';
 import { Notice, setIcon } from 'obsidian';
-import { AnnotationSpan, findAnnotationSpans, newSceneId } from '../fountain';
+import { AnnotationSpan, findAnnotationSpans, findStrayAnnotationMarkers, newSceneId } from '../fountain';
 import { t } from '../i18n';
-import { CommentEntry } from './script-notes';
+import { AltTextEntry, CommentEntry } from './script-notes';
 
 /** True when `[from, to)` partially overlaps `[sFrom, sTo)` — neither
  *  disjoint, nested inside it, nor fully surrounding it. The shared "does
@@ -34,7 +44,7 @@ export function isUnresolvedComment(kind: 'comment' | 'alt', entries: CommentEnt
 }
 
 /** Dispatched (as a no-op transaction's sole effect) whenever a field's own
- *  `comments`/`altText`/`highlightedAnnotationId` props change without a
+ *  `comments`/`altText` props change without a
  *  document edit (e.g. a comment's resolved state toggling in the popover) —
  *  both fields' annotation gutters watch for this via their own
  *  `lineMarkerChange`, since a CM6 gutter otherwise only recomputes on a
@@ -51,16 +61,11 @@ interface AnnotationGutterItem {
 	kind: 'comment' | 'alt';
 	id: string;
 	unresolved: boolean;
-	/** A search match currently points at this id — highlight without
-	 *  touching the document (an alt-text option match, or a comment while
-	 *  its popover is auto-opening). */
-	highlighted: boolean;
 }
 
 /** The button beside a marked passage: its look, icon and name, the same in the
  *  editors' margins and in the printed pages'. */
-export const annotationButtonClass = (highlighted: boolean): string =>
-	highlighted ? 'clickable-icon loom-paper-btn is-active' : 'clickable-icon loom-paper-btn';
+export const ANNOTATION_BUTTON = 'clickable-icon loom-paper-btn';
 export const annotationIcon = (kind: AnnotationSpan['kind'], unresolved: boolean): string =>
 	kind === 'alt' ? 'arrow-right-left' : unresolved ? 'message-square-dot' : 'message-square';
 export const annotationLabel = (kind: AnnotationSpan['kind']): string =>
@@ -83,7 +88,7 @@ class AnnotationGutterMarker extends GutterMarker {
 		if (other.items.length !== this.items.length) return false;
 		return this.items.every((it, i) => {
 			const o = other.items[i];
-			return o.kind === it.kind && o.id === it.id && o.unresolved === it.unresolved && o.highlighted === it.highlighted;
+			return o.kind === it.kind && o.id === it.id && o.unresolved === it.unresolved;
 		});
 	}
 	toDOM(view: EditorView): Node {
@@ -94,7 +99,7 @@ class AnnotationGutterMarker extends GutterMarker {
 		wrap.detach();
 		for (const it of this.items) {
 			const btn = wrap.createEl('button', {
-				cls: annotationButtonClass(it.highlighted),
+				cls: ANNOTATION_BUTTON,
 				attr: { 'aria-label': annotationLabel(it.kind) },
 			});
 			btn.dataset.loomAnnotationId = it.id;
@@ -172,7 +177,17 @@ export const searchHit: Extension = Prec.highest(
 /** Shows what a search found, or takes the mark away. The focus stays in the search
  *  box: with the words selected in the text, the next Enter would type over them. */
 export function showHit(view: EditorView | null, hit: { from: number; to: number } | null): void {
-	view?.dispatch({
+	if (!view) return;
+	if (hit) {
+		// CM6 doesn't go to a place in a field that is out of sight as a whole.
+		const box = scrollBoxOf(view);
+		const field = view.dom.getBoundingClientRect();
+		const seen = box.getBoundingClientRect();
+		if (box !== view.scrollDOM && (field.top >= seen.bottom || field.bottom <= seen.top)) {
+			box.scrollBy({ top: field.top - seen.top, behavior: 'instant' });
+		}
+	}
+	view.dispatch({
 		effects: hit ? [markHit.of(hit), EditorView.scrollIntoView(hit.from, { y: 'center' })] : markHit.of(null),
 	});
 }
@@ -331,35 +346,125 @@ export function protectHidden(find: (doc: Text) => HiddenText[]): Extension {
 }
 
 /** The marks around commented passages and alternatives, for `protectHidden`. */
-export const hiddenMarks = (doc: Text): HiddenText[] =>
-	findAnnotationSpans(doc.toString()).flatMap((s) => [
-		{ from: s.from, to: s.contentFrom, whole: { from: s.from, to: s.to } },
-		{ from: s.contentTo, to: s.to, whole: { from: s.from, to: s.to } },
-	]);
+export const hiddenMarks = (doc: Text): HiddenText[] => {
+	const text = doc.toString();
+	return [
+		...findAnnotationSpans(text).flatMap((s) => [
+			{ from: s.from, to: s.contentFrom, whole: { from: s.from, to: s.to } },
+			{ from: s.contentTo, to: s.to, whole: { from: s.from, to: s.to } },
+		]),
+		...findStrayAnnotationMarkers(text).map((stray) => ({ ...stray, whole: stray })),
+	];
+};
 
-/** The smallest change that turns the editor's text into `wanted`: line by line
- *  when there are as many, else the stretch that differs. Whatever stands in
- *  the rest keeps its place, a cursor or a field being typed in included. */
-export function changesTo(current: string, wanted: string): ChangeSpec[] {
-	const text = wanted.replace(/\r\n?/g, '\n');
-	const a = current.split('\n');
-	const b = text.split('\n');
-	const changes: ChangeSpec[] = [];
-	if (a.length === b.length) {
-		let pos = 0;
-		a.forEach((line, i) => {
-			if (line !== b[i]) changes.push({ from: pos, to: pos + line.length, insert: b[i] });
-			pos += line.length + 1;
+/** Tells when an undo or redo puts another of a passage's wordings into the text. */
+export const watchUndoneAlts = (
+	altText: () => Record<string, AltTextEntry>,
+	onUndone: (id: string, text: string) => void
+): Extension =>
+	EditorView.updateListener.of((update) => {
+		if (!update.docChanged || !update.transactions.some((tr) => tr.isUserEvent('undo') || tr.isUserEvent('redo'))) return;
+		const text = update.state.doc.toString();
+		for (const span of findAnnotationSpans(text)) {
+			const entry = span.kind === 'alt' ? altText()[span.id] : undefined;
+			const live = text.slice(span.contentFrom, span.contentTo);
+			if (entry && live !== entry.options[entry.activeIndex] && entry.options.includes(live)) onUndone(span.id, live);
+		}
+	});
+
+/** Calls `onBlur` whenever the cursor goes from the field and everything in it. `left` is
+ *  false when only another window came in front: the cursor is still there then, perhaps
+ *  in the middle of a word. */
+export function watchLeaving(view: EditorView, onBlur: (left: boolean) => void): void {
+	view.dom.addEventListener('focusout', (e) => {
+		if (view.dom.contains(e.relatedTarget as Node | null)) return;
+		// Once what moved the focus is through: a field in the text that's drawn anew loses it
+		// in the middle of an update, and has it back right after.
+		queueMicrotask(() => {
+			const inside = view.dom.contains(view.dom.doc.activeElement);
+			if (!inside || !view.dom.doc.hasFocus()) onBlur(!inside);
 		});
-		return changes;
-	}
-	const shorter = Math.min(current.length, text.length);
-	let start = 0;
-	while (start < shorter && current[start] === text[start]) start++;
-	let end = 0;
-	while (end < shorter - start && current[current.length - 1 - end] === text[text.length - 1 - end]) end++;
-	return [{ from: start, to: current.length - end, insert: text.slice(start, text.length - end) }];
+	});
 }
+
+/** The changes that turn the editor's text into `wanted`, line by line. Whatever is the same
+ *  in both keeps its place, a cursor or a field being typed in included. */
+export function changesTo(current: string, wanted: string): ChangeSpec[] {
+	const a = current.split('\n');
+	const b = wanted.replace(/\r\n?/g, '\n').split('\n');
+	let top = 0;
+	while (top < a.length && top < b.length && a[top] === b[top]) top++;
+	let end = 0;
+	while (end < Math.min(a.length, b.length) - top && a[a.length - 1 - end] === b[b.length - 1 - end]) end++;
+	const n = a.length - end;
+	const m = b.length - end;
+	// How many lines the stretches from i and from j on have in common, in this order.
+	// Two long texts with nothing alike are one change.
+	const alike = (n - top) * (m - top) > 1e6 ? null : Array.from({ length: n + 1 }, () => new Uint16Array(m + 1));
+	for (let i = n - 1; alike && i >= top; i--) {
+		for (let j = m - 1; j >= top; j--) {
+			alike[i][j] = a[i] === b[j] ? alike[i + 1][j + 1] + 1 : Math.max(alike[i + 1][j], alike[i][j + 1]);
+		}
+	}
+	const changes: ChangeSpec[] = [];
+	const replace = (from: number, old: string, now: string) => {
+		let start = 0;
+		while (start < old.length && start < now.length && old[start] === now[start]) start++;
+		let same = 0;
+		while (same < Math.min(old.length, now.length) - start && old[old.length - 1 - same] === now[now.length - 1 - same]) same++;
+		const change = { from: from + start, to: from + old.length - same, insert: now.slice(start, now.length - same) };
+		// The last line has no line break behind it, only one before it.
+		if (change.to > current.length) {
+			change.from--;
+			change.to--;
+			change.insert = '\n'.concat(change.insert).slice(0, -1);
+		}
+		if (change.from < change.to || change.insert !== '') changes.push(change);
+	};
+	const lines = (of: string[], from: number, to: number) => of.slice(from, to).map((line) => line + '\n');
+	let pos = lines(a, 0, top).join('').length;
+	for (let i = top, j = top; i < n || j < m; ) {
+		const [i0, j0] = [i, j];
+		while (i < n || j < m) {
+			if (alike && i < n && j < m && a[i] === b[j]) break;
+			if (j === m || (i < n && (!alike || alike[i + 1][j] >= alike[i][j + 1]))) i++;
+			else j++;
+		}
+		const old = lines(a, i0, i);
+		const now = lines(b, j0, j);
+		if (old.length === now.length) {
+			let at = pos;
+			old.forEach((line, k) => {
+				replace(at, line, now[k]);
+				at += line.length;
+			});
+		} else replace(pos, old.join(''), now.join(''));
+		pos += old.join('').length;
+		// The lines both have.
+		for (; i < n && j < m && a[i] === b[j]; i++, j++) pos += a[i].length + 1;
+	}
+	return changes;
+}
+
+/** Changes the text while a field in one of its rows may have the focus: a row
+ *  that's drawn anew takes over its focus, cursor and unsaved text. */
+export function changeUnderFields(view: EditorView, change: TransactionSpec): void {
+	const controls = () => Array.from(view.contentDOM.querySelectorAll<HTMLElement>('input, button'));
+	const focused = () => controls().find((el) => el === view.dom.doc.activeElement);
+	const before = focused();
+	const index = before ? controls().indexOf(before) : -1;
+	const typed = before?.instanceOf(HTMLInputElement) ? before : null;
+	view.dispatch(change);
+	const after = controls()[index];
+	if (!after || focused() === after) return;
+	after.focus();
+	if (!typed || !after.instanceOf(HTMLInputElement)) return;
+	if (typed.value !== typed.defaultValue) after.value = typed.value;
+	after.setSelectionRange(typed.selectionStart, typed.selectionEnd);
+}
+
+const asElement = (target: EventTarget | null): Element | null =>
+	(target as Node | null)?.instanceOf(Element) ? (target as Element) : null;
 
 /** The right-side gutter for comment/alt-text icons — `side: 'after'` puts it
  *  past the content. One marker per LINE a span STARTS on (not every line it
@@ -369,7 +474,6 @@ export function makeAnnotationGutter(
 	prefix: 'loom-fountain' | 'loom-md',
 	opts: {
 		comments: () => Record<string, CommentEntry[]>;
-		highlightedId: () => string | null;
 		onOpenComment: (id: string, rect: DOMRect) => void;
 		onAltClick: (view: EditorView, id: string) => void;
 		onOpenAltMenu: (id: string) => void;
@@ -393,12 +497,10 @@ export function makeAnnotationGutter(
 			const onThisLine = spans.filter((s) => gutterView.state.doc.lineAt(s.from).number === lineNo);
 			if (onThisLine.length === 0) return null;
 			const comments = opts.comments();
-			const highlighted = opts.highlightedId();
 			const items: AnnotationGutterItem[] = onThisLine.map((s) => ({
 				kind: s.kind,
 				id: s.id,
 				unresolved: isUnresolvedComment(s.kind, s.kind === 'comment' ? (comments[s.id] ?? []) : []),
-				highlighted: s.id === highlighted,
 			}));
 			return new AnnotationGutterMarker(prefix, items);
 		},
@@ -409,18 +511,18 @@ export function makeAnnotationGutter(
 			click: (gutterView, _line, event) => {
 				// The icon glyph is an inline `<svg>` (`setIcon`), which isn't an
 				// `HTMLElement` — `Element` covers a click landing on it.
-				const target = event.target instanceof Element ? event.target : null;
+				const target = asElement(event.target);
 				const el = target?.closest('[data-loom-annotation-id]');
-				if (!(el instanceof HTMLElement) || !el.dataset.loomAnnotationId) return false;
+				if (!el?.instanceOf(HTMLElement) || !el.dataset.loomAnnotationId) return false;
 				const id = el.dataset.loomAnnotationId;
 				if (el.dataset.loomAnnotationKind === 'comment') opts.onOpenComment(id, el.getBoundingClientRect());
 				else opts.onAltClick(gutterView, id);
 				return true;
 			},
 			contextmenu: (_gutterView, _line, event) => {
-				const target = event.target instanceof Element ? event.target : null;
+				const target = asElement(event.target);
 				const el = target?.closest('[data-loom-annotation-id][data-loom-annotation-kind="alt"]');
-				if (!(el instanceof HTMLElement) || !el.dataset.loomAnnotationId) return false;
+				if (!el?.instanceOf(HTMLElement) || !el.dataset.loomAnnotationId) return false;
 				event.preventDefault();
 				opts.onOpenAltMenu(el.dataset.loomAnnotationId);
 				return true;
@@ -453,18 +555,21 @@ export function insertMarkerPair(
 }
 
 /** Comment/alt-text markers are hidden UNCONDITIONALLY (nobody ever wants the
- *  literal `[[loom-comment:…]]` text); the wrapped content gets a persistent
+ *  literal `[[loom-comment:…]]` text), one that lost its partner too until the
+ *  next save takes it out; the wrapped content gets a persistent
  *  dashed-underline mark — plus the `-unresolved` tint while a comment thread
- *  has anything unchecked, and `-highlight` while a search match points here.
+ *  has anything unchecked.
  *  `kindAttr` also stamps `data-loom-annotation-kind` on the content mark. */
 export function annotationSpanDecorations(
 	text: string,
 	prefix: 'loom-fountain' | 'loom-md',
 	comments: Record<string, CommentEntry[]>,
-	highlightedId: string | null,
 	kindAttr: boolean
 ): { from: number; to: number; deco: Decoration }[] {
-	const entries: { from: number; to: number; deco: Decoration }[] = [];
+	const entries: { from: number; to: number; deco: Decoration }[] = findStrayAnnotationMarkers(text).map((stray) => ({
+		...stray,
+		deco: Decoration.replace({}),
+	}));
 	for (const span of findAnnotationSpans(text)) {
 		entries.push({ from: span.from, to: span.contentFrom, deco: Decoration.replace({}) });
 		entries.push({ from: span.contentTo, to: span.to, deco: Decoration.replace({}) });
@@ -472,8 +577,7 @@ export function annotationSpanDecorations(
 			const unresolved = isUnresolvedComment(span.kind, span.kind === 'comment' ? (comments[span.id] ?? []) : []);
 			const cls =
 				`${prefix}-annotation-span ${prefix}-annotation-span-${span.kind}` +
-				(unresolved ? ` ${prefix}-annotation-span-unresolved` : '') +
-				(span.id === highlightedId ? ` ${prefix}-annotation-span-highlight` : '');
+				(unresolved ? ` ${prefix}-annotation-span-unresolved` : '');
 			const attributes: Record<string, string> = { 'data-loom-annotation-content': span.id };
 			if (kindAttr) attributes['data-loom-annotation-kind'] = span.kind;
 			entries.push({ from: span.contentFrom, to: span.contentTo, deco: Decoration.mark({ class: cls, attributes }) });
